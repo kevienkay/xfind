@@ -1,0 +1,8 @@
+[package]
+name = "fastfind-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FastFind search core: in-memory file table, name index, query engine"
+
+[dependencies]

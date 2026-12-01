@@ -1,0 +1,763 @@
+//! Query language: lexer, parser, AST.
+//!
+//! Supported today:
+//!
+//! ```text
+//! chrome                      substring on name (Everything default)
+//! chrome.exe                  still substring
+//! name:=chrome.exe            exact
+//! chrome*                     prefix
+//! *.png                       suffix / glob
+//! report?2024*                glob
+//! ext:png  ext:png,mp4        extension set
+//! path:project                substring on the full path
+//! size:>1GB  size:<10mb       size comparison
+//! modified:<7d  created:>2024-01-01
+//! type:image  is:dir  is:hidden
+//! a b                         implicit AND
+//! a | b                       OR
+//! !a  -a                      NOT
+//! (a | b) c                   grouping
+//! ```
+
+use crate::model::{fold_byte, FileType, TIME_UNKNOWN};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl CmpOp {
+    #[inline]
+    pub fn test_i64(self, a: i64, b: i64) -> bool {
+        match self {
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+            CmpOp::Eq => a == b,
+        }
+    }
+
+    #[inline]
+    pub fn test_u64(self, a: u64, b: u64) -> bool {
+        match self {
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+            CmpOp::Eq => a == b,
+        }
+    }
+}
+
+/// How a text pattern should be matched. The variants are ordered from most to
+/// least selective, which is also the ranking order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Exact(Vec<u8>),
+    Prefix(Vec<u8>),
+    Suffix(Vec<u8>),
+    Substring(Vec<u8>),
+    Glob(Vec<u8>),
+}
+
+impl Pattern {
+    /// Parse a raw (already lowercased) value into the cheapest matcher that is
+    /// still equivalent. `=foo` forces exact; `*`/`?` imply a wildcard form.
+    pub fn parse(raw: &str) -> Pattern {
+        let lower = crate::model::fold_case(raw);
+        let b = lower.as_bytes();
+        if let Some(rest) = lower.strip_prefix('=') {
+            return Pattern::Exact(rest.as_bytes().to_vec());
+        }
+        let stars = b.iter().filter(|&&c| c == b'*').count();
+        let qmarks = b.iter().any(|&c| c == b'?');
+        if stars == 0 && !qmarks {
+            return Pattern::Substring(b.to_vec());
+        }
+        if stars == 1 && !qmarks && b.last() == Some(&b'*') && b[0] != b'*' {
+            return Pattern::Prefix(b[..b.len() - 1].to_vec());
+        }
+        if stars == 1
+            && !qmarks
+            && b.first() == Some(&b'*')
+            && b.len() > 1
+            && b.last() != Some(&b'*')
+        {
+            return Pattern::Suffix(b[1..].to_vec());
+        }
+        if stars == 2
+            && !qmarks
+            && b.first() == Some(&b'*')
+            && b.last() == Some(&b'*')
+            && b.len() > 2
+        {
+            return Pattern::Substring(b[1..b.len() - 1].to_vec());
+        }
+        Pattern::Glob(b.to_vec())
+    }
+
+    /// Longest run of literal bytes, used to seed the trigram index for globs.
+    pub fn longest_literal(&self) -> &[u8] {
+        match self {
+            Pattern::Exact(v) | Pattern::Prefix(v) | Pattern::Suffix(v) | Pattern::Substring(v) => {
+                v
+            }
+            Pattern::Glob(v) => {
+                let mut best = (0usize, 0usize);
+                let mut start = None;
+                for (i, &c) in v.iter().enumerate() {
+                    match c {
+                        b'*' | b'?' => {
+                            if let Some(s) = start.take() {
+                                if i - s > best.1 - best.0 {
+                                    best = (s, i);
+                                }
+                            }
+                        }
+                        _ => {
+                            if start.is_none() {
+                                start = Some(i);
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = start {
+                    if v.len() - s > best.1 - best.0 {
+                        best = (s, v.len());
+                    }
+                }
+                &v[best.0..best.1]
+            }
+        }
+    }
+
+    pub fn matches(&self, text: &[u8]) -> bool {
+        match self {
+            Pattern::Exact(p) => eq_fold(text, p),
+            Pattern::Prefix(p) => starts_with_fold(text, p),
+            Pattern::Suffix(p) => ends_with_fold(text, p),
+            Pattern::Substring(p) => contains_fold(text, p),
+            Pattern::Glob(p) => glob_match_fold(p, text),
+        }
+    }
+}
+
+// ---- case-insensitive primitives -------------------------------------------
+//
+// `Pattern` always holds *folded* bytes. These helpers fold the haystack side,
+// so the corpus can keep its original casing for display.
+
+#[inline]
+pub fn eq_fold(hay: &[u8], folded: &[u8]) -> bool {
+    hay.len() == folded.len() && starts_with_fold(hay, folded)
+}
+
+#[inline]
+pub fn starts_with_fold(hay: &[u8], folded: &[u8]) -> bool {
+    if hay.len() < folded.len() {
+        return false;
+    }
+    hay[..folded.len()]
+        .iter()
+        .zip(folded)
+        .all(|(&a, &b)| fold_byte(a) == b)
+}
+
+#[inline]
+pub fn ends_with_fold(hay: &[u8], folded: &[u8]) -> bool {
+    if hay.len() < folded.len() {
+        return false;
+    }
+    let start = hay.len() - folded.len();
+    hay[start..]
+        .iter()
+        .zip(folded)
+        .all(|(&a, &b)| fold_byte(a) == b)
+}
+
+#[inline]
+pub fn contains_fold(hay: &[u8], folded: &[u8]) -> bool {
+    if folded.is_empty() {
+        return true;
+    }
+    if folded.len() > hay.len() {
+        return false;
+    }
+    let first = folded[0];
+    let last = hay.len() - folded.len();
+    let mut i = 0;
+    while i <= last {
+        // Compare only where the first folded byte matches; avoids folding the
+        // whole haystack for the common miss.
+        match hay[i..=last].iter().position(|&c| fold_byte(c) == first) {
+            Some(off) => {
+                let p = i + off;
+                if hay[p..p + folded.len()]
+                    .iter()
+                    .zip(folded)
+                    .all(|(&a, &b)| fold_byte(a) == b)
+                {
+                    return true;
+                }
+                i = p + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Case-insensitive glob: `pat` is folded, `text` is raw.
+pub fn glob_match_fold(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == fold_byte(text[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star = p;
+            mark = t;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+#[inline]
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    // memchr-style scan on the first byte, then a slice compare.
+    let first = needle[0];
+    let last = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        match hay[i..=last].iter().position(|&c| c == first) {
+            Some(off) => {
+                let p = i + off;
+                if &hay[p..p + needle.len()] == needle {
+                    return true;
+                }
+                i = p + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Iterative wildcard matcher supporting `*` and `?`. No recursion, no
+/// allocation, linear-ish with single-star backtracking.
+pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == b'?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == b'*' {
+            star = p;
+            mark = t;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Dir,
+    File,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeField {
+    Modified,
+    Created,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeSpec {
+    /// Age in seconds, e.g. `modified:<7d` -> Age(Lt, 604800).
+    Age(CmpOp, i64),
+    /// Absolute unix timestamp.
+    At(CmpOp, i64),
+}
+
+impl TimeSpec {
+    #[inline]
+    pub fn test(&self, ts: i64, now: i64) -> bool {
+        if ts == TIME_UNKNOWN {
+            // No timestamp recorded (NTFS USN enumeration): a time filter cannot
+            // be proven, so it does not match. See docs/PHASE0.md, "metadata gap".
+            return false;
+        }
+        match *self {
+            TimeSpec::Age(op, secs) => op.test_i64(now - ts, secs),
+            TimeSpec::At(op, abs) => op.test_i64(ts, abs),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Matcher {
+    Name(Pattern),
+    Path(Pattern),
+    Ext(Pattern),
+    Size(CmpOp, u64),
+    Time(TimeField, TimeSpec),
+    Type(FileType),
+    Kind(Kind),
+    /// Parsed but not implemented in the filename engine (e.g. `content:`).
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Not(Box<Expr>),
+    Term(Matcher),
+}
+
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub expr: Expr,
+    pub raw: String,
+    pub now: i64,
+}
+
+impl Query {
+    pub fn parse(input: &str, now: i64) -> Query {
+        let tokens = lex(input);
+        let mut p = Parser {
+            toks: tokens,
+            pos: 0,
+            now,
+        };
+        Query {
+            expr: p.parse_or(),
+            raw: input.to_string(),
+            now,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- lexer ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Word(String),
+    LParen,
+    RParen,
+    Not,
+    Or,
+}
+
+fn lex(input: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut in_quote = false;
+
+    let flush = |buf: &mut String, out: &mut Vec<Tok>| {
+        if !buf.is_empty() {
+            out.push(Tok::Word(std::mem::take(buf)));
+        }
+    };
+
+    for c in input.chars() {
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+            }
+            _ if in_quote => buf.push(c),
+            '(' => {
+                flush(&mut buf, &mut out);
+                out.push(Tok::LParen);
+            }
+            ')' => {
+                flush(&mut buf, &mut out);
+                out.push(Tok::RParen);
+            }
+            '|' => {
+                flush(&mut buf, &mut out);
+                out.push(Tok::Or);
+            }
+            c if c.is_whitespace() => {
+                flush(&mut buf, &mut out);
+            }
+            '!' => {
+                flush(&mut buf, &mut out);
+                out.push(Tok::Not);
+            }
+            _ => buf.push(c),
+        }
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
+// --------------------------------------------------------------- parser ----
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+    now: i64,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> Expr {
+        let mut items = vec![self.parse_and()];
+        while let Some(Tok::Or) = self.peek() {
+            self.pos += 1;
+            items.push(self.parse_and());
+        }
+        if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            Expr::Or(items)
+        }
+    }
+
+    fn parse_and(&mut self) -> Expr {
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some(Tok::RParen) | Some(Tok::Or) => break,
+                _ => items.push(self.parse_unary()),
+            }
+        }
+        match items.len() {
+            0 => Expr::And(Vec::new()),
+            1 => items.pop().unwrap(),
+            _ => Expr::And(items),
+        }
+    }
+
+    fn parse_unary(&mut self) -> Expr {
+        match self.peek() {
+            Some(Tok::Not) => {
+                self.pos += 1;
+                Expr::Not(Box::new(self.parse_unary()))
+            }
+            Some(Tok::LParen) => {
+                self.pos += 1;
+                let e = self.parse_or();
+                if let Some(Tok::RParen) = self.peek() {
+                    self.pos += 1;
+                }
+                e
+            }
+            Some(Tok::Word(w)) => {
+                let w = w.clone();
+                self.pos += 1;
+                // Leading '-' is an inline NOT: `-ext:tmp`.
+                if let Some(rest) = w.strip_prefix('-') {
+                    if !rest.is_empty() {
+                        return Expr::Not(Box::new(self.parse_term(rest)));
+                    }
+                }
+                self.parse_term(&w)
+            }
+            _ => {
+                self.pos += 1;
+                Expr::And(Vec::new())
+            }
+        }
+    }
+
+    fn parse_term(&mut self, word: &str) -> Expr {
+        self.parse_matcher_expr(word)
+    }
+
+    /// Returns an `Expr` rather than a single `Matcher` because some fields
+    /// expand: `ext:png,mp4` becomes an OR of two exact extension tests.
+    fn parse_matcher_expr(&self, word: &str) -> Expr {
+        let (field, value) = match word.find(':') {
+            Some(i) if i > 0 && !word[..i].contains(['*', '?']) => (&word[..i], &word[i + 1..]),
+            _ => ("", word),
+        };
+        let lfield = field.to_ascii_lowercase();
+        if matches!(lfield.as_str(), "ext" | "e") && value.contains(',') {
+            let parts: Vec<Expr> = value
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| Expr::Term(Matcher::Ext(Pattern::parse(s))))
+                .collect();
+            return match parts.len() {
+                0 => Expr::Term(Matcher::Unsupported(word.to_string())),
+                1 => parts.into_iter().next().unwrap(),
+                _ => Expr::Or(parts),
+            };
+        }
+        Expr::Term(self.matcher(lfield.as_str(), value, word))
+    }
+
+    fn matcher(&self, field: &str, value: &str, word: &str) -> Matcher {
+        match field {
+            "" | "name" | "n" => Matcher::Name(Pattern::parse(value)),
+            "path" | "p" | "in" => Matcher::Path(Pattern::parse(value)),
+            "ext" | "e" => Matcher::Ext(Pattern::parse(value)),
+            "size" | "s" => match parse_size(value) {
+                Some((op, v)) => Matcher::Size(op, v),
+                None => Matcher::Unsupported(word.to_string()),
+            },
+            "modified" | "mtime" | "m" | "dm" => match parse_time(value, self.now) {
+                Some(spec) => Matcher::Time(TimeField::Modified, spec),
+                None => Matcher::Unsupported(word.to_string()),
+            },
+            "created" | "ctime" | "c" | "dc" => match parse_time(value, self.now) {
+                Some(spec) => Matcher::Time(TimeField::Created, spec),
+                None => Matcher::Unsupported(word.to_string()),
+            },
+            "type" | "t" => match FileType::parse(&value.to_ascii_lowercase()) {
+                Some(t) => Matcher::Type(t),
+                None => Matcher::Ext(Pattern::parse(value)),
+            },
+            "is" | "kind" => match value.to_ascii_lowercase().as_str() {
+                "dir" | "folder" => Matcher::Kind(Kind::Dir),
+                "file" => Matcher::Kind(Kind::File),
+                "hidden" => Matcher::Kind(Kind::Hidden),
+                _ => Matcher::Unsupported(word.to_string()),
+            },
+            // Recognised but out of scope for the filename engine.
+            "content" | "text" | "body" => Matcher::Unsupported(word.to_string()),
+            _ => Matcher::Name(Pattern::parse(word)),
+        }
+    }
+}
+
+fn parse_size(v: &str) -> Option<(CmpOp, u64)> {
+    let (op, rest) = split_op(v)?;
+    let rest = rest.trim();
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let num: f64 = rest[..digits_end].parse().ok()?;
+    let unit = rest[digits_end..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((op, (num * mult) as u64))
+}
+
+fn parse_time(v: &str, now: i64) -> Option<TimeSpec> {
+    let lower = v.trim().to_ascii_lowercase();
+    // Keywords.
+    match lower.as_str() {
+        "today" => {
+            let midnight = now - (now.rem_euclid(86_400));
+            return Some(TimeSpec::At(CmpOp::Ge, midnight));
+        }
+        "yesterday" => {
+            let midnight = now - now.rem_euclid(86_400);
+            return Some(TimeSpec::At(CmpOp::Ge, midnight - 86_400));
+        }
+        "thisweek" | "week" => return Some(TimeSpec::Age(CmpOp::Le, 7 * 86_400)),
+        "thismonth" | "month" => return Some(TimeSpec::Age(CmpOp::Le, 30 * 86_400)),
+        "thisyear" | "year" => return Some(TimeSpec::Age(CmpOp::Le, 365 * 86_400)),
+        _ => {}
+    }
+
+    let (op, rest) = split_op(&lower)?;
+    let rest = rest.trim();
+
+    // Absolute date: YYYY-MM-DD.
+    if rest.len() == 10 && rest.as_bytes()[4] == b'-' {
+        let y: i64 = rest[0..4].parse().ok()?;
+        let m: i64 = rest[5..7].parse().ok()?;
+        let d: i64 = rest[8..10].parse().ok()?;
+        return Some(TimeSpec::At(op, days_from_civil(y, m, d) * 86_400));
+    }
+
+    // Relative age: 7d / 2h / 30m / 45s.
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let num: i64 = rest[..digits_end].parse().ok()?;
+    let mult = match rest[digits_end..].trim() {
+        "s" | "sec" => 1,
+        "m" | "min" => 60,
+        "h" | "hour" => 3_600,
+        "d" | "day" => 86_400,
+        "w" | "week" => 7 * 86_400,
+        "mo" | "month" => 30 * 86_400,
+        "y" | "year" => 365 * 86_400,
+        _ => return None,
+    };
+    Some(TimeSpec::Age(op, num * mult))
+}
+
+fn split_op(v: &str) -> Option<(CmpOp, &str)> {
+    let v = v.trim();
+    for (pat, op) in [
+        (">=", CmpOp::Ge),
+        ("<=", CmpOp::Le),
+        (">", CmpOp::Gt),
+        ("<", CmpOp::Lt),
+        ("=", CmpOp::Eq),
+        ("", CmpOp::Eq),
+    ] {
+        if let Some(rest) = v.strip_prefix(pat) {
+            return Some((op, rest));
+        }
+    }
+    None
+}
+
+/// Howard Hinnant's `days_from_civil`.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn term(q: &str) -> Matcher {
+        match Query::parse(q, NOW).expr {
+            Expr::Term(m) => m,
+            other => panic!("expected term, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_word_is_substring() {
+        assert_eq!(
+            term("chrome"),
+            Matcher::Name(Pattern::Substring(b"chrome".to_vec()))
+        );
+    }
+
+    #[test]
+    fn wildcards() {
+        assert_eq!(
+            term("chrome*"),
+            Matcher::Name(Pattern::Prefix(b"chrome".to_vec()))
+        );
+        assert_eq!(
+            term("*.png"),
+            Matcher::Name(Pattern::Suffix(b".png".to_vec()))
+        );
+        assert_eq!(
+            term("*chrome*"),
+            Matcher::Name(Pattern::Substring(b"chrome".to_vec()))
+        );
+        assert_eq!(
+            term("rep?rt*"),
+            Matcher::Name(Pattern::Glob(b"rep?rt*".to_vec()))
+        );
+    }
+
+    #[test]
+    fn exact_operator() {
+        assert_eq!(
+            term("name:=chrome.exe"),
+            Matcher::Name(Pattern::Exact(b"chrome.exe".to_vec()))
+        );
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(
+            term("size:>1GB"),
+            Matcher::Size(CmpOp::Gt, 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            term("size:<10mb"),
+            Matcher::Size(CmpOp::Lt, 10 * 1024 * 1024)
+        );
+        assert_eq!(term("size:1024"), Matcher::Size(CmpOp::Eq, 1024));
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(
+            term("modified:<7d"),
+            Matcher::Time(TimeField::Modified, TimeSpec::Age(CmpOp::Lt, 7 * 86_400))
+        );
+        assert_eq!(
+            term("created:>2024-01-01"),
+            Matcher::Time(
+                TimeField::Created,
+                TimeSpec::At(CmpOp::Gt, days_from_civil(2024, 1, 1) * 86_400)
+            )
+        );
+    }
+
+    #[test]
+    fn grouping_and_not() {
+        let q = Query::parse("(a | b) !c", NOW);
+        match q.expr {
+            Expr::And(v) => {
+                assert_eq!(v.len(), 2);
+                assert!(matches!(v[0], Expr::Or(_)));
+                assert!(matches!(v[1], Expr::Not(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_match(b"*.png", b"logo.png"));
+        assert!(glob_match(b"rep?rt*", b"report-2024.pdf"));
+        assert!(!glob_match(b"*.png", b"logo.jpg"));
+        assert!(glob_match(b"a*b*c", b"axxbyyc"));
+    }
+
+    #[test]
+    fn contains_edge() {
+        assert!(contains(b"chrome.exe", b"rome"));
+        assert!(!contains(b"chrome.exe", b"zzz"));
+        assert!(contains(b"abc", b""));
+        assert!(!contains(b"ab", b"abc"));
+    }
+}

@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # The Windows job is the important one: it compiles the NTFS backend and
+      # runs the USN_RECORD parser tests, which cannot execute on macOS/Linux.
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Build release
+        run: cargo build --release
+
+  smoke:
+    name: cli smoke / ${{ matrix.os }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: End-to-end index / search / verify / bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/fastfind"
+          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+
+          FIX="$RUNNER_TEMP/ff-fixture"
+          DB="$RUNNER_TEMP/ff-db"
+          rm -rf "$FIX" "$DB"
+          mkdir -p "$FIX/Users/Kevin/Documents" "$FIX/Users/Kevin/Downloads"
+          echo "hello" > "$FIX/Users/Kevin/Documents/notes.md"
+          echo "setup" > "$FIX/Users/Kevin/Downloads/chrome_setup.exe"
+          printf 'xxxx' > "$FIX/Users/Kevin/Downloads/video.mp4"
+
+          ./"$BIN" index "$FIX" --db "$DB"
+
+          echo "::group::search chrome"
+          ./"$BIN" search chrome --db "$DB"
+          echo "::endgroup::"
+
+          echo "::group::search ext:mp4"
+          ./"$BIN" search 'ext:mp4' --db "$DB"
+          echo "::endgroup::"
+
+          ./"$BIN" search chrome --db "$DB" | grep -q "chrome_setup.exe"
+          ./"$BIN" search 'ext:mp4' --db "$DB" | grep -q "video.mp4"
+          ./"$BIN" search 'path:Downloads' --db "$DB" | grep -q "chrome_setup.exe"
+          ./"$BIN" search 'name:=notes.md' --db "$DB" | grep -q "notes.md"
+          ./"$BIN" verify --db "$DB" | grep -q "^ok"
+          ./"$BIN" bench --db "$DB" -n 20 | grep -q "chrome"
+          ./"$BIN" stats --db "$DB" | grep -q "nodes"
