@@ -5,22 +5,27 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # macOS only. See the note below.
+  schedule:
+    - cron: '0 4 * * *'
 
 env:
   CARGO_TERM_COLOR: always
 
-# One job per OS, deliberately.
+# Linux and Windows run on every push. macOS runs nightly and on demand.
 #
-# The tests and the CLI smoke tests used to be two matrices, on the theory that a
-# starved macOS runner queue should not hide green Linux/Windows results. In
-# practice the opposite happened: the repository only ever got *one* macOS runner
-# per run, so the second macOS job sat in the queue until GitHub cancelled it at
-# fifteen minutes — and a cancelled job fails the run. Every push went red with
-# five green jobs and one that never started.
+# This repository is only intermittently granted a macOS runner: a queued macOS
+# job is cancelled after fifteen minutes, and a cancelled job fails the whole
+# run. On 2026-12-02 that happened on three consecutive pushes — five green jobs
+# and one that never started, so the badge said "broken" while nothing was.
+# Merging the test and smoke matrices into one job per OS (which is also why the
+# steps below are a single list) reduced the contention but could not fix a
+# starved queue.
 #
-# Merging them keeps both kinds of coverage on every platform, halves the macOS
-# minutes spent, and removes the job that could never be scheduled. `fail-fast`
-# is still off, so a broken Windows job does not hide the Linux one.
+# macOS is the machine this is developed on, so it is exercised on every local
+# `cargo test`; CI's job is to catch what local runs cannot, and that is Windows
+# (the NTFS backend cannot even compile natively on macOS, only type-check via
+# `cargo check --target x86_64-pc-windows-msvc`).
 jobs:
   ci:
     name: ci / ${{ matrix.os }}
@@ -29,8 +34,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
+        os: [ubuntu-latest, windows-latest]
+    steps: &steps
       - uses: actions/checkout@v5
 
       - name: Install Rust
@@ -211,3 +216,10 @@ jobs:
           grep -q "fresh.txt" "$OUT" || { cat "$OUT"; exit 1; }
           ./"$BIN" verify --db "$DB" > "$OUT" 2>&1
           grep -q "^ok" "$OUT" || { cat "$OUT"; exit 1; }
+
+  macos:
+    name: ci / macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 30
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps: *steps

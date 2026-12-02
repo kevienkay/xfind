@@ -213,9 +213,12 @@ cargo build --release
 
 Phase 2 结束时，每次 push 都是"5 个绿 + 1 个 cancelled"，而 cancelled 会让整次 run 失败：`test / macos-latest` 排队 15 分钟后被 GitHub 取消。
 
-原因是这个仓库每次 run 只能拿到**一个** macOS runner：`cli smoke / macos-latest` 拿到并跑完了，`test / macos-latest` 一直在队列里，15 分钟后被取消。两个 macOS job 抢一个名额，第二个永远轮不到。
+两步处理：
 
-改成**每个平台一个 job**（`cargo test` + release build + 三组 CLI 冒烟），macOS 只排一次队，minutes 减半，那个永远排不上的 job 消失了。
+1. **每个平台一个 job**（`cargo test` + release build + 三组 CLI 冒烟）。两个 macOS job 抢一个名额，第二个永远轮不到 —— 合并后 macOS 只排一次队，minutes 减半。
+2. **macOS 改为每晚 + 手动**（`schedule` / `workflow_dispatch`）。合并之后仍然复现了一次：单 macOS job 排队 15 分钟被取消。这个仓库拿不到稳定的 macOS runner，而 cancelled 会判整次 run 失败 —— 于是徽章在"什么都没坏"的时候显示"坏了"。push 现在只覆盖 Linux + Windows，这两个平台永远有 runner。
+
+macOS 本来就是这个项目的开发机，每次本地 `cargo test` 都会跑到；CI 真正不可替代的是 Windows（NTFS 后端在 macOS 上连编译都不行，只能 `cargo check --target`）。所以这不是"放弃 macOS 覆盖"，是把不稳定的那部分挪到不阻塞 push 的时间窗。
 
 新增的冒烟断言覆盖这一阶段的三条路径：
 
