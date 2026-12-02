@@ -132,6 +132,23 @@ pub fn diff_dir(
     out
 }
 
+/// Drop `Remove` entries for identities that still exist in the same batch.
+///
+/// POSIX recycles inode numbers immediately, so `rm old.txt` followed by
+/// `mkdir later` inside one batch can hand `later` the inode of `old.txt`. The
+/// batch then contains "upsert FRN X as later" *and* "remove FRN X", and since a
+/// directory removal purges its subtree, applying both deletes the new directory
+/// and everything inside it.
+///
+/// Identity is the FRN, so the resolution is unambiguous: if the FRN still
+/// exists somewhere under the root, there is nothing to remove — the node has
+/// simply been reused. Returns the number of removals dropped.
+pub fn drop_reused_removals(changes: &mut Vec<Change>, alive: &HashSet<u64>) -> usize {
+    let before = changes.len();
+    changes.retain(|c| !matches!(c, Change::Remove { frn } if alive.contains(frn)));
+    before - changes.len()
+}
+
 /// How a resumed session was brought up to date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
@@ -157,7 +174,7 @@ impl Strategy {
 mod tests {
     use super::*;
     use crate::engine::IndexBuilder;
-    use crate::model::ATTR_DIRECTORY;
+    use crate::model::{ATTR_DIRECTORY, SIZE_UNKNOWN};
 
     fn snap() -> Snapshot {
         let mut b = IndexBuilder::new(16, 1, b'/');
@@ -259,6 +276,48 @@ mod tests {
             Change::Upsert { parent_frn, .. } => assert_eq!(*parent_frn, 77),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn a_recycled_inode_does_not_delete_the_new_entry() {
+        // `rm old.txt` then `mkdir later` in one batch: on ext4 `later` gets
+        // old.txt's inode. Without the filter, the remove tombstones the node
+        // that was just renamed to `later` and purges everything under it.
+        let mut changes = vec![
+            Change::Upsert {
+                frn: 3,
+                parent_frn: 1,
+                name: "later".to_string(),
+                size: SIZE_UNKNOWN,
+                mtime: 0,
+                ctime: 0,
+                attrs: ATTR_DIRECTORY,
+            },
+            Change::Upsert {
+                frn: 30,
+                parent_frn: 3,
+                name: "deep.txt".to_string(),
+                size: 1,
+                mtime: 0,
+                ctime: 0,
+                attrs: 0,
+            },
+            Change::Remove { frn: 3 },
+        ];
+        let alive: HashSet<u64> = [3u64, 30].into_iter().collect();
+        assert_eq!(drop_reused_removals(&mut changes, &alive), 1);
+        assert_eq!(changes.len(), 2);
+
+        let live = crate::live::LiveIndex::new(snap());
+        live.apply(&changes);
+        let paths: Vec<String> = live.read(|s| {
+            (0..s.table.len() as u32)
+                .filter(|&n| !s.table.is_deleted(n))
+                .map(|n| s.path_of(n))
+                .collect()
+        });
+        assert!(paths.iter().any(|p| p == "/later"), "{paths:?}");
+        assert!(paths.iter().any(|p| p == "/later/deep.txt"), "{paths:?}");
     }
 
     #[test]

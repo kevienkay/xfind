@@ -44,7 +44,9 @@ apps/cli/src/main.rs           新增：catchup 命令；watch 启动即追赶�
 
 真正需要设计的是第二种。
 
-## 3. 一个被证伪的假设（对方案的第五处修正）
+## 3. 两个只有实测才能发现的坑
+
+### 3.1 一个被证伪的假设（对方案的第五处修正）
 
 我最初的想法是：
 
@@ -83,6 +85,33 @@ run3: 0 readdir                    129 ms   ← 收敛
 ```
 
 **代价的诚实说法**：519,518 节点 / 59,694 目录，全量扫描 8.65 s（550k 次 syscall），探测 77 ms（60k 次 `lstat`）。**112 倍**。这已经足够让"打开即用"成立，但它不是 O(1) —— 真正的 O(变更数) 只有日志能给，而那需要 FSEvents 的持久化事件 id（macOS 有，但 `notify` 不暴露，要自己接 `FSEventsStream`）。
+
+### 3.2 inode 复用：同一批次里的删除与新建
+
+CI 上 Linux 的 smoke 挂了一次，而 macOS 和本地全绿。日志：
+
+```text
+dir .../ff-catch      fresh=3 +1 -0
+dir .../ff-catch/sub  fresh=2 +2 -1
+dir .../ff-catch/keep fresh=1 +0 -0
+dir .../ff-catch/later node=None fresh=1 +1 -0
+re-walked changed directories only · +4 -1 · 6 nodes
+```
+
+四个目录的差异全对，`later/deep.txt` 也生成了变更，但最终索引里只有 6 个节点 —— `deep.txt` 不见了。
+
+原因：批次里有 `rm old.txt` 和 `mkdir later`，而 **ext4 会立刻回收 inode**，于是 `later` 拿到的正是 `old.txt` 的 inode。变更列表因此同时包含「把 FRN X 改名为 later」和「删除 FRN X」。`Remove` 作用于目录时会连带 tombstone 整棵子树，所以先改名、再删除，`later` 连同它刚插入的 `deep.txt` 一起消失。
+
+这不是实现错误，是**身份模型的边界**：FRN 是身份，那么"同一个 FRN 既被删除又存在"就是自相矛盾的输入。正确解只有一条 —— 如果这个身份在批次结束时仍然存在，就**没有东西需要删除**，节点只是被复用了。
+
+```rust
+// catchup::drop_reused_removals
+changes.retain(|c| !matches!(c, Change::Remove { frn } if alive.contains(frn)));
+```
+
+`alive` 必须是**整棵树**的（不是单个目录的）：`old.txt` 在 `sub/` 里被删，`later` 在根下新建，两个目录的 `diff_dir` 各自只看自己，跨目录的复用只有全局集合能看见。这条过滤同时加在了停机追赶和实时监听（`reconcile_batch`）两条路径上 —— 实时路径有完全相同的暴露面，只是事件按路径到达，顺序掩盖了它。
+
+APFS 不会这么快回收 inode，所以本地永远复现不出来。**这个 bug 只有 CI 能抓到**，而 CI 抓它的前提是脚本真的做了 `rm` + `mkdir` + 查询结果。
 
 **不承诺的东西**（写在代码注释和 README 里，不藏在文档角落）：
 

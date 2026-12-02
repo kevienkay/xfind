@@ -247,6 +247,15 @@ pub fn catch_up(
 
     let children = ChildrenIndex::build(&snap.table);
 
+    // Every identity that still exists somewhere under the root. A batch may
+    // contain both `rm old.txt` and `mkdir later`, and POSIX recycles inodes
+    // immediately: `later` then *is* old.txt's inode. Removing that FRN after it
+    // has been reused would delete the new directory — and, because a directory
+    // removal purges its subtree, everything inside it. So removals are filtered
+    // against this set once the whole tree has been walked.
+    let mut alive: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let start = out.len();
+
     // (path, old node, identity, force)
     let mut stack: Vec<(PathBuf, Option<fastfind_core::NodeId>, u64, bool)> = vec![(
         root.to_path_buf(),
@@ -295,7 +304,12 @@ pub fn catch_up(
                     // O(directories), not O(changed directories).
                     report.dirs_pruned += 1;
                     if trace {
-                        eprintln!("  dir {} node={} pruned (mtime {})", dir.display(), n, mtime);
+                        eprintln!(
+                            "  dir {} node={} pruned (mtime {})",
+                            dir.display(),
+                            n,
+                            mtime
+                        );
                     }
                     let mut kids: Vec<(PathBuf, Option<fastfind_core::NodeId>, u64, bool)> =
                         Vec::new();
@@ -385,6 +399,7 @@ pub fn catch_up(
             if is_hidden_name(&name) {
                 attrs |= ATTR_HIDDEN;
             }
+            alive.insert(id);
             if is_dir {
                 subdirs.push((path, id));
             } else {
@@ -430,6 +445,32 @@ pub fn catch_up(
             stack.push((path, child, id, child.is_none()));
         }
     }
+
+    // Drop removals of identities that were reused inside this same batch.
+    let mut kept: Vec<fastfind_core::Change> = out.drain(start..).collect();
+    let dropped = fastfind_core::catchup::drop_reused_removals(&mut kept, &alive);
+    if trace && dropped > 0 {
+        eprintln!("  dropped {dropped} removal(s) of recycled identities");
+    }
+    report.removes = kept
+        .iter()
+        .filter(|c| matches!(c, fastfind_core::Change::Remove { .. }))
+        .count();
+    report.upserts = kept.len() - report.removes;
+    out.extend(kept);
+
+    // Drop removals of identities that were reused inside this same batch.
+    let mut kept: Vec<fastfind_core::Change> = out.drain(start..).collect();
+    let dropped = fastfind_core::catchup::drop_reused_removals(&mut kept, &alive);
+    if trace && dropped > 0 {
+        eprintln!("  dropped {dropped} removal(s) of recycled identities");
+    }
+    report.removes = kept
+        .iter()
+        .filter(|c| matches!(c, fastfind_core::Change::Remove { .. }))
+        .count();
+    report.upserts = kept.len() - report.removes;
+    out.extend(kept);
 
     report.elapsed_ms = started.elapsed().as_millis();
     Ok(report)

@@ -142,8 +142,7 @@ jobs:
             cat "$OUT"; exit 1;
           }
           cat "$OUT"
-          ./"$BIN" stats --db "$DB" | sed -n '1,8p'
-          ./"$BIN" search . --db "$DB" --limit 50 | sed -n '1,20p' || true
+          ./"$BIN" stats --db "$DB" | sed -n '1,8p' 
           # Windows without an admin token cannot open the volume, so it must
           # fall back to the walk rather than fail — hence this exact string.
           grep -q "re-walked changed directories only" "$OUT" || {

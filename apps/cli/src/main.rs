@@ -1178,6 +1178,18 @@ fn reconcile_batch(live: &LiveIndex, root: &Path, paths: &[PathBuf]) -> Vec<Chan
         // present) sharing one FRN, so the upsert has to win.
         // Then shallow paths first, so `mkdir -p a/b` links in one pass even if
         // the child event arrived before its directory.
+        //
+        // One correction before that: `rm a && mkdir b` in a single debounce
+        // window recycles a's inode, so the batch would both upsert and remove
+        // the same identity. If the identity still exists, the removal is stale.
+        let alive: std::collections::HashSet<u64> = upserts
+            .iter()
+            .map(|(_, c)| match c {
+                Change::Upsert { frn, .. } => *frn,
+                Change::Remove { frn } => *frn,
+            })
+            .collect();
+        fastfind_core::catchup::drop_reused_removals(&mut removes, &alive);
         upserts.sort_by_key(|(depth, _)| *depth);
         let mut out = removes;
         out.extend(upserts.into_iter().map(|(_, c)| c));
