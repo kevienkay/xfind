@@ -92,8 +92,20 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
 
     match seed {
         Some(nodes) => {
-            for node in nodes {
+            for &node in &nodes {
                 consider(node, &mut ctx);
+            }
+            // The index is only a candidate generator. Nodes inserted or renamed
+            // since it was built have no postings, so they are evaluated here.
+            // `delta` is empty on a freshly built snapshot, which is the common
+            // case and costs one branch.
+            if !snap.delta.is_empty() {
+                for &node in &snap.delta {
+                    if nodes.binary_search(&node).is_err() {
+                        consider(node, &mut ctx);
+                    }
+                }
+                stats.candidates += snap.delta.len();
             }
         }
         None => {
@@ -268,6 +280,10 @@ fn seed_candidates(snap: &Snapshot, e: &Expr) -> Option<(Vec<NodeId>, MatchKind,
             MatchKind::Glob
         }
     };
+    // Sorted and deduplicated so the delta merge can binary-search it, and so a
+    // name shared by several nodes is evaluated once per node.
+    out.sort_unstable();
+    out.dedup();
     Some((out, kind, literal))
 }
 

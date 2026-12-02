@@ -21,6 +21,20 @@ pub struct Snapshot {
     pub names: NamePool,
     pub index: NameIndex,
     pub roots: Vec<NodeId>,
+    /// Nodes whose *name* changed, or that were inserted, since `index` was
+    /// built. Sorted and deduplicated.
+    ///
+    /// The name index is only a **candidate generator**: correctness comes from
+    /// re-evaluating the whole expression against the current table. So the only
+    /// thing an incremental update must guarantee is that the candidate set
+    /// remains a *superset* of the true match set. Postings that are merely
+    /// stale (old name, deleted node) cost nothing — `eval` filters them out.
+    /// Postings that are *missing* are the danger, and they are exactly what
+    /// this list records. Rebuilding the index clears it.
+    pub delta: Vec<NodeId>,
+    /// Live tombstone count. Kept as a counter so the "should we compact?"
+    /// decision is O(1) rather than an O(n) scan on every batch.
+    pub tombs: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -129,6 +143,113 @@ impl Snapshot {
     pub fn into_arc(self) -> Arc<Snapshot> {
         Arc::new(self)
     }
+
+    // ------------------------------------------------------- path lookup ---
+
+    /// The scan root's display name (its full absolute path).
+    pub fn root_path(&self) -> Option<&[u8]> {
+        self.roots
+            .first()
+            .map(|&r| self.names.get(self.table.name[r as usize]))
+    }
+
+    /// Does this snapshot describe `root`?
+    pub fn describes(&self, root: &[u8]) -> bool {
+        self.root_path().map(|r| r == root).unwrap_or(false)
+    }
+
+    /// Find the child of `parent` named exactly `name`.
+    ///
+    /// This is the primitive that makes deletions cheap without a path index:
+    /// a delete event hands us `(parent dir, file name)`, and one name lookup
+    /// plus a parent comparison resolves it. No `HashMap<PathBuf, FileId>`
+    /// exists, which at 10M files would have cost a gigabyte on its own.
+    pub fn find_child(&self, parent: NodeId, name: &[u8]) -> Option<NodeId> {
+        if let Some(nid) = self.names.lookup(name) {
+            for &n in self.index.nodes_with_name(nid) {
+                let i = n as usize;
+                if self.table.parent[i] == parent && !self.table.is_deleted(n) {
+                    return Some(n);
+                }
+            }
+        }
+        // Names interned or nodes inserted after the index was built have no
+        // postings yet. The delta is small by construction.
+        for &n in &self.delta {
+            let i = n as usize;
+            if self.table.parent[i] == parent
+                && !self.table.is_deleted(n)
+                && self.names.get(self.table.name[i]) == name
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// Resolve an absolute path to a node by walking components from the root.
+    ///
+    /// Used by the change pipeline (a delete event only carries a path, and the
+    /// file is already gone, so `stat` cannot produce its inode). Cost is
+    /// `depth` name lookups — microseconds, on the event path only.
+    pub fn resolve_path(&self, path: &[u8]) -> Option<NodeId> {
+        let (root, root_name) = self
+            .roots
+            .iter()
+            .copied()
+            .filter_map(|r| {
+                let n = self.names.get(self.table.name[r as usize]);
+                is_under(path, n, self.sep).then_some((r, n))
+            })
+            .max_by_key(|(_, n)| n.len())?;
+
+        let mut cur = root;
+        for comp in path[root_name.len()..].split(|&c| c == self.sep) {
+            if comp.is_empty() {
+                continue;
+            }
+            cur = self.find_child(cur, comp)?;
+        }
+        Some(cur)
+    }
+
+    // ------------------------------------------------------- maintenance ---
+
+    /// Rebuild the name index from the current table and drop the delta.
+    ///
+    /// This is the expensive step (O(n log n)); the live index calls it only
+    /// once the delta has grown past a fraction of the corpus, so its cost is
+    /// amortised over thousands of changes.
+    pub fn rebuild_index(&mut self) {
+        self.index = NameIndex::build(&self.names, &self.table);
+        self.delta.clear();
+    }
+
+    /// Drop tombstones and unreachable nodes, then rebuild the index.
+    ///
+    /// Renumbers nodes, so every `NodeId` held by the caller is invalidated —
+    /// only the live index itself may call this, between batches.
+    pub fn compact(&mut self) {
+        let (table, _remap) = crate::table::compact(&mut self.table, &self.roots);
+        self.table = table;
+        self.roots = (0..self.table.len() as NodeId)
+            .filter(|&n| self.table.parent[n as usize] == NODE_NONE)
+            .collect();
+        self.tombs = 0;
+        self.rebuild_index();
+    }
+}
+
+/// `path` is `root` itself or lies underneath it.
+fn is_under(path: &[u8], root: &[u8], sep: u8) -> bool {
+    if !path.starts_with(root) {
+        return false;
+    }
+    // A root of "/" or "C:\" already ends at a boundary.
+    if root.last() == Some(&sep) {
+        return true;
+    }
+    path.len() == root.len() || path.get(root.len()) == Some(&sep)
 }
 
 /// Mutable index under construction.
@@ -269,6 +390,8 @@ impl IndexBuilder {
             names: self.names,
             index,
             roots,
+            delta: Vec::new(),
+            tombs: 0,
         }
     }
 }

@@ -19,11 +19,16 @@ use std::path::Path;
 
 pub mod walk;
 
+#[cfg(any(windows, unix))]
+pub mod watch;
+
 #[cfg(windows)]
 pub mod windows;
 
 #[cfg(unix)]
 pub mod posix;
+
+pub use walk::{stat_path, OwnedEntry};
 
 /// One file, as delivered by a platform backend.
 ///

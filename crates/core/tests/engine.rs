@@ -207,3 +207,131 @@ fn unknown_metadata_does_not_match_time_filters() {
     // But a plain name search still works, which is the whole point.
     assert_eq!(names(&snap, "no-meta").len(), 1);
 }
+
+// ------------------------------------------------------- live index ------
+
+fn live_names(live: &fastfind_core::LiveIndex, q: &str) -> Vec<String> {
+    let query = Query::parse(q, now_unix());
+    let (hits, _) = live.search(&query, 50);
+    live.read(|s| hits.iter().map(|h| s.path_of(h.node)).collect())
+}
+
+#[test]
+fn delta_survives_save_and_reload() {
+    // A node inserted after the last index build has no postings. Persisting the
+    // delta is what keeps it findable across a restart without a rebuild.
+    let live = fastfind_core::LiveIndex::new(tree());
+    live.apply(&[fastfind_core::Change::Upsert {
+        frn: 99,
+        parent_frn: 7,
+        name: "brand-new.log".to_string(),
+        size: 1,
+        mtime: 0,
+        ctime: 0,
+        attrs: 0,
+    }]);
+    assert_eq!(live.delta_len(), 1);
+
+    let mut buf: Vec<u8> = Vec::new();
+    live.read(|s| snapshot::write_snapshot(s, &mut buf).unwrap());
+    let reloaded = snapshot::read_snapshot(&buf).unwrap();
+
+    assert_eq!(reloaded.delta.len(), 1);
+    assert_eq!(names(&reloaded, "brand-new").len(), 1);
+    assert_eq!(
+        names(&reloaded, "brand-new")[0],
+        "/Users/Kevin/Downloads/brand-new.log"
+    );
+}
+
+#[test]
+fn live_index_tracks_rename_and_delete() {
+    let live = fastfind_core::LiveIndex::new(tree());
+    let node = live.read(|s| s.resolve_path(b"/Users/Kevin/Documents/test.txt").unwrap());
+
+    // Rename in place: same FRN, new name.
+    live.apply(&[fastfind_core::Change::Upsert {
+        frn: 5,
+        parent_frn: 4,
+        name: "renamed.txt".to_string(),
+        size: 120,
+        mtime: 0,
+        ctime: 0,
+        attrs: 0,
+    }]);
+    assert!(live_names(&live, "test.txt").is_empty());
+    assert_eq!(
+        live_names(&live, "renamed"),
+        vec!["/Users/Kevin/Documents/renamed.txt".to_string()]
+    );
+    assert_eq!(
+        live.read(|s| s.resolve_path(b"/Users/Kevin/Documents/renamed.txt")),
+        Some(node),
+        "the node id must be stable across a rename"
+    );
+
+    live.apply(&[fastfind_core::Change::Remove { frn: 5 }]);
+    assert!(live_names(&live, "renamed").is_empty());
+    assert!(live.read(|s| s
+        .resolve_path(b"/Users/Kevin/Documents/renamed.txt")
+        .is_none()));
+}
+
+#[test]
+fn deleting_a_directory_hides_the_whole_subtree() {
+    let live = fastfind_core::LiveIndex::new(tree());
+    assert_eq!(live_names(&live, "chrome").len(), 3);
+
+    // Documents/ holds test.txt and notes.md.
+    live.apply(&[fastfind_core::Change::Remove { frn: 4 }]);
+    assert!(live_names(&live, "test.txt").is_empty());
+    assert!(live_names(&live, "notes").is_empty());
+    // Siblings elsewhere are untouched.
+    assert_eq!(live_names(&live, "chrome").len(), 3);
+}
+
+#[test]
+fn incremental_results_match_a_full_rebuild() {
+    // The strongest invariant: after any batch, a live index must answer exactly
+    // like an index built from scratch with the same final state.
+    let live = fastfind_core::LiveIndex::new(tree());
+    live.apply(&[
+        fastfind_core::Change::Upsert {
+            frn: 20,
+            parent_frn: 7,
+            name: "added.txt".to_string(),
+            size: 5,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+        },
+        fastfind_core::Change::Remove { frn: 6 },
+        fastfind_core::Change::Upsert {
+            frn: 8,
+            parent_frn: 7,
+            name: "chrome_final.exe".to_string(),
+            size: 90_000_000,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+        },
+    ]);
+
+    for q in ["chrome", "*.txt", "path:Downloads", "ext:exe", "added"] {
+        let mut a = live_names(&live, q);
+        let mut b = names(
+            &live.read(|s| {
+                // Force a rebuild through a full snapshot round trip.
+                let mut buf = Vec::new();
+                snapshot::write_snapshot(s, &mut buf).unwrap();
+                let mut fresh = snapshot::read_snapshot(&buf).unwrap();
+                fresh.compact();
+                fresh
+            }),
+            q,
+        );
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "query {q} differs between live and rebuilt");
+    }
+}

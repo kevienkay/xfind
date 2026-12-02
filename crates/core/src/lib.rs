@@ -23,6 +23,7 @@ pub mod checkpoint;
 pub mod engine;
 pub mod eval;
 pub mod index;
+pub mod live;
 pub mod model;
 pub mod namepool;
 pub mod query;
@@ -31,6 +32,7 @@ pub mod table;
 
 pub use engine::{IndexBuilder, Snapshot, Stats};
 pub use eval::{search, Hit, SearchStats};
+pub use live::{ApplyStats, Change, LiveIndex, Mutator};
 pub use model::{
     cmp_fold, fold_byte, fold_bytes, fold_case, is_dir, is_hidden, now_unix, split_ext, FileType,
     NameId, NodeId, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, ATTR_SYSTEM, FLAG_DELETED,

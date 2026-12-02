@@ -10,14 +10,21 @@
 //! fastfind stats  [--db DIR]
 //! fastfind bench  [--db DIR] [-n ITER] [--limit N]
 //! fastfind verify [--db DIR]
+//! fastfind watch  [path] [--db DIR] [--once]
 //! ```
 
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fastfind_core::checkpoint::Checkpoint;
 use fastfind_core::model::{is_dir, now_unix, SIZE_UNKNOWN, TIME_UNKNOWN};
-use fastfind_core::{search, snapshot, IndexBuilder, Query, Snapshot};
+use fastfind_core::{
+    search, snapshot, ApplyStats, Change, IndexBuilder, LiveIndex, Query, Snapshot,
+};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -31,6 +38,7 @@ fn main() {
         "stats" => cmd_stats(&argv[1..]),
         "bench" => cmd_bench(&argv[1..]),
         "verify" => cmd_verify(&argv[1..]),
+        "watch" => cmd_watch(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0
@@ -58,6 +66,7 @@ USAGE
   fastfind stats                    index statistics and memory footprint
   fastfind bench                    latency benchmark suite
   fastfind verify                   check index invariants
+  fastfind watch [path]             keep the index live, query it interactively
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
@@ -65,6 +74,10 @@ OPTIONS
   --stat            fill size/mtime by stat-ing the result files
   --json            machine-readable output
   -n <iterations>   bench iterations (default 200)
+  --once            watch: apply one batch, then exit (used by CI)
+  --timeout <secs>  watch: exit when idle this long (default 30)
+  --save-interval <secs>
+                    watch: persist the snapshot this often (0 = never, default 10)
 
 QUERY SYNTAX
   chrome                  substring on the file name
@@ -93,13 +106,22 @@ fn cmd_index(argv: &[String]) -> i32 {
     };
     let db = args.db_dir();
     let root = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
+    match build_index(&root, &db, false) {
+        Some(_) => 0,
+        None => 1,
+    }
+}
 
-    println!("scanning {}", root.display());
+/// Scan `root`, build a snapshot and persist it with a matching checkpoint.
+fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
     let volume_id = fnv32(root.to_string_lossy().as_bytes());
     let mut builder = IndexBuilder::new(1 << 16, volume_id, fastfind_platform::separator());
 
+    if !quiet {
+        println!("scanning {}", root.display());
+    }
     let scan_started = Instant::now();
-    let report = match fastfind_platform::scan(&root, &mut |e| {
+    let report = match fastfind_platform::scan(root, &mut |e| {
         builder.upsert(
             e.frn,
             e.parent_frn,
@@ -113,7 +135,7 @@ fn cmd_index(argv: &[String]) -> i32 {
         Ok(r) => r,
         Err(e) => {
             eprintln!("scan failed: {e}");
-            return 1;
+            return None;
         }
     };
     let scan_ms = scan_started.elapsed();
@@ -123,11 +145,11 @@ fn cmd_index(argv: &[String]) -> i32 {
     let build_ms = build_started.elapsed();
 
     let stats = snap.stats();
-    let dir = volume_dir(&db, &root);
+    let dir = volume_dir(db, root);
     let snap_path = dir.join("snapshot.bin");
     if let Err(e) = snapshot::save(&snap, &snap_path) {
         eprintln!("cannot write snapshot: {e}");
-        return 1;
+        return None;
     }
     let snap_bytes = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
 
@@ -137,37 +159,39 @@ fn cmd_index(argv: &[String]) -> i32 {
     cp.index_version = fastfind_core::checkpoint::INDEX_VERSION;
     if let Err(e) = cp.save(&dir.join("checkpoint.bin")) {
         eprintln!("cannot write checkpoint: {e}");
-        return 1;
+        return None;
     }
 
-    println!(
-        "  files      {:>12}\n  dirs       {:>12}\n  scan       {:>12}\n  build      {:>12}",
-        num(report.files),
-        num(report.dirs),
-        ms(scan_ms),
-        ms(build_ms)
-    );
-    if report.errors > 0 {
-        println!("  skipped    {:>12} (unreadable)", num(report.errors));
+    if !quiet {
+        println!(
+            "  files      {:>12}\n  dirs       {:>12}\n  scan       {:>12}\n  build      {:>12}",
+            num(report.files),
+            num(report.dirs),
+            ms(scan_ms),
+            ms(build_ms)
+        );
+        if report.errors > 0 {
+            println!("  skipped    {:>12} (unreadable)", num(report.errors));
+        }
+        println!(
+            "  nodes      {:>12}\n  names      {:>12}  arena {}\n  index      {:>12}  {} trigrams, {} postings\n  total RAM  {:>12}",
+            num(stats.nodes as u64),
+            num(stats.names as u64),
+            human_bytes(stats.name_arena_bytes as u64),
+            human_bytes(stats.index_bytes as u64),
+            num(stats.trigrams as u64),
+            num(stats.postings as u64),
+            human_bytes(stats.total_bytes() as u64)
+        );
+        println!(
+            "  snapshot   {:>12}  {}\n  checkpoint {:>12}  generation {}",
+            human_bytes(snap_bytes),
+            snap_path.display(),
+            "written",
+            snap.generation
+        );
     }
-    println!(
-        "  nodes      {:>12}\n  names      {:>12}  arena {}\n  index      {:>12}  {} trigrams, {} postings\n  total RAM  {:>12}",
-        num(stats.nodes as u64),
-        num(stats.names as u64),
-        human_bytes(stats.name_arena_bytes as u64),
-        human_bytes(stats.index_bytes as u64),
-        num(stats.trigrams as u64),
-        num(stats.postings as u64),
-        human_bytes(stats.total_bytes() as u64)
-    );
-    println!(
-        "  snapshot   {:>12}  {}\n  checkpoint {:>12}  generation {}",
-        human_bytes(snap_bytes),
-        snap_path.display(),
-        "written",
-        snap.generation
-    );
-    0
+    Some(snap)
 }
 
 fn cmd_search(argv: &[String]) -> i32 {
@@ -355,7 +379,449 @@ fn cmd_bench(argv: &[String]) -> i32 {
             hits
         );
     }
+
+    bench_updates(snap);
     0
+}
+
+/// Incremental update latency.
+///
+/// The number that decides whether the product feels alive: how long does a
+/// batch of filesystem changes take to become searchable? It is flat in corpus
+/// size until the delta crosses its threshold, at which point one batch pays for
+/// an index rebuild — so that batch is measured explicitly rather than hidden in
+/// an average.
+fn bench_updates(snap: Snapshot) {
+    let root_frn = match snap.roots.first() {
+        Some(&r) => snap.table.frn[r as usize],
+        None => return,
+    };
+    let live = LiveIndex::new(snap);
+
+    println!();
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "incremental batch", "latency", "per item", "delta", "note"
+    );
+    println!("{}", "-".repeat(76));
+
+    let base = 1_000_000_000u64;
+    let mk = |frn: u64, parent_frn: u64, name: String| Change::Upsert {
+        frn,
+        parent_frn,
+        name,
+        size: 0,
+        mtime: 0,
+        ctime: 0,
+        attrs: 0,
+    };
+
+    // The first mutation after a load pays one-time costs: page faults on every
+    // table column, first write-lock acquisition. Measured separately so it does
+    // not inflate the rows that matter.
+    let t = Instant::now();
+    live.apply(&[mk(base + 999_999, root_frn, "ff-cold.tmp".into())]);
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "first batch (cold)",
+        us(t.elapsed().as_micros()),
+        "-",
+        1,
+        "one-time"
+    );
+
+    let mut next = base;
+    for size in [1usize, 100, 1_000, 10_000] {
+        let changes: Vec<Change> = (0..size)
+            .map(|i| {
+                mk(
+                    next + i as u64,
+                    root_frn,
+                    format!("ff-bench-{}.tmp", next + i as u64),
+                )
+            })
+            .collect();
+        next += size as u64;
+
+        let t = Instant::now();
+        let st = live.apply(&changes);
+        let d = t.elapsed();
+        println!(
+            "{:<30} {:>10} {:>9} {:>8}  {}",
+            format!("insert {size}"),
+            us(d.as_micros()),
+            us(d.as_micros() / size.max(1) as u128),
+            st.delta,
+            if st.compacted {
+                "compacted"
+            } else if st.rebuilt {
+                "index rebuilt"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // With an 11k delta outstanding, a query for a node that exists *only* in the
+    // delta proves the merge works and shows what it costs.
+    let t = Instant::now();
+    let q = Query::parse("ff-bench-1000000005.tmp", now_unix());
+    let (hits, stats) = live.search(&q, 5);
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "search (delta 11k)",
+        us(t.elapsed().as_micros()),
+        "-",
+        stats.candidates,
+        format!("{} hit(s), index + delta", hits.len())
+    );
+
+    let victims: Vec<u64> = (base..base + 5_000).collect();
+    let changes: Vec<Change> = victims.iter().map(|&frn| Change::Remove { frn }).collect();
+    let t = Instant::now();
+    let st = live.apply(&changes);
+    let d = t.elapsed();
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "delete 5000",
+        us(d.as_micros()),
+        us(d.as_micros() / 5_000),
+        st.delta,
+        if st.rebuilt { "index rebuilt" } else { "" }
+    );
+
+    let n = live.node_count();
+    let size = (n / 16).max(4096) + 1;
+    let changes: Vec<Change> = (0..size)
+        .map(|i| {
+            mk(
+                next + i as u64,
+                root_frn,
+                format!("ff-flood-{}.tmp", next + i as u64),
+            )
+        })
+        .collect();
+    let t = Instant::now();
+    let st = live.apply(&changes);
+    let d = t.elapsed();
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        format!("insert {size} (threshold)"),
+        us(d.as_micros()),
+        us(d.as_micros() / size.max(1) as u128),
+        st.delta,
+        if st.rebuilt {
+            "index rebuilt"
+        } else {
+            "no rebuild?"
+        }
+    );
+
+    let t = Instant::now();
+    let q = Query::parse("ff-flood-", now_unix());
+    let (hits, _) = live.search(&q, 5);
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "search (delta flushed)",
+        us(t.elapsed().as_micros()),
+        "-",
+        hits.len(),
+        "index only"
+    );
+}
+
+// --------------------------------------------------------------- watch ----
+
+fn cmd_watch(argv: &[String]) -> i32 {
+    let args = Args::parse(argv);
+    let target = args.pos.first().cloned().unwrap_or_else(|| ".".to_string());
+    let root = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
+    let db = args.db_dir();
+    let once = args.has("once");
+    let idle: u64 = args
+        .flag("timeout")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let save_every: u64 = args
+        .flag("save-interval")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let limit: usize = args
+        .flag("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+
+    let dir = volume_dir(&db, &root);
+    let snap_path = dir.join("snapshot.bin");
+    let root_bytes = root.to_string_lossy().into_owned();
+
+    let snap = match snapshot::load(&snap_path) {
+        Ok(s) if s.describes(root_bytes.as_bytes()) => {
+            println!(
+                "loaded  {} nodes · generation {} · {}",
+                num(s.table.len() as u64),
+                s.generation,
+                snap_path.display()
+            );
+            s
+        }
+        Ok(_) => {
+            println!(
+                "index at {} belongs to a different root; rebuilding",
+                snap_path.display()
+            );
+            match build_index(&root, &db, true) {
+                Some(s) => s,
+                None => return 1,
+            }
+        }
+        Err(_) => match build_index(&root, &db, true) {
+            Some(s) => s,
+            None => return 1,
+        },
+    };
+
+    let live = Arc::new(LiveIndex::new(snap));
+    let watcher = match fastfind_platform::watch::watch(&root) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cannot watch {}: {e}", root.display());
+            return 1;
+        }
+    };
+
+    println!(
+        "ready   {}  ({} nodes){}",
+        root.display(),
+        num(live.node_count() as u64),
+        if once {
+            ""
+        } else {
+            "  — type a query, :quit to exit"
+        }
+    );
+    let _ = std::io::stdout().flush();
+
+    let (done_tx, done_rx) = mpsc::channel::<ApplyStats>();
+    let live_w = live.clone();
+    let root_w = root.clone();
+    let snap_w = snap_path.clone();
+
+    // Only the writer thread ever persists the snapshot. Saving from two threads
+    // would race on the same `.tmp` path and could publish a half-written file.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_w = shutdown.clone();
+
+    let writer = std::thread::spawn(move || {
+        let mut last_save = Instant::now();
+        let mut last_event = Instant::now();
+        let mut applied = ApplyStats::default();
+        loop {
+            // A short first timeout keeps shutdown responsive: the loop wakes up
+            // 5x a second and checks whether anyone asked it to stop.
+            let batch = watcher.recv_batch(
+                Some(Duration::from_millis(200)),
+                Duration::from_millis(120),
+                Duration::from_millis(400),
+            );
+
+            if let Some(paths) = batch {
+                last_event = Instant::now();
+                let changes = reconcile_batch(&live_w, &root_w, &paths);
+                if !changes.is_empty() {
+                    let started = Instant::now();
+                    let st = live_w.apply(&changes);
+                    let took = started.elapsed();
+                    applied = st;
+
+                    print!(
+                        "  {}  +{} ~{} -{}  purged {}  delta {}  apply {}",
+                        clock(),
+                        st.inserted,
+                        st.updated,
+                        st.removed,
+                        st.purged,
+                        st.delta,
+                        us(took.as_micros())
+                    );
+                    if st.compacted {
+                        print!("  (compacted)");
+                    } else if st.rebuilt {
+                        print!("  (index rebuilt)");
+                    }
+                    if st.orphaned > 0 {
+                        print!("  ({} awaiting parent)", st.orphaned);
+                    }
+                    println!();
+                    let _ = std::io::stdout().flush();
+
+                    if once {
+                        break;
+                    }
+                }
+            } else if shutdown_w.load(Ordering::Relaxed)
+                || last_event.elapsed() >= Duration::from_secs(idle)
+            {
+                break;
+            }
+
+            if save_every > 0 && last_save.elapsed() >= Duration::from_secs(save_every) {
+                if let Err(e) = live_w.save(&snap_w) {
+                    eprintln!("save failed: {e}");
+                }
+                last_save = Instant::now();
+            }
+        }
+        if let Err(e) = live_w.save(&snap_w) {
+            eprintln!("save failed: {e}");
+        }
+        let _ = done_tx.send(applied);
+    });
+
+    if once {
+        // The writer stops on its own: either a batch landed, or the idle
+        // timeout expired. Either way the process must not hang in CI.
+        let st = done_rx.recv().unwrap_or_default();
+        let _ = writer.join();
+        return if st.changed() > 0 { 0 } else { 3 };
+    }
+
+    let stdin = std::io::stdin();
+    // A prompt is noise when stdin is a pipe (scripts, CI); it also corrupts the
+    // event log, which lands on the same stream.
+    let interactive = std::io::stdin().is_terminal();
+    let mut line = String::new();
+    loop {
+        if interactive {
+            print!("> ");
+            let _ = std::io::stdout().flush();
+        }
+        line.clear();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let q = line.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if q == ":quit" || q == ":q" {
+            break;
+        }
+        if q == ":stats" {
+            live.read(|s| {
+                let st = s.stats();
+                println!(
+                    "  nodes {} · names {} · delta {} · ram {}",
+                    num(st.nodes as u64),
+                    num(st.names as u64),
+                    s.delta.len(),
+                    human_bytes(st.total_bytes() as u64)
+                );
+            });
+            continue;
+        }
+
+        let started = Instant::now();
+        let query = Query::parse(q, now_unix());
+        let (hits, stats) = live.search(&query, limit);
+        let took = started.elapsed().as_micros();
+        let rows: Vec<(String, u64, i64)> = live.read(|s| {
+            hits.iter()
+                .map(|h| {
+                    let i = h.node as usize;
+                    (s.path_of(h.node), s.table.size[i], s.table.mtime[i])
+                })
+                .collect()
+        });
+        for (path, size, mtime) in &rows {
+            println!(
+                "{:>10}  {:>16}  {}",
+                size_label(*size),
+                fmt_time(*mtime),
+                path
+            );
+        }
+        println!(
+            "  {} hit(s) · {} candidate(s) · {}",
+            rows.len(),
+            num(stats.candidates as u64),
+            us(took)
+        );
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = writer.join();
+    0
+}
+
+/// Turn changed paths into identity-resolved changes.
+///
+/// Stat-ing the *end state* rather than interpreting event kinds is what makes
+/// this robust: FSEvents coalesces, inotify duplicates, and neither reports both
+/// halves of a rename consistently. Two `lstat` calls per path is the entire
+/// cost of an event; everything else is an index lookup.
+fn reconcile_batch(live: &LiveIndex, root: &Path, paths: &[PathBuf]) -> Vec<Change> {
+    live.read(|snap| {
+        let mut removes: Vec<Change> = Vec::new();
+        let mut upserts: Vec<(usize, Change)> = Vec::new();
+
+        for path in paths {
+            match fastfind_platform::stat_path(path) {
+                Ok(e) => {
+                    // The scan root is its own parent; every backend marks a
+                    // root that way.
+                    let parent_frn = if path.as_path() == root {
+                        e.frn
+                    } else {
+                        e.parent_frn
+                    };
+                    upserts.push((
+                        path.components().count(),
+                        Change::Upsert {
+                            frn: e.frn,
+                            parent_frn,
+                            name: e.name,
+                            size: e.size,
+                            mtime: e.mtime,
+                            ctime: e.ctime,
+                            attrs: e.attrs,
+                        },
+                    ));
+                }
+                Err(_) => {
+                    // Gone: the inode is no longer obtainable, so resolve the
+                    // identity through (parent, name) in the index.
+                    let bytes = path.to_string_lossy();
+                    if let Some(node) = snap.resolve_path(bytes.as_bytes()) {
+                        removes.push(Change::Remove {
+                            frn: snap.table.frn[node as usize],
+                        });
+                    }
+                }
+            }
+        }
+
+        // Deletions first. A rename shows up as (old path missing, new path
+        // present) sharing one FRN, so the upsert has to win.
+        // Then shallow paths first, so `mkdir -p a/b` links in one pass even if
+        // the child event arrived before its directory.
+        upserts.sort_by_key(|(depth, _)| *depth);
+        let mut out = removes;
+        out.extend(upserts.into_iter().map(|(_, c)| c));
+        out
+    })
+}
+
+fn clock() -> String {
+    let secs = now_unix().rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }
 
 fn cmd_verify(argv: &[String]) -> i32 {

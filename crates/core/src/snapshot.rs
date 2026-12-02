@@ -11,6 +11,7 @@
 //!                         | size u64* | mtime i64* | ctime i64*
 //!                         | attrs u32* | flags u8*
 //! roots    u32 count      | node u32*
+//! delta    u32 count      | node u32*
 //! sorted   u32 count      | name_id u32*
 //! trigram  u32 keys       | u32 keys* | u32 offsets (keys+1)*
 //!                         | u32 ids   | u32 ids*
@@ -31,7 +32,7 @@ use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
@@ -105,6 +106,13 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
         put_u32(w, *v)?;
     }
 
+    // Delta: nodes the index could not see when it was built. Persisting it
+    // means a save does not have to rebuild the index first.
+    put_u32(w, snap.delta.len() as u32)?;
+    for v in &snap.delta {
+        put_u32(w, *v)?;
+    }
+
     let (by_off, by_ids, sorted, tri_keys, tri_offs, tri_ids) = snap.index.raw();
     put_u32(w, sorted.len() as u32)?;
     for v in sorted {
@@ -175,11 +183,20 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
     table.attrs = read_u32s(&mut r, n)?;
     table.flags = r.take(n)?.to_vec();
     mark("table-columns");
+    table.reserve(n / 64 + 1024);
     table.rebuild_frn_map();
     mark("frn-map");
 
     let root_count = r.u32()? as usize;
     let roots = read_u32s(&mut r, root_count)?;
+
+    let delta_count = r.u32()? as usize;
+    let delta = read_u32s(&mut r, delta_count)?;
+    let tombs = table
+        .flags
+        .iter()
+        .filter(|f| **f & crate::model::FLAG_DELETED != 0)
+        .count();
 
     let sorted_count = r.u32()? as usize;
     let sorted = read_u32s(&mut r, sorted_count)?;
@@ -203,6 +220,8 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
         names,
         index,
         roots,
+        delta,
+        tombs,
     })
 }
 

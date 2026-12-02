@@ -250,6 +250,22 @@ impl FileTable {
         self.flags.shrink_to_fit();
     }
 
+    /// Reserve headroom for incremental inserts.
+    ///
+    /// `read_snapshot` builds with `capacity == len`, so the first insert after
+    /// a load reallocates every column — a ~1 ms stall on the first filesystem
+    /// event, for a 40 MB copy. A small over-allocation (1.5%) removes it.
+    pub fn reserve(&mut self, extra: usize) {
+        self.frn.reserve(extra);
+        self.parent.reserve(extra);
+        self.name.reserve(extra);
+        self.size.reserve(extra);
+        self.mtime.reserve(extra);
+        self.ctime.reserve(extra);
+        self.attrs.reserve(extra);
+        self.flags.reserve(extra);
+    }
+
     /// Rebuild the FRN map from the `frn` column (after deserialization).
     pub fn rebuild_frn_map(&mut self) {
         let mut map = FrnMap::with_capacity(self.len());

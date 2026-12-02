@@ -179,6 +179,62 @@ fn ctime_of(md: &fs::Metadata) -> i64 {
         .unwrap_or(TIME_UNKNOWN)
 }
 
+/// One file, owned — the change-pipeline counterpart of [`crate::Entry`].
+///
+/// Events arrive one path at a time, so a borrow tied to the caller's buffer
+/// would not outlive the event; the name is owned here instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedEntry {
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub attrs: u32,
+}
+
+/// Resolve one path to an indexable record, without walking anything.
+///
+/// This is the entire cost of handling a create/modify event: two `lstat`s (the
+/// file and its parent, for the parent's identity) and no directory listing.
+pub fn stat_path(path: &Path) -> io::Result<OwnedEntry> {
+    let md = fs::symlink_metadata(path)?;
+    let (frn, _dev) = identity(&md, path);
+    let parent_frn = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => match fs::symlink_metadata(p) {
+            Ok(pmd) => identity(&pmd, p).0,
+            // Parent vanished between the event and the stat; treat the node as
+            // its own parent and let the batch's late-link pass fix it up.
+            Err(_) => frn,
+        },
+        _ => frn,
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+    let ft = md.file_type();
+    let mut attrs = if ft.is_dir() { ATTR_DIRECTORY } else { 0 };
+    if ft.is_symlink() {
+        attrs |= ATTR_REPARSE_POINT;
+    }
+    if is_hidden_name(&name) {
+        attrs |= ATTR_HIDDEN;
+    }
+
+    Ok(OwnedEntry {
+        frn,
+        parent_frn,
+        name,
+        size: if ft.is_dir() { SIZE_UNKNOWN } else { md.len() },
+        mtime: mtime_of(&md),
+        ctime: ctime_of(&md),
+        attrs,
+    })
+}
+
 #[cfg(unix)]
 pub mod posix_ext {
     //! Re-exports so callers do not have to import `MetadataExt` themselves.
