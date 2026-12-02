@@ -27,6 +27,7 @@ use fastfind_core::{
 };
 
 fn main() {
+    restore_sigpipe();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
         usage();
@@ -55,6 +56,27 @@ fn main() {
     };
     std::process::exit(code);
 }
+
+/// Rust ignores `SIGPIPE` at startup, which turns the completely ordinary
+/// `fastfind search chrome | head` into a panic:
+///
+/// ```text
+/// thread 'main' panicked at library/std/src/io/stdio.rs: failed printing to
+/// stdout: Broken pipe (os error 32)
+/// ```
+///
+/// Every standard Unix tool just dies quietly on a closed pipe; restore that.
+#[cfg(unix)]
+fn restore_sigpipe() {
+    // SAFETY: `signal` with SIG_DFL is async-signal-safe and touches no Rust
+    // state. Called once, before any threads exist.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
 
 fn usage() {
     eprintln!(

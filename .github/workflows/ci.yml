@@ -69,31 +69,49 @@ jobs:
 
           FIX="$RUNNER_TEMP/ff-fixture"
           DB="$RUNNER_TEMP/ff-db"
-          rm -rf "$FIX" "$DB"
+          OUT="$RUNNER_TEMP/out.txt"
+          rm -rf "$FIX" "$DB" "$OUT"
           mkdir -p "$FIX/Users/Kevin/Documents" "$FIX/Users/Kevin/Downloads"
           echo "hello" > "$FIX/Users/Kevin/Documents/notes.md"
           echo "setup" > "$FIX/Users/Kevin/Downloads/chrome_setup.exe"
           printf 'xxxx' > "$FIX/Users/Kevin/Downloads/video.mp4"
 
+          # Never pipe a command's output straight into `grep -q`. grep exits on
+          # the first match, the writer gets EPIPE, and under `pipefail` that is
+          # reported as a test failure — which is exactly how this job broke once
+          # `bench` started printing more than one line. Capture, then assert.
+          assert_out() {
+            needle="$1"; shift
+            if ! ./"$BIN" "$@" > "$OUT" 2>&1; then
+              cat "$OUT"; echo "command failed: $*"; return 1
+            fi
+            if ! grep -q -- "$needle" "$OUT"; then
+              cat "$OUT"; echo "missing in output: $needle"; return 1
+            fi
+          }
+
           ./"$BIN" index "$FIX" --db "$DB"
 
           echo "::group::search chrome"
-          ./"$BIN" search chrome --db "$DB"
+          ./"$BIN" search chrome --db "$DB" || true
           echo "::endgroup::"
 
-          echo "::group::search ext:mp4"
-          ./"$BIN" search 'ext:mp4' --db "$DB"
-          echo "::endgroup::"
+          assert_out "chrome_setup.exe" search chrome --db "$DB"
+          assert_out "video.mp4" search 'ext:mp4' --db "$DB"
+          assert_out "chrome_setup.exe" search 'path:Downloads' --db "$DB"
+          assert_out "notes.md" search 'name:=notes.md' --db "$DB"
+          assert_out "^ok" verify --db "$DB"
+          assert_out "nodes" stats --db "$DB"
 
-          ./"$BIN" search chrome --db "$DB" | grep -q "chrome_setup.exe"
-          ./"$BIN" search 'ext:mp4' --db "$DB" | grep -q "video.mp4"
-          ./"$BIN" search 'path:Downloads' --db "$DB" | grep -q "chrome_setup.exe"
-          ./"$BIN" search 'name:=notes.md' --db "$DB" | grep -q "notes.md"
-          ./"$BIN" verify --db "$DB" | grep -q "^ok"
-          ./"$BIN" bench --db "$DB" -n 20 | grep -q "chrome"
-          ./"$BIN" stats --db "$DB" | grep -q "nodes"
+          # One bench run, two assertions: the query table and the incremental
+          # table are both part of the contract now.
+          if ! ./"$BIN" bench --db "$DB" -n 20 > "$OUT" 2>&1; then
+            cat "$OUT"; exit 1
+          fi
+          grep -q "chrome" "$OUT" || { cat "$OUT"; echo "no query rows"; exit 1; }
+          grep -q "incremental batch" "$OUT" || { cat "$OUT"; echo "no update rows"; exit 1; }
 
-      # The live-index path is the one part of the engine that a unit test cannot
+      # The live-index path is the one part of the engine a unit test cannot
       # fully cover: it depends on the OS delivering a real event. `--once` makes
       # it deterministic — one batch, then exit — so a runner with no events
       # fails the job instead of hanging it.
@@ -107,12 +125,14 @@ jobs:
           FIX="$RUNNER_TEMP/ff-live"
           DB="$RUNNER_TEMP/ff-live-db"
           LOG="$RUNNER_TEMP/ff-watch.log"
-          rm -rf "$FIX" "$DB" "$LOG"
+          OUT="$RUNNER_TEMP/out2.txt"
+          rm -rf "$FIX" "$DB" "$LOG" "$OUT"
           mkdir -p "$FIX/docs"
           echo "hello" > "$FIX/docs/notes.md"
 
           ./"$BIN" index "$FIX" --db "$DB"
-          ./"$BIN" search notes --db "$DB" | grep -q "notes.md"
+          ./"$BIN" search notes --db "$DB" > "$OUT" 2>&1
+          grep -q "notes.md" "$OUT" || { cat "$OUT"; exit 1; }
 
           ./"$BIN" watch "$FIX" --db "$DB" --once --timeout 25 > "$LOG" 2>&1 &
           WPID=$!
@@ -130,5 +150,7 @@ jobs:
           fi
           cat "$LOG"
 
-          ./"$BIN" search fresh --db "$DB" | grep -q "fresh.txt"
-          ./"$BIN" verify --db "$DB" | grep -q "^ok"
+          ./"$BIN" search fresh --db "$DB" > "$OUT" 2>&1
+          grep -q "fresh.txt" "$OUT" || { cat "$OUT"; exit 1; }
+          ./"$BIN" verify --db "$DB" > "$OUT" 2>&1
+          grep -q "^ok" "$OUT" || { cat "$OUT"; exit 1; }

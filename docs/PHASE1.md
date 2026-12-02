@@ -222,6 +222,16 @@ delta 为空时（刚建完索引、或刚重建过）查询路径与 Phase 0 �
 
 修法：只有写线程落盘。主线程置一个 `AtomicBool`，写线程 200 ms 轮询一次，退出前保存并 `join`。**持久化只有一个所有者**。
 
+### 11.3 `| head` 会 panic
+
+CI 第一次跑挂了，原因不是测试写错：`bench` 现在输出变长，而 `bench | grep -q` 里 grep 命中第一行就退出，写端拿到 EPIPE。Rust 默认忽略 `SIGPIPE`，于是 `println!` 变成
+
+```
+thread 'main' panicked at library/std/src/io/stdio.rs: failed printing to stdout: Broken pipe
+```
+
+`fastfind search chrome | head` 同样会 panic——这是产品缺陷，不是测试缺陷。修法是在 `main` 开头把 `SIGPIPE` 恢复成 `SIG_DFL`，让进程像所有标准 Unix 工具一样安静退出（141）。CI 里的断言也一并改成"先落文件再 grep"，因为 `pipefail` 会把 141 当成失败。
+
 ## 12. 仍未做的（诚实清单）
 
 1. **停机追赶**。Windows 有 USN Journal 可以回放（`plan_recovery` 已实现且已测），但还没接到 `LiveIndex` 上。macOS/Linux 关掉再打开就丢掉了停机期间的变化——只能重建，或者做一次"重扫 + 差异比对"。这是下一个必须做的功能，否则用户每次开机都要等全量扫描。
