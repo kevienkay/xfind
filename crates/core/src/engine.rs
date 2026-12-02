@@ -35,6 +35,16 @@ pub struct Snapshot {
     /// Live tombstone count. Kept as a counter so the "should we compact?"
     /// decision is O(1) rather than an O(n) scan on every batch.
     pub tombs: usize,
+    /// `(dir, end_exclusive)` for every directory, ascending by `dir`.
+    ///
+    /// The table is stored in pre-order DFS order, so a directory's whole
+    /// subtree is `dir..end` — no per-node `tin`/`tout` columns, no child lists
+    /// at query time. See [`crate::table::dfs_layout`].
+    ///
+    /// Nodes inserted *after* the layout was computed sit at the end of the
+    /// table and are therefore outside every range; they are covered by
+    /// `delta`, which every query already unions in.
+    pub dir_end: Vec<(NodeId, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,11 +58,13 @@ pub struct Stats {
     pub index_bytes: usize,
     pub trigrams: usize,
     pub postings: usize,
+    /// Subtree range table: 8 bytes per directory.
+    pub subtree_bytes: usize,
 }
 
 impl Stats {
     pub fn total_bytes(&self) -> usize {
-        self.name_arena_bytes + self.table_bytes + self.index_bytes
+        self.name_arena_bytes + self.table_bytes + self.index_bytes + self.subtree_bytes
     }
 }
 
@@ -111,6 +123,32 @@ impl Snapshot {
         }
     }
 
+    // ---------------------------------------------------- subtree ranges ---
+
+    /// Exclusive end of `node`'s subtree in DFS order.
+    ///
+    /// For a directory this covers every descendant; for a file it is `node + 1`
+    /// (itself). O(log dirs), and no allocation.
+    #[inline]
+    pub fn subtree_end(&self, node: NodeId) -> NodeId {
+        match self.dir_end.binary_search_by_key(&node, |&(d, _)| d) {
+            Ok(i) => self.dir_end[i].1,
+            Err(_) => node + 1,
+        }
+    }
+
+    /// The node and all of its descendants, contiguous in DFS order.
+    #[inline]
+    pub fn subtree(&self, node: NodeId) -> std::ops::Range<NodeId> {
+        node..self.subtree_end(node).min(self.table.len() as NodeId)
+    }
+
+    /// Is `node` inside `dir`'s subtree (inclusive)?
+    #[inline]
+    pub fn is_under(&self, node: NodeId, dir: NodeId) -> bool {
+        node >= dir && node < self.subtree_end(dir)
+    }
+
     /// Extension without the dot, as stored (original casing).
     pub fn ext_of(&self, node: NodeId) -> &[u8] {
         let name = self.names.get(self.table.name[node as usize]);
@@ -137,6 +175,7 @@ impl Snapshot {
             index_bytes: self.index.heap_bytes(),
             trigrams: self.index.trigram_count(),
             postings: self.index.postings_len(),
+            subtree_bytes: self.dir_end.capacity() * 8,
         }
     }
 
@@ -220,9 +259,23 @@ impl Snapshot {
     /// This is the expensive step (O(n log n)); the live index calls it only
     /// once the delta has grown past a fraction of the corpus, so its cost is
     /// amortised over thousands of changes.
+    ///
+    /// It also **renumbers** the table into DFS order. That is not cosmetic:
+    /// incremental inserts land at the end of the table, outside every
+    /// directory's subtree range, and dropping the delta (below) removes the
+    /// safety net that made that harmless. Renumbering restores the invariant
+    /// "a subtree is a contiguous range" exactly once per rebuild.
     pub fn rebuild_index(&mut self) {
+        self.reorder_dfs();
         self.index = NameIndex::build(&self.names, &self.table);
         self.delta.clear();
+    }
+
+    /// Renumber nodes in pre-order DFS and recompute the subtree ranges.
+    pub fn reorder_dfs(&mut self) {
+        let layout = crate::table::dfs_layout(&self.table, &self.roots);
+        self.dir_end = crate::table::apply_layout(&mut self.table, &layout);
+        self.roots = layout.roots;
     }
 
     /// Drop tombstones and unreachable nodes, then rebuild the index.
@@ -232,10 +285,12 @@ impl Snapshot {
     pub fn compact(&mut self) {
         let (table, _remap) = crate::table::compact(&mut self.table, &self.roots);
         self.table = table;
+        self.tombs = 0;
+        // `compact` preserves parent links but leaves the rows in table order;
+        // the DFS renumber in `rebuild_index` recomputes roots and ranges.
         self.roots = (0..self.table.len() as NodeId)
             .filter(|&n| self.table.parent[n as usize] == NODE_NONE)
             .collect();
-        self.tombs = 0;
         self.rebuild_index();
     }
 }
@@ -378,6 +433,10 @@ impl IndexBuilder {
         // Drop the parent_frn scratch column and all growth overshoot before
         // the snapshot becomes immutable.
         self.parent_frn = Vec::new();
+        // Pre-order DFS: makes every directory's subtree a contiguous id range,
+        // which is what turns `path:` from a full scan into a slice.
+        let layout = crate::table::dfs_layout(&self.table, &roots);
+        let dir_end = crate::table::apply_layout(&mut self.table, &layout);
         self.table.shrink();
         self.names.shrink();
         let index = NameIndex::build(&self.names, &self.table);
@@ -389,9 +448,10 @@ impl IndexBuilder {
             table: self.table,
             names: self.names,
             index,
-            roots,
+            roots: layout.roots,
             delta: Vec::new(),
             tombs: 0,
+            dir_end,
         }
     }
 }

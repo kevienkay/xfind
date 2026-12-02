@@ -41,14 +41,25 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
     let limit = limit.max(1);
     let mut stats = SearchStats::default();
 
-    let (seed, kind, literal) = match seed_candidates(snap, &q.expr) {
-        Some((nodes, kind, lit)) => {
-            stats.candidates = nodes.len();
-            (Some(nodes), kind, lit)
+    let (seed, kind, literal, proven) = match seed_candidates(snap, &q.expr) {
+        Some(seed) => {
+            stats.candidates = seed.nodes.len();
+            (
+                Some(seed.nodes),
+                seed.kind,
+                seed.literal,
+                // A bare `path:foo` is answered by "every node under a directory
+                // whose name contains foo". That construction *proves* the path
+                // matcher, so the per-candidate path reconstruction can be
+                // skipped entirely — the difference between a slice walk and
+                // 200 ns of string building per descendant.
+                seed.by_construction
+                    && matches!(&q.expr, Expr::Term(Matcher::Path(Pattern::Substring(_)))),
+            )
         }
         None => {
             stats.full_scan = true;
-            (None, MatchKind::Substring, Vec::new())
+            (None, MatchKind::Substring, Vec::new(), false)
         }
     };
 
@@ -64,7 +75,7 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
         if ctx.snap.table.is_deleted(node) {
             return;
         }
-        if !ctx.eval(&q.expr, node) {
+        if !(proven || ctx.eval(&q.expr, node)) {
             return;
         }
         stats.evaluated += 1;
@@ -236,8 +247,81 @@ fn best_pattern(e: &Expr) -> Option<&Pattern> {
     }
 }
 
-fn seed_candidates(snap: &Snapshot, e: &Expr) -> Option<(Vec<NodeId>, MatchKind, Vec<u8>)> {
-    let p = best_pattern(e)?;
+/// The `path:` term of a pure-AND query, if it can drive a seed.
+fn best_path_pattern(e: &Expr) -> Option<&Pattern> {
+    match e {
+        Expr::And(v) => v.iter().find_map(best_path_pattern),
+        Expr::Term(Matcher::Path(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// Candidates for `path:needle` without scanning the table.
+///
+/// A path substring that does not cross a separator must lie inside a single
+/// path component. Every component except the last is a directory name, and the
+/// last is the file name — and both are in the name index already. So:
+///
+/// ```text
+/// dirs whose name contains needle  ──▶ their whole subtree   (ancestor case)
+/// nodes whose name contains needle ──▶ themselves            (leaf case)
+/// ```
+///
+/// That is a superset of the true answer (needles spanning `a/b` are not
+/// covered, and those fall back to a scan), which is exactly what the candidate
+/// generator is allowed to be.
+fn seed_from_path(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
+    let Pattern::Substring(needle) = p else {
+        return None;
+    };
+    if needle.len() < 3 || needle.contains(&snap.sep) {
+        return None;
+    }
+    let cands = snap.index.substring_candidates(needle)?;
+    let mut out: Vec<NodeId> = Vec::new();
+    for &nid in &cands {
+        for &node in snap.index.nodes_with_name(nid) {
+            if snap.table.is_deleted(node) {
+                continue;
+            }
+            out.push(node);
+            if snap.table.is_dir_node(node) {
+                let range = snap.subtree(node);
+                out.extend(range.start + 1..range.end);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(Seed {
+        nodes: out,
+        kind: MatchKind::Substring,
+        literal: Vec::new(),
+        by_construction: true,
+    })
+}
+
+/// What the index can hand the evaluator: candidates, the match quality to
+/// score them with, and whether membership in `nodes` already proves the
+/// expression (so the predicate does not have to run at all).
+struct Seed {
+    nodes: Vec<NodeId>,
+    kind: MatchKind,
+    literal: Vec<u8>,
+    by_construction: bool,
+}
+
+fn seed_candidates(snap: &Snapshot, e: &Expr) -> Option<Seed> {
+    if let Some(p) = best_pattern(e) {
+        return seed_from_name(snap, p);
+    }
+    if let Some(p) = best_path_pattern(e) {
+        return seed_from_path(snap, p);
+    }
+    None
+}
+
+fn seed_from_name(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
     let literal = Pattern::longest_literal(p).to_vec();
     let idx = &snap.index;
     let mut out: Vec<NodeId> = Vec::new();
@@ -284,7 +368,12 @@ fn seed_candidates(snap: &Snapshot, e: &Expr) -> Option<(Vec<NodeId>, MatchKind,
     // name shared by several nodes is evaluated once per node.
     out.sort_unstable();
     out.dedup();
-    Some((out, kind, literal))
+    Some(Seed {
+        nodes: out,
+        kind,
+        literal,
+        by_construction: false,
+    })
 }
 
 fn scan_names(snap: &Snapshot, needle: &[u8], out: &mut Vec<NodeId>) {

@@ -12,6 +12,7 @@
 //!                         | attrs u32* | flags u8*
 //! roots    u32 count      | node u32*
 //! delta    u32 count      | node u32*
+//! subtree  u32 count      | (u32 dir, u32 end) * count
 //! sorted   u32 count      | name_id u32*
 //! trigram  u32 keys       | u32 keys* | u32 offsets (keys+1)*
 //!                         | u32 ids   | u32 ids*
@@ -32,7 +33,7 @@ use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
@@ -62,8 +63,8 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     w.write_all(MAGIC)?;
     put_u32(w, SNAPSHOT_VERSION)?;
     put_u32(w, snap.volume_id)?;
-    put_u64(w, snap.generation)?;
-    put_i64(w, snap.built_at)?;
+    w.write_all(&snap.generation.to_le_bytes())?;
+    w.write_all(&snap.built_at.to_le_bytes())?;
     w.write_all(&[snap.sep])?;
 
     let (arena, spans) = snap.names.raw_parts();
@@ -71,67 +72,89 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     w.write_all(arena)?;
     put_u32(w, spans.len() as u32)?;
     for &(off, len) in spans {
-        put_u32(w, off)?;
-        put_u32(w, len)?;
+        w.write_all(&off.to_le_bytes())?;
+        w.write_all(&len.to_le_bytes())?;
     }
 
     let t = &snap.table;
     let n = t.len();
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
     put_u32(w, n as u32)?;
-    for v in &t.frn {
-        put_u64(w, *v)?;
-    }
-    for v in &t.parent {
-        put_u32(w, *v)?;
-    }
-    for v in &t.name {
-        put_u32(w, *v)?;
-    }
-    for v in &t.size {
-        put_u64(w, *v)?;
-    }
-    for v in &t.mtime {
-        put_i64(w, *v)?;
-    }
-    for v in &t.ctime {
-        put_i64(w, *v)?;
-    }
-    for v in &t.attrs {
-        put_u32(w, *v)?;
-    }
+    put_u64s(w, &t.frn, &mut buf)?;
+    put_u32s(w, &t.parent, &mut buf)?;
+    put_u32s(w, &t.name, &mut buf)?;
+    put_u64s(w, &t.size, &mut buf)?;
+    put_i64s(w, &t.mtime, &mut buf)?;
+    put_i64s(w, &t.ctime, &mut buf)?;
+    put_u32s(w, &t.attrs, &mut buf)?;
     w.write_all(&t.flags)?;
 
     put_u32(w, snap.roots.len() as u32)?;
-    for v in &snap.roots {
-        put_u32(w, *v)?;
-    }
+    put_u32s(w, &snap.roots, &mut buf)?;
 
     // Delta: nodes the index could not see when it was built. Persisting it
     // means a save does not have to rebuild the index first.
     put_u32(w, snap.delta.len() as u32)?;
-    for v in &snap.delta {
-        put_u32(w, *v)?;
-    }
+    put_u32s(w, &snap.delta, &mut buf)?;
 
-    let (by_off, by_ids, sorted, tri_keys, tri_offs, tri_ids) = snap.index.raw();
+    // Subtree ranges. Derived from the table, but recomputing them needs a full
+    // DFS + child index at load; 8 bytes per directory is the cheaper trade.
+    put_u32(w, snap.dir_end.len() as u32)?;
+    let mut pairs: Vec<u32> = Vec::with_capacity(snap.dir_end.len() * 2);
+    for &(d, end) in &snap.dir_end {
+        pairs.push(d);
+        pairs.push(end);
+    }
+    put_u32s(w, &pairs, &mut buf)?;
+
+    let (_by_off, _by_ids, sorted, tri_keys, tri_offs, tri_ids) = snap.index.raw();
+    // by_name CSR is implied by the table, so it is not stored; `NameIndex`
+    // rebuilds it on load with a single counting sort.
     put_u32(w, sorted.len() as u32)?;
-    for v in sorted {
-        put_u32(w, *v)?;
-    }
-    // by_name CSR is implied by the table + sorted arrays, but keeping it makes
-    // loading a straight copy instead of a rebuild.
-    let _ = by_off;
-    let _ = by_ids;
+    put_u32s(w, sorted, &mut buf)?;
     put_u32(w, tri_keys.len() as u32)?;
-    for v in tri_keys {
-        put_u32(w, *v)?;
-    }
-    for v in tri_offs {
-        put_u32(w, *v)?;
-    }
+    put_u32s(w, tri_keys, &mut buf)?;
+    put_u32s(w, tri_offs, &mut buf)?;
     put_u32(w, tri_ids.len() as u32)?;
-    for v in tri_ids {
-        put_u32(w, *v)?;
+    put_u32s(w, tri_ids, &mut buf)?;
+    Ok(())
+}
+
+/// Serialize a column in chunks.
+///
+/// The obvious `for v in col { w.write_all(&v.to_le_bytes()) }` is one `write`
+/// syscall per element — 4.2 million of them for a 519k-node snapshot, which
+/// turns a 37 MB save into 200 ms of syscall overhead. Chunking into 64 KB
+/// buffers makes it a few hundred calls and the disk the bottleneck again.
+fn put_u32s<W: Write>(w: &mut W, v: &[u32], buf: &mut Vec<u8>) -> io::Result<()> {
+    for chunk in v.chunks(16_384) {
+        buf.clear();
+        for x in chunk {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        w.write_all(buf)?;
+    }
+    Ok(())
+}
+
+fn put_u64s<W: Write>(w: &mut W, v: &[u64], buf: &mut Vec<u8>) -> io::Result<()> {
+    for chunk in v.chunks(8192) {
+        buf.clear();
+        for x in chunk {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        w.write_all(buf)?;
+    }
+    Ok(())
+}
+
+fn put_i64s<W: Write>(w: &mut W, v: &[i64], buf: &mut Vec<u8>) -> io::Result<()> {
+    for chunk in v.chunks(8192) {
+        buf.clear();
+        for x in chunk {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        w.write_all(buf)?;
     }
     Ok(())
 }
@@ -192,6 +215,14 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
 
     let delta_count = r.u32()? as usize;
     let delta = read_u32s(&mut r, delta_count)?;
+
+    let range_count = r.u32()? as usize;
+    let mut dir_end = Vec::with_capacity(range_count);
+    for _ in 0..range_count {
+        let d = r.u32()?;
+        let end = r.u32()?;
+        dir_end.push((d, end));
+    }
     let tombs = table
         .flags
         .iter()
@@ -222,18 +253,13 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
         roots,
         delta,
         tombs,
+        dir_end,
     })
 }
 
 // ------------------------------------------------------------------ io ----
 
 fn put_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-fn put_u64<W: Write>(w: &mut W, v: u64) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-fn put_i64<W: Write>(w: &mut W, v: i64) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
 

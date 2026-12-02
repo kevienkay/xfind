@@ -234,6 +234,8 @@ thread 'main' panicked at library/std/src/io/stdio.rs: failed printing to stdout
 
 ## 12. 仍未做的（诚实清单）
 
+> 第 1、2 项已在 Phase 2 解决（`docs/PHASE2.md`）：停机追赶 97 ms，`path:` 102 µs。以下保留原文，作为当时的记录。
+
 1. **停机追赶**。Windows 有 USN Journal 可以回放（`plan_recovery` 已实现且已测），但还没接到 `LiveIndex` 上。macOS/Linux 关掉再打开就丢掉了停机期间的变化——只能重建，或者做一次"重扫 + 差异比对"。这是下一个必须做的功能，否则用户每次开机都要等全量扫描。
 2. **`path:` 仍是 61 ms**。要快就得有子树区间（DFS 序 + tin/tout），代价是 8~12 字节/节点。10M 下是 80~120 MB，与"低内存"目标冲突，需要先想清楚值不值。
 3. **纯过滤器查询（`size:>` / `modified:` / `type:`）仍是全表扫描**。需要一个元数据倒排（大小分桶、时间分桶），这是 Phase 2 里性价比最高的一项。

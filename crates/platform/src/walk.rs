@@ -179,8 +179,246 @@ fn ctime_of(md: &fs::Metadata) -> i64 {
         .unwrap_or(TIME_UNKNOWN)
 }
 
-/// One file, owned — the change-pipeline counterpart of [`crate::Entry`].
+// ------------------------------------------------------------- catch up ----
+
+/// What a catch-up walk did. The `dirs_pruned` number is the whole point: those
+/// are the subtrees we never read.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CatchUpReport {
+    pub upserts: usize,
+    pub removes: usize,
+    pub dirs_visited: usize,
+    pub dirs_pruned: usize,
+    pub files_seen: u64,
+    pub errors: u64,
+    pub elapsed_ms: u128,
+}
+
+impl CatchUpReport {
+    pub fn changes(&self) -> usize {
+        self.upserts + self.removes
+    }
+}
+
+/// Bring `snap` up to date with the filesystem under `root`, emitting only the
+/// changes.
 ///
+/// This is the POSIX answer to "the process was not running". A directory whose
+/// mtime is exactly what the snapshot recorded has the same children it had then
+/// — creating, deleting or renaming an entry always bumps the parent's mtime —
+/// so the whole subtree is skipped with a single `lstat`.
+///
+/// The one thing this cannot see is a file whose *content* changed inside an
+/// untouched directory. Sizes and timestamps in a pruned subtree can therefore
+/// be stale; names cannot. `docs/PHASE2.md` is explicit about that trade.
+/// `fence` is the "we know we looked after this moment" timestamp: a directory
+/// whose recorded mtime is older than `fence - 2` is trusted. The caller passes
+/// the time of the last successful reconciliation (or the snapshot build), not
+/// the current time — otherwise every directory ever touched after the build
+/// would be re-read on every start and the prune path would never converge.
+pub fn catch_up(
+    root: &Path,
+    snap: &fastfind_core::Snapshot,
+    fence: i64,
+    out: &mut Vec<fastfind_core::Change>,
+) -> io::Result<CatchUpReport> {
+    use fastfind_core::catchup::{diff_dir, Fresh};
+    use fastfind_core::table::ChildrenIndex;
+    use fastfind_core::Change;
+
+    let started = std::time::Instant::now();
+    let mut report = CatchUpReport::default();
+
+    let root_bytes = root.to_string_lossy();
+    let root_node = snap
+        .roots
+        .iter()
+        .copied()
+        .find(|&r| snap.names.get(snap.table.name[r as usize]) == root_bytes.as_bytes())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot does not describe this root",
+            )
+        })?;
+
+    let children = ChildrenIndex::build(&snap.table);
+
+    // (path, old node, identity, force)
+    let mut stack: Vec<(PathBuf, Option<fastfind_core::NodeId>, u64, bool)> = vec![(
+        root.to_path_buf(),
+        Some(root_node),
+        snap.table.frn[root_node as usize],
+        false,
+    )];
+
+    while let Some((dir, node, frn, force)) = stack.pop() {
+        let md = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(_) => {
+                // The directory itself is gone (or became unreadable).
+                if let Some(n) = node {
+                    out.push(Change::Remove {
+                        frn: snap.table.frn[n as usize],
+                    });
+                    report.removes += 1;
+                }
+                continue;
+            }
+        };
+        let (now_id, _) = identity(&md, &dir);
+        let mut node = node;
+        let mut frn = frn;
+        if let Some(n) = node {
+            if snap.table.frn[n as usize] != now_id {
+                // Same path, different directory: replaced. Everything under the
+                // old identity is gone with it.
+                out.push(Change::Remove {
+                    frn: snap.table.frn[n as usize],
+                });
+                report.removes += 1;
+                node = None;
+                frn = now_id;
+            }
+        }
+        let mtime = mtime_of(&md);
+        if !force && mtime != TIME_UNKNOWN && mtime < fence {
+            if let Some(n) = node {
+                if snap.table.mtime[n as usize] == mtime {
+                    // The entry list is exactly what the snapshot recorded, so
+                    // there is nothing to diff here. Subdirectories still have
+                    // to be probed: a change *inside* one of them does not bump
+                    // this directory's mtime. That is the whole reason this is
+                    // O(directories), not O(changed directories).
+                    report.dirs_pruned += 1;
+                    let mut kids: Vec<(PathBuf, Option<fastfind_core::NodeId>, u64, bool)> =
+                        Vec::new();
+                    for &c in children.children(n) {
+                        if snap.table.is_deleted(c) || !snap.table.is_dir_node(c) {
+                            continue;
+                        }
+                        let name = snap.names.get(snap.table.name[c as usize]);
+                        let name = String::from_utf8_lossy(name);
+                        kids.push((
+                            dir.join(name.as_ref()),
+                            Some(c),
+                            snap.table.frn[c as usize],
+                            false,
+                        ));
+                    }
+                    // Reverse so the stack pops them in directory order.
+                    for k in kids.into_iter().rev() {
+                        stack.push(k);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                report.errors += 1;
+                continue;
+            }
+        };
+        report.dirs_visited += 1;
+
+        // Refresh this directory's own recorded mtime. Without this, a directory
+        // that ever changed since the index was built mismatches forever and is
+        // re-read on every single start — the prune path would never converge.
+        // A metadata-only upsert does not touch the delta, so it is free.
+        if let Some(n) = node {
+            if snap.table.mtime[n as usize] != mtime {
+                let parent_frn = match snap.table.parent[n as usize] {
+                    fastfind_core::NODE_NONE => frn,
+                    p => snap.table.frn[p as usize],
+                };
+                out.push(Change::Upsert {
+                    frn,
+                    parent_frn,
+                    name: String::from_utf8_lossy(snap.names.get(snap.table.name[n as usize]))
+                        .into_owned(),
+                    size: SIZE_UNKNOWN,
+                    mtime,
+                    ctime: ctime_of(&md),
+                    attrs: snap.table.attrs[n as usize],
+                });
+                report.upserts += 1;
+            }
+        }
+
+        let mut fresh: Vec<Fresh> = Vec::new();
+        let mut subdirs: Vec<(PathBuf, u64)> = Vec::new();
+        for ent in rd {
+            let ent = match ent {
+                Ok(e) => e,
+                Err(_) => {
+                    report.errors += 1;
+                    continue;
+                }
+            };
+            let path = ent.path();
+            let md = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => {
+                    report.errors += 1;
+                    continue;
+                }
+            };
+            let name = match path.file_name() {
+                Some(n) => n.to_string_lossy().into_owned(),
+                None => continue,
+            };
+            let (id, _) = identity(&md, &path);
+            let is_dir = md.file_type().is_dir();
+            let mut attrs = if is_dir { ATTR_DIRECTORY } else { 0 };
+            if md.file_type().is_symlink() {
+                attrs |= ATTR_REPARSE_POINT;
+            }
+            if is_hidden_name(&name) {
+                attrs |= ATTR_HIDDEN;
+            }
+            if is_dir {
+                subdirs.push((path, id));
+            } else {
+                report.files_seen += 1;
+            }
+            fresh.push(Fresh {
+                frn: id,
+                name,
+                is_dir,
+                size: if is_dir { SIZE_UNKNOWN } else { md.len() },
+                mtime: mtime_of(&md),
+                ctime: ctime_of(&md),
+                attrs,
+            });
+        }
+
+        let diff = diff_dir(snap, &children, node, frn, &fresh);
+        report.removes += diff.removes.len();
+        for frn in diff.removes {
+            out.push(Change::Remove { frn });
+        }
+        report.upserts += diff.upserts.len();
+        out.extend(diff.upserts);
+
+        // Depth-first, parent before child, so the batch links in one pass.
+        for (path, id) in subdirs.into_iter().rev() {
+            let child = node.and_then(|d| {
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                snap.find_child(d, name.as_bytes())
+                    .filter(|&c| snap.table.frn[c as usize] == id)
+            });
+            stack.push((path, child, id, child.is_none()));
+        }
+    }
+
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok(report)
+}
+
+/// One file, owned — the change-pipeline counterpart of [`crate::Entry`].///
 /// Events arrive one path at a time, so a borrow tied to the caller's buffer
 /// would not outlive the event; the name is owned here instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +506,89 @@ mod tests {
         assert_eq!(sizes["a.txt"], 5);
         assert_eq!(report.files, 2);
         assert_eq!(report.dirs, 2); // root + sub
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catch_up_sees_changes_and_skips_untouched_subtrees() {
+        use fastfind_core::{Change, IndexBuilder, LiveIndex};
+
+        let base = std::env::temp_dir().join(format!("ff-catchup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let keep = base.join("keep");
+        let sub = base.join("sub");
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(keep.join("a.txt"), b"aaa").unwrap();
+        fs::write(sub.join("old.txt"), b"old").unwrap();
+        fs::write(sub.join("rename-me.txt"), b"rn").unwrap();
+        fs::write(base.join("top.txt"), b"top").unwrap();
+        let base = fs::canonicalize(&base).unwrap();
+
+        // Snapshot the tree the way `fastfind index` would.
+        let mut b = IndexBuilder::new(16, 1, std::path::MAIN_SEPARATOR as u8);
+        scan(&base, &mut |e| {
+            b.upsert(
+                e.frn,
+                e.parent_frn,
+                e.name,
+                e.size,
+                e.mtime,
+                e.ctime,
+                e.attrs,
+            );
+        })
+        .unwrap();
+        let snap = b.finish();
+        let live = LiveIndex::new(snap);
+
+        // Cross a second boundary: mtimes have one-second granularity, so a
+        // change made in the same second as the scan is indistinguishable.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        fs::write(sub.join("new.txt"), b"new").unwrap();
+        fs::remove_file(sub.join("old.txt")).unwrap();
+        fs::rename(sub.join("rename-me.txt"), sub.join("renamed.txt")).unwrap();
+        // Content-only change inside an untouched directory: by design this is
+        // *not* seen, because it does not move any mtime the walk can observe.
+        fs::write(keep.join("a.txt"), b"aaaaa").unwrap();
+
+        let mut changes: Vec<Change> = Vec::new();
+        let report = live.read(|s| catch_up(&base, s, i64::MAX, &mut changes).unwrap());
+
+        assert!(report.dirs_pruned >= 1, "keep/ must be skipped: {report:?}");
+        assert!(report.upserts >= 2, "new.txt and renamed.txt: {report:?}");
+        assert_eq!(report.removes, 1, "old.txt only: {report:?}");
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, Change::Upsert { name, .. } if name == "a.txt")),
+            "a content-only change inside a pruned directory is not visible to a name index"
+        );
+
+        let st = live.apply(&changes);
+        assert!(
+            !st.rebuilt,
+            "a handful of changes must not rebuild the index"
+        );
+        let hits = |q: &str| {
+            let query = fastfind_core::Query::parse(q, fastfind_core::now_unix());
+            let (h, _) = live.search(&query, 20);
+            live.read(|s| h.iter().map(|x| s.path_of(x.node)).collect::<Vec<_>>())
+        };
+        assert_eq!(hits("new.txt").len(), 1);
+        assert!(hits("old.txt").is_empty());
+        assert_eq!(hits("renamed").len(), 1);
+        assert!(hits("rename-me").is_empty());
+
+        // Convergence: a second pass must find nothing to read. Without the
+        // parent-mtime refresh, the directory that changed would be re-read on
+        // every start, forever.
+        let mut again: Vec<Change> = Vec::new();
+        let report2 = live.read(|s| catch_up(&base, s, i64::MAX, &mut again).unwrap());
+        assert_eq!(report2.changes(), 0, "{report2:?}");
+        assert_eq!(report2.dirs_visited, 0, "everything should be pruned now");
 
         let _ = fs::remove_dir_all(&base);
     }

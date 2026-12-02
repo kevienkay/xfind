@@ -28,7 +28,7 @@ pub mod windows;
 #[cfg(unix)]
 pub mod posix;
 
-pub use walk::{stat_path, OwnedEntry};
+pub use walk::{catch_up, stat_path, CatchUpReport, OwnedEntry};
 
 /// One file, as delivered by a platform backend.
 ///

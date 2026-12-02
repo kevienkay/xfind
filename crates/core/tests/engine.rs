@@ -208,12 +208,192 @@ fn unknown_metadata_does_not_match_time_filters() {
     assert_eq!(names(&snap, "no-meta").len(), 1);
 }
 
-// ------------------------------------------------------- live index ------
+// ------------------------------------------------- subtree ranges -------
 
+#[test]
+fn subtrees_are_contiguous_ranges() {
+    let snap = tree();
+    let root = snap.roots[0];
+    assert_eq!(snap.subtree(root), root..snap.table.len() as u32);
+
+    for &(dir, end) in &snap.dir_end {
+        assert!(end > dir, "an empty subtree is still the dir itself");
+        assert!(end <= snap.table.len() as u32);
+        // Every node in the range must really be under `dir`, and every node
+        // outside it must not be. This is the invariant `path:` relies on.
+        for node in 0..snap.table.len() as u32 {
+            let mut cur = node;
+            let mut under = false;
+            loop {
+                if cur == dir {
+                    under = true;
+                    break;
+                }
+                let p = snap.table.parent[cur as usize];
+                if p == fastfind_core::NODE_NONE || p == cur {
+                    break;
+                }
+                cur = p;
+            }
+            assert_eq!(
+                under,
+                (node >= dir && node < end),
+                "node {node} vs dir {dir}"
+            );
+        }
+    }
+
+    // A file's subtree is itself.
+    let f = snap
+        .resolve_path(b"/Users/Kevin/Documents/test.txt")
+        .unwrap();
+    assert_eq!(snap.subtree(f), f..f + 1);
+}
+
+#[test]
+fn path_query_does_not_scan_the_table() {
+    let snap = tree();
+    let q = Query::parse("path:Documents", now_unix());
+    let (hits, stats) = search(&snap, &q, 50);
+    assert!(
+        !stats.full_scan,
+        "path: must be answered by subtree expansion"
+    );
+    // Documents itself, test.txt and notes.md.
+    assert_eq!(hits.len(), 3);
+    // Candidates are the subtree, not the 12-node corpus.
+    assert!(stats.candidates <= 4, "candidates = {}", stats.candidates);
+}
+
+#[test]
+fn path_query_still_matches_a_name_that_spans_directories() {
+    let snap = tree();
+    // A needle containing a separator cannot be resolved from component names;
+    // the engine must fall back to a scan rather than return a wrong (empty) set.
+    let q = Query::parse("path:Documents/test", now_unix());
+    let (hits, stats) = search(&snap, &q, 50);
+    assert!(stats.full_scan);
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn path_seed_matches_a_brute_force_scan() {
+    // The seed is a superset construction (component name -> subtree), so the
+    // only way to be sure it is not *missing* answers is to compare it against
+    // evaluating every node.
+    let mut b = IndexBuilder::new(1024, 1, b'/');
+    b.upsert(1, 1, "/", 0, 0, 0, DIR);
+    let mut frn = 2u64;
+    let dir_names = [
+        "project",
+        "projects",
+        "proj",
+        "src",
+        "build",
+        "vendor",
+        "node_modules",
+    ];
+    let file_names = [
+        "main.rs",
+        "project.toml",
+        "readme.md",
+        "a.png",
+        "x-project.js",
+    ];
+    let mut dirs: Vec<u64> = vec![1];
+    for (i, name) in dir_names.iter().enumerate() {
+        b.upsert(frn, 1, name, 0, 0, 0, DIR);
+        dirs.push(frn);
+        frn += 1;
+        if i % 2 == 0 {
+            // A nested level so subtrees are more than one deep.
+            let child = format!("{name}-sub");
+            b.upsert(frn, frn - 1, &child, 0, 0, 0, DIR);
+            dirs.push(frn);
+            frn += 1;
+        }
+    }
+    for &d in &dirs[1..] {
+        for (i, n) in file_names.iter().enumerate() {
+            b.upsert(frn, d, n, i as u64, 0, 0, 0);
+            frn += 1;
+        }
+    }
+    let snap = b.finish();
+
+    for needle in [
+        "project",
+        "proj",
+        "src",
+        "vendor",
+        "node_modules",
+        "sub",
+        "zzz",
+    ] {
+        let q = Query::parse(&format!("path:{needle}"), now_unix());
+        let (hits, stats) = search(&snap, &q, 10_000);
+        assert!(!stats.full_scan);
+
+        let mut got: Vec<String> = hits.iter().map(|h| snap.path_of(h.node)).collect();
+        got.sort();
+        let mut want: Vec<String> = (0..snap.table.len() as u32)
+            .filter(|&n| !snap.table.is_deleted(n))
+            .map(|n| snap.path_of(n))
+            .filter(|p| p.to_lowercase().contains(needle))
+            .collect();
+        want.sort();
+        assert_eq!(got, want, "path:{needle}");
+    }
+}
+
+// ------------------------------------------------------- live index ------
 fn live_names(live: &fastfind_core::LiveIndex, q: &str) -> Vec<String> {
     let query = Query::parse(q, now_unix());
     let (hits, _) = live.search(&query, 50);
     live.read(|s| hits.iter().map(|h| s.path_of(h.node)).collect())
+}
+
+fn up(frn: u64, parent_frn: u64, name: &str) -> fastfind_core::Change {
+    fastfind_core::Change::Upsert {
+        frn,
+        parent_frn,
+        name: name.to_string(),
+        size: 1,
+        mtime: 0,
+        ctime: 0,
+        attrs: 0,
+    }
+}
+
+#[test]
+fn path_query_finds_a_directory_created_after_the_build() {
+    let live = fastfind_core::LiveIndex::new(tree());
+    // Neither node has a posting yet: the index predates both.
+    live.apply(&[up(30, 7, "newproj"), up(31, 30, "main.rs")]);
+    assert_eq!(live.delta_len(), 2);
+    let mut got = live_names(&live, "path:newproj");
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "/Users/Kevin/Downloads/newproj".to_string(),
+            "/Users/Kevin/Downloads/newproj/main.rs".to_string()
+        ]
+    );
+}
+
+#[test]
+fn moving_a_directory_restores_subtree_ranges() {
+    let live = fastfind_core::LiveIndex::new(tree());
+    // Documents (frn 4) moves under Downloads (frn 7), bringing test.txt and
+    // notes.md with it. Those two are *not* in the delta, so the subtree range
+    // for their new ancestor is stale until the batch rebuilds the layout.
+    let st = live.apply(&[up(4, 7, "Documents")]);
+    assert!(st.rebuilt, "a directory move must rebuild the DFS layout");
+    // Downloads itself + its two files + the moved Documents + its two files.
+    assert_eq!(live_names(&live, "path:Downloads").len(), 6);
+    // A needle with a separator falls back to a scan, which must still be right.
+    assert_eq!(live_names(&live, "path:Downloads/Documents").len(), 3);
 }
 
 #[test]

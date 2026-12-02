@@ -4,10 +4,11 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 1 状态**：引擎、活索引、CLI 可用，UI 未开始。
+**Phase 2 状态**：引擎、活索引、停机追赶、CLI 可用，UI 未开始。
 
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
 - [`docs/PHASE1.md`](docs/PHASE1.md) — 增量更新：单条变更 2 µs 可见，1 万条 1.1 ms
+- [`docs/PHASE2.md`](docs/PHASE2.md) — 停机追赶（51.9 万节点 129 ms 确认）、`path:` 从 61 ms 到 102 µs
 
 ```
 Windows  → NTFS MFT + USN Journal（Everything 级）
@@ -20,8 +21,9 @@ Linux    → inode 遍历（原生级快搜）
 ```bash
 cargo build --release
 
-./target/release/fastfind index ~/Documents --db ~/.fastfind
-./target/release/fastfind search chrome
+./target/release/fastfind index   ~/Documents --db ~/.fastfind
+./target/release/fastfind catchup ~/Documents --db ~/.fastfind   # 停机期间的变化
+./target/release/fastfind search  chrome
 ./target/release/fastfind bench
 ./target/release/fastfind verify
 
@@ -56,20 +58,22 @@ a b   a | b   !a   (a|b) c
 
 | crate | 职责 |
 |---|---|
-| `crates/core` | 平台无关：FileTable / NamePool / trigram 索引 / 查询引擎 / 快照 / 恢复判定 / 增量更新（`live.rs`） |
-| `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW） |
-| `apps/cli` | `fastfind index\|search\|stats\|bench\|verify\|watch` |
+| `crates/core` | 平台无关：FileTable / NamePool / trigram 索引 / 查询引擎 / 快照 / 恢复判定 / 增量更新（`live.rs`）/ 停机差异（`catchup.rs`） |
+| `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历与 mtime 探测、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW） |
+| `apps/cli` | `fastfind index\|search\|catchup\|stats\|bench\|verify\|watch` |
 
 ## 验证
 
 ```bash
-cargo test                                    # 49 tests
+cargo test                                    # 63 tests
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
 ## 已知限制
 
 - `size:` / `modified:` 在 Windows MFT 枚举路径下不可用 —— `USN_RECORD` 不含大小与时间戳，见 `docs/PHASE0.md` §4。
-- `path:` 与纯过滤器查询目前是全表扫描（`path:` 在 51.9 万节点上 61 ms）。
-- 停机期间的变化不会自动追上：Windows 有 USN Journal 可回放（判定逻辑已实现，尚未接入活索引），macOS/Linux 需要重扫。见 `docs/PHASE1.md` §12。
-- 活索引的落盘节奏是 10 秒一次，每次重建索引后写全量快照；1000 万文件规模下需要改成增量日志。
+- 纯过滤器查询（`ext:` / `type:` / `size:` / `modified:`）仍是全表扫描，4~5 ms @51.9 万节点。位图预过滤是下一步。
+- 停机追赶只保证**名字**准确：探测命中的目录里，文件的 `size`/`mtime` 可能是旧值（改内容不动父目录 mtime）。`fastfind index` 刷新全部元数据。
+- macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
+- 目录移动会触发一次全量重建（111.8 ms @51.9 万节点）。
+- 活索引的落盘节奏是 10 秒一次，每次写全量快照；1000 万文件规模下需要改成增量日志。

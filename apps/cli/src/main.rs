@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use fastfind_core::checkpoint::Checkpoint;
 use fastfind_core::model::{is_dir, now_unix, SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_core::{
-    search, snapshot, ApplyStats, Change, IndexBuilder, LiveIndex, Query, Snapshot,
+    search, snapshot, ApplyStats, Change, IndexBuilder, LiveIndex, Query, Snapshot, Strategy,
 };
 
 fn main() {
@@ -40,6 +40,7 @@ fn main() {
         "bench" => cmd_bench(&argv[1..]),
         "verify" => cmd_verify(&argv[1..]),
         "watch" => cmd_watch(&argv[1..]),
+        "catchup" => cmd_catchup(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0
@@ -85,6 +86,7 @@ fn usage() {
 USAGE
   fastfind index  <path>            build or rebuild the index for <path>
   fastfind search <query>           query the index
+  fastfind catchup [path]           apply changes made while we were not running
   fastfind stats                    index statistics and memory footprint
   fastfind bench                    latency benchmark suite
   fastfind verify                   check index invariants
@@ -97,6 +99,8 @@ OPTIONS
   --json            machine-readable output
   -n <iterations>   bench iterations (default 200)
   --once            watch: apply one batch, then exit (used by CI)
+  --deep            catchup/watch: ignore the fast path and rescan everything
+  --no-catchup      watch: start without reconciling downtime first
   --timeout <secs>  watch: exit when idle this long (default 30)
   --save-interval <secs>
                     watch: persist the snapshot this often (0 = never, default 10)
@@ -183,6 +187,8 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
         eprintln!("cannot write checkpoint: {e}");
         return None;
     }
+    #[cfg(windows)]
+    record_journal_checkpoint(root, &dir);
 
     if !quiet {
         println!(
@@ -214,6 +220,287 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
         );
     }
     Some(snap)
+}
+
+// --------------------------------------------------------------- resume ----
+
+/// How this session got its index up to date with the filesystem.
+struct Resumed {
+    live: Arc<LiveIndex>,
+    strategy: Strategy,
+    changes: usize,
+    upserts: usize,
+    removes: usize,
+    pruned_dirs: usize,
+    visited_dirs: usize,
+    took: Duration,
+    rebuilt: bool,
+}
+
+impl Resumed {
+    fn describe(&self) -> String {
+        if self.rebuilt {
+            return format!(
+                "{} · {} nodes · {}",
+                self.strategy.explain(),
+                num(self.live.node_count() as u64),
+                ms(self.took)
+            );
+        }
+        format!(
+            "{} · +{} -{} · {} dir(s) probed ({} readdir, {} skipped) · {} nodes · {}",
+            self.strategy.explain(),
+            self.upserts,
+            self.removes,
+            num((self.visited_dirs + self.pruned_dirs) as u64),
+            num(self.visited_dirs as u64),
+            num(self.pruned_dirs as u64),
+            num(self.live.node_count() as u64),
+            ms(self.took)
+        )
+    }
+}
+
+/// Load the index and bring it up to date — the difference between "open the app
+/// and wait for a full scan" and "open the app".
+///
+/// Three strategies, best first: replay the journal (Windows), probe directory
+/// mtimes (POSIX), rescan everything. If the drift is large enough that replaying
+/// it would cost more than rebuilding, rebuild.
+fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
+    let dir = volume_dir(db, root);
+    let snap_path = dir.join("snapshot.bin");
+    let root_bytes = root.to_string_lossy().into_owned();
+    let started = Instant::now();
+
+    let fresh_build = |rebuilt: bool, strategy: Strategy| -> Option<Resumed> {
+        build_index(root, db, true)?;
+        let snap = snapshot::load(&snap_path).ok()?;
+        Some(Resumed {
+            live: Arc::new(LiveIndex::new(snap)),
+            strategy,
+            changes: 0,
+            upserts: 0,
+            removes: 0,
+            pruned_dirs: 0,
+            visited_dirs: 0,
+            took: started.elapsed(),
+            rebuilt,
+        })
+    };
+
+    let snap = match snapshot::load(&snap_path) {
+        Ok(s) if s.describes(root_bytes.as_bytes()) => s,
+        _ => return fresh_build(true, Strategy::FullScan),
+    };
+    if deep {
+        return fresh_build(true, Strategy::FullScan);
+    }
+    let nodes = snap.table.len();
+
+    let mut changes: Vec<Change> = Vec::new();
+    #[allow(unused_mut)]
+    let mut strategy = Strategy::PrunedWalk;
+    let mut pruned_dirs = 0usize;
+    let mut visited_dirs = 0usize;
+
+    #[cfg(windows)]
+    let replayed = match usn_catch_up(root, &dir, &snap) {
+        Some(c) => {
+            changes = c;
+            strategy = Strategy::Journal;
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(windows))]
+    let replayed = false;
+
+    if !replayed {
+        // Trust a recorded mtime only if we looked at that directory after it
+        // was last written. `saved_at` is the last successful reconciliation —
+        // using the *build* time instead would re-read, forever, every directory
+        // that changed at any point since the index was created.
+        let last_seen = Checkpoint::load(&dir.join("checkpoint.bin"))
+            .map(|c| c.saved_at)
+            .unwrap_or(0)
+            .max(snap.built_at);
+        let fence = last_seen.saturating_sub(2);
+        match fastfind_platform::catch_up(root, &snap, fence, &mut changes) {
+            Ok(r) => {
+                pruned_dirs = r.dirs_pruned;
+                visited_dirs = r.dirs_visited;
+            }
+            Err(e) => {
+                eprintln!("catch-up failed ({e}); rescanning");
+                return fresh_build(true, Strategy::FullScan);
+            }
+        }
+    }
+
+    // Past a certain amount of drift the replay is more expensive than a scan,
+    // and much harder to be sure about.
+    if changes.len() > (nodes / 8).max(8192) {
+        return fresh_build(true, Strategy::FullScan);
+    }
+
+    let upserts = changes
+        .iter()
+        .filter(|c| matches!(c, Change::Upsert { .. }))
+        .count();
+    let removes = changes.len() - upserts;
+    let live = Arc::new(LiveIndex::new(snap));
+    if !changes.is_empty() {
+        live.apply(&changes);
+        if let Err(e) = live.save(&snap_path) {
+            eprintln!("cannot persist catch-up: {e}");
+        }
+    }
+    // Written even when nothing changed: `saved_at` is what lets the *next*
+    // start skip these directories instead of re-reading them.
+    write_checkpoint(&dir, &live);
+    Some(Resumed {
+        live,
+        strategy,
+        changes: changes.len(),
+        upserts,
+        removes,
+        pruned_dirs,
+        visited_dirs,
+        took: started.elapsed(),
+        rebuilt: false,
+    })
+}
+
+fn write_checkpoint(dir: &Path, live: &LiveIndex) {
+    let cp_path = dir.join("checkpoint.bin");
+    let mut cp = Checkpoint::load(&cp_path).unwrap_or_else(|_| Checkpoint::new(0));
+    cp.generation = live.generation();
+    cp.node_count = live.node_count() as u64;
+    cp.index_version = fastfind_core::checkpoint::INDEX_VERSION;
+    cp.saved_at = now_unix();
+    if let Err(e) = cp.save(&cp_path) {
+        eprintln!("cannot write checkpoint: {e}");
+    }
+}
+
+/// Replay the USN journal from the last checkpoint.
+///
+/// Returns `None` whenever the journal cannot be trusted (recreated, purged, or
+/// no volume handle), which is the caller's cue to fall back to a walk.
+#[cfg(windows)]
+fn usn_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Option<Vec<Change>> {
+    use fastfind_platform::windows::{drive_letter, usn, Volume};
+
+    let letter = drive_letter(root)?;
+    let vol = Volume::open(letter).ok()?;
+    let cp = Checkpoint::load(&dir.join("checkpoint.bin")).ok()?;
+    let (plan, info) = usn::resume_plan(letter, Some(&cp)).ok()?;
+    let from_usn = match plan {
+        fastfind_core::checkpoint::Recovery::Incremental { from_usn } => from_usn,
+        fastfind_core::checkpoint::Recovery::Rebuild(reason) => {
+            if std::env::var_os("FF_DEBUG_RESUME").is_some() {
+                eprintln!("  journal unusable: {}", reason.explain());
+            }
+            return None;
+        }
+    };
+
+    // The journal covers the whole volume; the index covers `root`. A record is
+    // in scope when its parent is already in our tree, or was created by an
+    // earlier record in this same replay.
+    let root_frn = snap
+        .roots
+        .first()
+        .map(|&r| snap.table.frn[r as usize])
+        .unwrap_or(0);
+    let mut in_scope: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out: Vec<Change> = Vec::new();
+    let next = usn::read_changes(&vol, from_usn, info.journal_id, &mut |c| {
+        let known = c.parent_frn == root_frn
+            || snap.table.frn_map.get(c.parent_frn).is_some()
+            || in_scope.contains(&c.parent_frn)
+            || c.frn == root_frn;
+        if !known {
+            return;
+        }
+        match c.kind {
+            usn::ChangeKind::Delete => out.push(Change::Remove { frn: c.frn }),
+            _ => {
+                in_scope.insert(c.frn);
+                out.push(Change::Upsert {
+                    frn: c.frn,
+                    parent_frn: c.parent_frn,
+                    name: c.name.clone(),
+                    // USN_RECORD carries no size or timestamps.
+                    size: SIZE_UNKNOWN,
+                    mtime: TIME_UNKNOWN,
+                    ctime: TIME_UNKNOWN,
+                    attrs: c.attrs,
+                });
+            }
+        }
+    })
+    .ok()?;
+
+    let mut cp = cp;
+    cp.journal_id = info.journal_id;
+    cp.last_usn = next;
+    cp.lowest_valid_usn = info.lowest_valid_usn;
+    cp.next_usn = info.next_usn;
+    cp.node_count = snap.table.len() as u64;
+    cp.saved_at = now_unix();
+    let _ = cp.save(&dir.join("checkpoint.bin"));
+    Some(out)
+}
+
+/// Record where the journal was when a full scan finished, so the next start can
+/// replay from there instead of scanning again.
+#[cfg(windows)]
+fn record_journal_checkpoint(root: &Path, dir: &Path) {
+    use fastfind_platform::windows::{drive_letter, Volume};
+
+    let Some(letter) = drive_letter(root) else {
+        return;
+    };
+    let Ok(vol) = Volume::open(letter) else {
+        return;
+    };
+    let Ok(info) = vol.query_journal() else {
+        return;
+    };
+    let cp_path = dir.join("checkpoint.bin");
+    let mut cp = Checkpoint::load(&cp_path).unwrap_or_else(|_| Checkpoint::new(0));
+    cp.journal_id = info.journal_id;
+    // The scan may have raced a few journal records; replaying them is
+    // idempotent, so being slightly behind is safe and being ahead is not.
+    cp.last_usn = info.next_usn;
+    cp.lowest_valid_usn = info.lowest_valid_usn;
+    cp.next_usn = info.next_usn;
+    cp.saved_at = now_unix();
+    let _ = cp.save(&cp_path);
+}
+
+fn cmd_catchup(argv: &[String]) -> i32 {
+    let args = Args::parse(argv);
+    let target = args.pos.first().cloned().unwrap_or_else(|| ".".to_string());
+    let root = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
+    let db = args.db_dir();
+    match resume_index(&root, &db, args.has("deep")) {
+        Some(r) => {
+            println!("{}", r.describe());
+            if r.changes > 0 && !r.rebuilt {
+                println!(
+                    "  applied {} change(s): {} insert/update, {} removal",
+                    num(r.changes as u64),
+                    num(r.upserts as u64),
+                    num(r.removes as u64)
+                );
+            }
+            0
+        }
+        None => 1,
+    }
 }
 
 fn cmd_search(argv: &[String]) -> i32 {
@@ -315,6 +602,11 @@ fn cmd_stats(argv: &[String]) -> i32 {
         human_bytes(s.name_arena_bytes as u64)
     );
     println!("table       {}", human_bytes(s.table_bytes as u64));
+    println!(
+        "subtrees    {}  ({} dirs x 8 B)",
+        human_bytes(s.subtree_bytes as u64),
+        num(s.dirs as u64)
+    );
     println!("name index  {}", human_bytes(s.index_bytes as u64));
     println!("  trigrams  {}", num(s.trigrams as u64));
     println!("  postings  {}", num(s.postings as u64));
@@ -402,8 +694,60 @@ fn cmd_bench(argv: &[String]) -> i32 {
         );
     }
 
+    bench_catchup(&snap, &dir);
     bench_updates(snap);
     0
+}
+
+/// How long it takes to prove the index is still up to date.
+///
+/// This is the number that decides whether restarting the app feels instant. It
+/// is O(directories) — one `lstat` each — not O(files), and it is the whole
+/// difference between "open and wait 9 seconds" and "open".
+fn bench_catchup(snap: &Snapshot, dir: &Path) {
+    let Some(root) = snap.root_path() else {
+        return;
+    };
+    let root = PathBuf::from(String::from_utf8_lossy(root).into_owned());
+    let mut out: Vec<Change> = Vec::new();
+    let t = Instant::now();
+    // Same fence the real resume path uses: the last reconciliation, not the
+    // build, or every directory touched since the build would be re-read.
+    let fence = Checkpoint::load(&dir.join("checkpoint.bin"))
+        .map(|c| c.saved_at)
+        .unwrap_or(0)
+        .max(snap.built_at)
+        .saturating_sub(2);
+    let report = match fastfind_platform::catch_up(&root, snap, fence, &mut out) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("catch-up        unavailable ({e})");
+            return;
+        }
+    };
+    let d = t.elapsed();
+    println!();
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "resume", "latency", "per dir", "changes", "note"
+    );
+    println!("{}", "-".repeat(76));
+    println!(
+        "{:<30} {:>10} {:>9} {:>8}  {}",
+        "catch-up (verify clean)",
+        ms(d),
+        format!(
+            "{} µs",
+            d.as_micros() / (report.dirs_pruned + report.dirs_visited).max(1) as u128
+        ),
+        report.changes(),
+        format!(
+            "{} dir(s), {} readdir, {} skipped",
+            num((report.dirs_pruned + report.dirs_visited) as u64),
+            num(report.dirs_visited as u64),
+            num(report.dirs_pruned as u64)
+        )
+    );
 }
 
 /// Incremental update latency.
@@ -577,33 +921,44 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let snap_path = dir.join("snapshot.bin");
     let root_bytes = root.to_string_lossy().into_owned();
 
-    let snap = match snapshot::load(&snap_path) {
-        Ok(s) if s.describes(root_bytes.as_bytes()) => {
-            println!(
-                "loaded  {} nodes · generation {} · {}",
-                num(s.table.len() as u64),
-                s.generation,
-                snap_path.display()
-            );
-            s
-        }
-        Ok(_) => {
-            println!(
-                "index at {} belongs to a different root; rebuilding",
-                snap_path.display()
-            );
-            match build_index(&root, &db, true) {
-                Some(s) => s,
+    // Reconcile whatever happened while we were not running. Without this every
+    // restart is a full scan, which at 10M files is minutes.
+    let resumed = if args.has("no-catchup") {
+        match snapshot::load(&snap_path) {
+            Ok(s) if s.describes(root_bytes.as_bytes()) => Resumed {
+                live: Arc::new(LiveIndex::new(s)),
+                strategy: Strategy::FullScan,
+                changes: 0,
+                upserts: 0,
+                removes: 0,
+                pruned_dirs: 0,
+                visited_dirs: 0,
+                took: Duration::ZERO,
+                rebuilt: false,
+            },
+            _ => match build_index(&root, &db, true) {
+                Some(s) => Resumed {
+                    live: Arc::new(LiveIndex::new(s)),
+                    strategy: Strategy::FullScan,
+                    changes: 0,
+                    upserts: 0,
+                    removes: 0,
+                    pruned_dirs: 0,
+                    visited_dirs: 0,
+                    took: Duration::ZERO,
+                    rebuilt: true,
+                },
                 None => return 1,
-            }
+            },
         }
-        Err(_) => match build_index(&root, &db, true) {
-            Some(s) => s,
+    } else {
+        match resume_index(&root, &db, args.has("deep")) {
+            Some(r) => r,
             None => return 1,
-        },
+        }
     };
-
-    let live = Arc::new(LiveIndex::new(snap));
+    println!("resumed {}", resumed.describe());
+    let live = resumed.live;
     let watcher = match fastfind_platform::watch::watch(&root) {
         Ok(w) => w,
         Err(e) => {
@@ -747,22 +1102,16 @@ fn cmd_watch(argv: &[String]) -> i32 {
 
         let started = Instant::now();
         let query = Query::parse(q, now_unix());
-        let (hits, stats) = live.search(&query, limit);
+        // Rows are resolved inside the same read lock as the search: a rebuild
+        // renumbers nodes, and a second lock could resolve an id to another file.
+        let (rows, stats) = live.search_rows(&query, limit);
         let took = started.elapsed().as_micros();
-        let rows: Vec<(String, u64, i64)> = live.read(|s| {
-            hits.iter()
-                .map(|h| {
-                    let i = h.node as usize;
-                    (s.path_of(h.node), s.table.size[i], s.table.mtime[i])
-                })
-                .collect()
-        });
-        for (path, size, mtime) in &rows {
+        for row in &rows {
             println!(
                 "{:>10}  {:>16}  {}",
-                size_label(*size),
-                fmt_time(*mtime),
-                path
+                size_label(row.size),
+                fmt_time(row.mtime),
+                row.path
             );
         }
         println!(
@@ -851,13 +1200,23 @@ fn cmd_verify(argv: &[String]) -> i32 {
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = dir.join("snapshot.bin");
-    let snap = match snapshot::load(&snap_path) {
+    let mut snap = match snapshot::load(&snap_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("no usable index at {}: {e}", snap_path.display());
             return 1;
         }
     };
+    // A persisted delta is legitimate (a save does not rebuild), but its nodes
+    // have no postings yet, so normalise before checking the invariants.
+    if !snap.delta.is_empty() || snap.tombs > 0 {
+        println!(
+            "note: {} node(s) awaiting rebuild, {} tombstone(s); normalising first",
+            snap.delta.len(),
+            snap.tombs
+        );
+        snap.compact();
+    }
 
     let mut problems = 0;
     let n = snap.table.len();
@@ -919,6 +1278,44 @@ fn cmd_verify(argv: &[String]) -> i32 {
     if posted != n {
         eprintln!("name postings cover {posted} nodes, table has {n}");
         problems += 1;
+    }
+
+    // Subtree ranges: every directory must own a contiguous run, and every node
+    // in that run must actually be one of its descendants.
+    let dirs = (0..n).filter(|&x| snap.table.is_dir_node(x as u32)).count();
+    if snap.dir_end.len() != dirs {
+        eprintln!(
+            "subtree ranges cover {} dirs, table has {dirs}",
+            snap.dir_end.len()
+        );
+        problems += 1;
+    }
+    for &(dir, end) in &snap.dir_end {
+        if end as usize > n || end <= dir {
+            eprintln!("dir {dir}: subtree range {dir}..{end} is out of bounds");
+            problems += 1;
+            continue;
+        }
+        for node in (dir as usize + 1)..end as usize {
+            let mut cur = node as u32;
+            let mut ok = false;
+            for _ in 0..4096 {
+                let p = snap.table.parent[cur as usize];
+                if p == cur || p == fastfind_core::NODE_NONE {
+                    break;
+                }
+                cur = p;
+                if cur == dir {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                eprintln!("node {node} is inside {dir}..{end} but not under dir {dir}");
+                problems += 1;
+                break;
+            }
+        }
     }
 
     if problems == 0 {

@@ -111,6 +111,52 @@ jobs:
           grep -q "chrome" "$OUT" || { cat "$OUT"; echo "no query rows"; exit 1; }
           grep -q "incremental batch" "$OUT" || { cat "$OUT"; echo "no update rows"; exit 1; }
 
+      # Downtime is the normal case: the process was not running while the
+      # filesystem changed. Without catch-up, every start is a full scan.
+      - name: Catch-up after downtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/fastfind"
+          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+
+          FIX="$RUNNER_TEMP/ff-catch"
+          DB="$RUNNER_TEMP/ff-catch-db"
+          OUT="$RUNNER_TEMP/out3.txt"
+          rm -rf "$FIX" "$DB" "$OUT"
+          mkdir -p "$FIX/keep" "$FIX/sub"
+          echo a > "$FIX/keep/keep.txt"
+          echo b > "$FIX/sub/old.txt"
+          echo c > "$FIX/sub/moved.txt"
+
+          ./"$BIN" index "$FIX" --db "$DB" > /dev/null
+
+          # Mutate while nothing is watching, the way a reboot would leave it.
+          echo d > "$FIX/sub/new.txt"
+          rm "$FIX/sub/old.txt"
+          mv "$FIX/sub/moved.txt" "$FIX/sub/renamed.txt"
+          mkdir -p "$FIX/later"
+          echo e > "$FIX/later/deep.txt"
+
+          ./"$BIN" catchup "$FIX" --db "$DB" > "$OUT" 2>&1 || { cat "$OUT"; exit 1; }
+          cat "$OUT"
+          # Windows without an admin token cannot open the volume, so it must
+          # fall back to the walk rather than fail — hence this exact string.
+          grep -q "re-walked changed directories only" "$OUT" || {
+            echo "catch-up did not take the fast path"; exit 1;
+          }
+
+          for q in new.txt renamed deep; do
+            ./"$BIN" search "$q" --db "$DB" > "$OUT" 2>&1
+            grep -q "$q" "$OUT" || { cat "$OUT"; echo "missing after catch-up: $q"; exit 1; }
+          done
+          ./"$BIN" search old.txt --db "$DB" > "$OUT" 2>&1
+          if grep -q "old.txt" "$OUT"; then
+            cat "$OUT"; echo "deleted file still indexed after catch-up"; exit 1
+          fi
+          ./"$BIN" verify --db "$DB" > "$OUT" 2>&1
+          grep -q "^ok" "$OUT" || { cat "$OUT"; exit 1; }
+
       # The live-index path is the one part of the engine a unit test cannot
       # fully cover: it depends on the OS delivering a real event. `--once` makes
       # it deterministic — one batch, then exit — so a runner with no events

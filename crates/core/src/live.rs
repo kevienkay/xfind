@@ -91,6 +91,11 @@ pub struct Mutator<'a> {
     /// order is arbitrary on NTFS, and a burst of `mkdir -p` can deliver a child
     /// before its directory.
     pending: Vec<(NodeId, u64)>,
+    /// A *directory* changed parent, which invalidates the contiguous-subtree
+    /// invariant for its descendants (they did not move, so they are not in the
+    /// delta). Rebuilding at the end of the batch is the honest fix; directory
+    /// moves are rare enough that it is not worth an incremental remap.
+    structure_dirty: bool,
     stats: ApplyStats,
 }
 
@@ -100,6 +105,7 @@ impl<'a> Mutator<'a> {
             snap,
             purge: Vec::new(),
             pending: Vec::new(),
+            structure_dirty: false,
             stats: ApplyStats::default(),
         }
     }
@@ -127,6 +133,10 @@ impl<'a> Mutator<'a> {
             let i = node as usize;
             let was_deleted = self.snap.table.flags[i] & FLAG_DELETED != 0;
             let renamed = self.snap.table.name[i] != nid;
+            // A node never changes between file and directory, and not every
+            // backend's event record carries the directory bit. Keep it sticky
+            // so a thin event cannot silently turn a directory into a file.
+            let is_dir_node = is_dir(self.snap.table.attrs[i]) || is_dir(attrs);
             if was_deleted {
                 self.snap.table.flags[i] &= !FLAG_DELETED;
                 self.snap.tombs = self.snap.tombs.saturating_sub(1);
@@ -135,11 +145,18 @@ impl<'a> Mutator<'a> {
             self.snap.table.size[i] = size;
             self.snap.table.mtime[i] = mtime;
             self.snap.table.ctime[i] = ctime;
-            self.snap.table.attrs[i] = attrs;
+            self.snap.table.attrs[i] = if is_dir_node {
+                attrs | ATTR_DIRECTORY
+            } else {
+                attrs
+            };
             if parent != NODE_NONE {
                 if self.snap.table.flags[i] & FLAG_ROOT != 0 {
                     self.snap.table.flags[i] &= !FLAG_ROOT;
                     self.snap.roots.retain(|&r| r != node);
+                }
+                if self.snap.table.parent[i] != parent && is_dir_node {
+                    self.structure_dirty = true;
                 }
                 self.snap.table.parent[i] = parent;
             }
@@ -197,6 +214,9 @@ impl<'a> Mutator<'a> {
         self.snap.table.name[i] = nid;
         if new_parent_frn != frn {
             if let Some(p) = self.snap.table.frn_map.get(new_parent_frn) {
+                if self.snap.table.parent[i] != p && is_dir(self.snap.table.attrs[i]) {
+                    self.structure_dirty = true;
+                }
                 self.snap.table.parent[i] = p;
                 if self.snap.table.flags[i] & FLAG_ROOT != 0 {
                     self.snap.table.flags[i] &= !FLAG_ROOT;
@@ -271,7 +291,13 @@ impl<'a> Mutator<'a> {
         // Collect tombstones once a quarter of the table is dead, or rebuild the
         // index once the delta is large enough that scanning it costs more than
         // rebuilding. Both thresholds are amortised: one rebuild per N changes.
-        if self.snap.tombs * 4 > n {
+        if self.structure_dirty {
+            // A directory moved: its descendants' subtree ranges are stale and
+            // they are not in the delta. One rebuild restores the invariant.
+            self.snap.compact();
+            self.stats.compacted = true;
+            self.stats.rebuilt = true;
+        } else if self.snap.tombs * 4 > n {
             self.snap.compact();
             self.stats.compacted = true;
             self.stats.rebuilt = true;
@@ -282,6 +308,17 @@ impl<'a> Mutator<'a> {
         self.stats.delta = self.snap.delta.len();
         self.stats
     }
+}
+
+/// A hit resolved to displayable data, produced under a single read lock.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub node: NodeId,
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub attrs: u32,
+    pub score: i32,
 }
 
 /// A snapshot behind a lock, mutated in batches and queried concurrently.
@@ -306,6 +343,32 @@ impl LiveIndex {
     pub fn search(&self, q: &Query, limit: usize) -> (Vec<Hit>, SearchStats) {
         let g = self.snap.read().unwrap_or_else(|e| e.into_inner());
         eval::search(&g, q, limit)
+    }
+
+    /// Search and resolve the hits to rows **inside one read lock**.
+    ///
+    /// This matters more than it looks. A rebuild or a compaction renumbers
+    /// nodes, so `search()` followed by `read(|s| s.path_of(hit.node))` can
+    /// resolve the same id to a *different file* if a batch landed in between.
+    /// Resolving under the same lock removes that class of bug entirely.
+    pub fn search_rows(&self, q: &Query, limit: usize) -> (Vec<Row>, SearchStats) {
+        let g = self.snap.read().unwrap_or_else(|e| e.into_inner());
+        let (hits, stats) = eval::search(&g, q, limit);
+        let rows = hits
+            .into_iter()
+            .map(|h| {
+                let i = h.node as usize;
+                Row {
+                    node: h.node,
+                    path: g.path_of(h.node),
+                    size: g.table.size[i],
+                    mtime: g.table.mtime[i],
+                    attrs: g.table.attrs[i],
+                    score: h.score,
+                }
+            })
+            .collect();
+        (rows, stats)
     }
 
     /// Apply one batch. Returns what happened, including whether the index was
@@ -363,16 +426,15 @@ impl LiveIndex {
             .unwrap_or_else(|e| e.into_inner().generation)
     }
 
-    /// Persist a consistent copy. Rebuilds the index first if the delta is
-    /// non-empty, so the file on disk never carries derived state that does not
-    /// match its own table.
+    /// Persist a consistent copy, delta included.
+    ///
+    /// Deliberately does **not** rebuild first. The delta is part of the format
+    /// (`SNAPSHOT_VERSION` 3 writes it) and `read_snapshot` restores it, so a
+    /// file carrying a delta is exactly as consistent as one that does not — and
+    /// writing it costs a 37 MB copy instead of a 110 ms rebuild plus a 37 MB
+    /// copy. `apply` already rebuilds once the delta crosses `n/16`, so the file
+    /// cannot grow without bound.
     pub fn save(&self, path: &std::path::Path) -> Result<(), crate::Error> {
-        {
-            let mut g = self.snap.write().unwrap_or_else(|e| e.into_inner());
-            if !g.delta.is_empty() || g.tombs > 0 {
-                g.compact();
-            }
-        }
         let g = self.snap.read().unwrap_or_else(|e| e.into_inner());
         crate::snapshot::save(&g, path)
     }

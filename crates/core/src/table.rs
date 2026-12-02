@@ -45,7 +45,11 @@ impl FrnMap {
     }
 
     pub fn with_capacity(n: usize) -> Self {
-        let cap = (n.max(16) * 2).next_power_of_two();
+        // 1.5x, not 2x: `insert` grows at a 70% load factor, so 1.5n is already
+        // enough to never grow, and the next power of two rounds it up anyway.
+        // At 519k nodes the difference between 1.5x and 2x is 12 MB of resident
+        // memory doing nothing; at 10M it is 200 MB.
+        let cap = (n.max(16) * 3 / 2).next_power_of_two();
         Self {
             keys: vec![0; cap],
             vals: vec![0; cap],
@@ -126,7 +130,8 @@ impl FrnMap {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        (self.keys.capacity() + self.vals.capacity()) * 8
+        // keys are u64, vals are u32 — the two columns are not the same width.
+        self.keys.capacity() * 8 + self.vals.capacity() * 4
     }
 }
 
@@ -255,15 +260,21 @@ impl FileTable {
     /// `read_snapshot` builds with `capacity == len`, so the first insert after
     /// a load reallocates every column — a ~1 ms stall on the first filesystem
     /// event, for a 40 MB copy. A small over-allocation (1.5%) removes it.
+    ///
+    /// `reserve_exact` and not `reserve`: the latter is allowed to double, and
+    /// doubling a 519k-row table costs 30 MB of resident memory for 365 KB of
+    /// headroom. The 8,118th insert reallocates instead, which is the right
+    /// trade — the point is to avoid a stall on the *first* event, not to
+    /// promise zero reallocations forever.
     pub fn reserve(&mut self, extra: usize) {
-        self.frn.reserve(extra);
-        self.parent.reserve(extra);
-        self.name.reserve(extra);
-        self.size.reserve(extra);
-        self.mtime.reserve(extra);
-        self.ctime.reserve(extra);
-        self.attrs.reserve(extra);
-        self.flags.reserve(extra);
+        self.frn.reserve_exact(extra);
+        self.parent.reserve_exact(extra);
+        self.name.reserve_exact(extra);
+        self.size.reserve_exact(extra);
+        self.mtime.reserve_exact(extra);
+        self.ctime.reserve_exact(extra);
+        self.attrs.reserve_exact(extra);
+        self.flags.reserve_exact(extra);
     }
 
     /// Rebuild the FRN map from the `frn` column (after deserialization).
@@ -328,6 +339,150 @@ impl ChildrenIndex {
     pub fn heap_bytes(&self) -> usize {
         (self.offsets.capacity() + self.ids.capacity()) * 4
     }
+}
+
+/// Result of laying the table out in depth-first order.
+///
+/// The point of this renumbering: after a pre-order DFS, **a directory's entire
+/// subtree is a contiguous range of `NodeId`s starting at the directory
+/// itself**. `path:` queries stop being a full scan and become
+/// `dir..dir_end(dir)` — a slice, not a walk.
+///
+/// The alternative (storing `tin`/`tout` per node) costs 8 bytes per *node*;
+/// this costs 8 bytes per *directory*, and directories are ~5% of a corpus. At
+/// 10M files that is 4 MB instead of 80 MB.
+pub struct DfsLayout {
+    /// New index -> old node.
+    pub order: Vec<NodeId>,
+    /// Old node -> new id.
+    pub new_id: Vec<NodeId>,
+    /// New index -> new parent.
+    pub parent: Vec<NodeId>,
+    /// `(dir, end_exclusive)` for every directory, ascending.
+    pub dir_end: Vec<(NodeId, u32)>,
+    /// New ids of the roots, in the same order as the input.
+    pub roots: Vec<NodeId>,
+}
+
+/// Compute a pre-order DFS layout without touching the table.
+///
+/// Iterative on purpose: a 10M-node tree can be deeper than any sane stack.
+/// Unreachable nodes (a cycle, or an orphan whose parent vanished) are appended
+/// afterwards rather than dropped — losing a file because the parent chain is
+/// broken would be worse than an unreachable node.
+pub fn dfs_layout(table: &FileTable, roots: &[NodeId]) -> DfsLayout {
+    let n = table.len();
+    let children = ChildrenIndex::build(table);
+    let mut new_id = vec![NODE_NONE; n];
+    let mut order: Vec<NodeId> = Vec::with_capacity(n);
+    let mut dir_end: Vec<(NodeId, u32)> = Vec::with_capacity(n / 16 + 16);
+    let mut root_ids: Vec<NodeId> = Vec::with_capacity(roots.len());
+
+    for &r in roots {
+        if (r as usize) < n && new_id[r as usize] == NODE_NONE {
+            new_id[r as usize] = order.len() as NodeId;
+            root_ids.push(new_id[r as usize]);
+            dfs_from(table, &children, r, &mut new_id, &mut order, &mut dir_end);
+        }
+    }
+    // Anything the DFS did not reach: treat each as an extra root so its own
+    // subtree still ends up contiguous.
+    for node in 0..n as NodeId {
+        if new_id[node as usize] == NODE_NONE {
+            new_id[node as usize] = order.len() as NodeId;
+            root_ids.push(new_id[node as usize]);
+            dfs_from(
+                table,
+                &children,
+                node,
+                &mut new_id,
+                &mut order,
+                &mut dir_end,
+            );
+        }
+    }
+
+    let mut parent = vec![NODE_NONE; n];
+    for (new, &old) in order.iter().enumerate() {
+        let p = table.parent[old as usize];
+        parent[new] = if p == NODE_NONE || p == old || p as usize >= n {
+            NODE_NONE
+        } else {
+            new_id[p as usize]
+        };
+    }
+    dir_end.sort_unstable_by_key(|&(d, _)| d);
+
+    DfsLayout {
+        order,
+        new_id,
+        parent,
+        dir_end,
+        roots: root_ids,
+    }
+}
+
+/// Iterative pre-order walk from `start`, appending to `order`.
+///
+/// `new_id[start]` must already be set; `start` is appended here. A directory's
+/// `dir_end` is recorded on pop, when `order.len()` is by construction the end
+/// of its subtree.
+fn dfs_from(
+    table: &FileTable,
+    children: &ChildrenIndex,
+    start: NodeId,
+    new_id: &mut [NodeId],
+    order: &mut Vec<NodeId>,
+    dir_end: &mut Vec<(NodeId, u32)>,
+) {
+    let mut stack: Vec<(NodeId, usize)> = Vec::with_capacity(32);
+    order.push(start);
+    stack.push((start, 0));
+    loop {
+        let Some(&(node, pos)) = stack.last() else {
+            break;
+        };
+        let ch = children.children(node);
+        if pos < ch.len() {
+            let c = ch[pos];
+            stack.last_mut().unwrap().1 += 1;
+            if new_id[c as usize] == NODE_NONE {
+                new_id[c as usize] = order.len() as NodeId;
+                order.push(c);
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        if table.is_dir_node(node) {
+            dir_end.push((new_id[node as usize], order.len() as u32));
+        }
+        stack.pop();
+    }
+}
+
+/// Rewrite the table into the layout's order. Rebuilds the FRN map and the
+/// root flags, because both are keyed by node id.
+pub fn apply_layout(table: &mut FileTable, layout: &DfsLayout) -> Vec<(NodeId, u32)> {
+    let n = layout.order.len();
+    let mut out = FileTable::with_capacity(n);
+    for (new, &old) in layout.order.iter().enumerate() {
+        let i = old as usize;
+        out.push(
+            table.frn[i],
+            layout.parent[new],
+            table.name[i],
+            table.size[i],
+            table.mtime[i],
+            table.ctime[i],
+            table.attrs[i],
+            table.flags[i] & !FLAG_ROOT,
+        );
+    }
+    for &r in &layout.roots {
+        out.flags[r as usize] |= FLAG_ROOT;
+    }
+    *table = out;
+    layout.dir_end.clone()
 }
 
 /// Resolve parent FRNs into `NodeId`s after a bulk enumeration.
@@ -429,6 +584,49 @@ mod tests {
             assert_eq!(m.get(i * 7), Some(i as NodeId));
         }
         assert_eq!(m.get(3), None);
+    }
+
+    #[test]
+    fn dfs_layout_makes_subtrees_contiguous() {
+        let mut names = NamePool::new();
+        let mut t = FileTable::with_capacity(8);
+        let n_root = names.intern(b"/");
+        let n_a = names.intern(b"a");
+        let n_b = names.intern(b"b.txt");
+        let n_c = names.intern(b"c.txt");
+        t.push(1, NODE_NONE, n_root, 0, 0, 0, ATTR_DIRECTORY, 0);
+        t.push(2, NODE_NONE, n_a, 0, 0, 0, ATTR_DIRECTORY, 0);
+        t.push(3, NODE_NONE, n_b, 10, 0, 0, 0, 0);
+        t.push(4, NODE_NONE, n_c, 20, 0, 0, 0, 0);
+        let parent_frn = vec![1u64, 1, 2, 1];
+        let mut roots = Vec::new();
+        link_parents(&mut t, &parent_frn, &mut roots);
+        assert_eq!(roots, vec![0]);
+
+        let layout = dfs_layout(&t, &roots);
+        assert_eq!(layout.order, vec![0, 1, 2, 3], "pre-order: / a b.txt c.txt");
+        // `/` covers everything, `a` covers itself plus b.txt.
+        assert_eq!(layout.dir_end, vec![(0, 4), (1, 3)]);
+
+        let dir_end = apply_layout(&mut t, &layout);
+        assert_eq!(dir_end, vec![(0, 4), (1, 3)]);
+        assert_eq!(t.parent[2], 1, "b.txt now points at a's new id");
+        assert_eq!(t.frn[2], 3, "identity follows the node, not the position");
+        assert!(t.is_root(0));
+        assert_eq!(t.frn_map.get(4), Some(3));
+    }
+
+    #[test]
+    fn dfs_layout_keeps_unreachable_nodes() {
+        let mut names = NamePool::new();
+        let mut t = FileTable::with_capacity(4);
+        let n = names.intern(b"orphan");
+        // Parent points at a node that no longer exists: unreachable but must
+        // not be dropped.
+        t.push(9, 7, n, 1, 0, 0, 0, 0);
+        let layout = dfs_layout(&t, &[]);
+        assert_eq!(layout.order.len(), 1);
+        assert_eq!(layout.parent[0], NODE_NONE);
     }
 
     #[test]
