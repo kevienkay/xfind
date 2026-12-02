@@ -37,9 +37,11 @@ pub struct SearchStats {
     pub candidates: usize,
     /// How many full predicate evaluations actually ran.
     pub evaluated: usize,
-    /// `true` when the query degenerated to a full scan.
+    /// `true` when every node in the table was visited.
     pub full_scan: bool,
-    /// `true` when a column bitset narrowed the scan before evaluation.
+    /// `true` when a column bitset narrowed the scan before evaluation. The two
+    /// are mutually exclusive: a prefiltered query still walks the columns, but
+    /// it does not evaluate the expression per node.
     pub prefiltered: bool,
 }
 
@@ -139,6 +141,7 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
             match narrow {
                 Some(nodes) => {
                     stats.prefiltered = true;
+                    stats.full_scan = false;
                     stats.candidates = nodes.len();
                     for node in nodes {
                         consider(node, &mut ctx, false);

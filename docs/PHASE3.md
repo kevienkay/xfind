@@ -1,6 +1,6 @@
 # Phase 3 — 纯过滤器：被证伪的倒排索引
 
-> 状态：已实现并实测。`cargo test` 70 项全绿，macOS/Linux/Windows 三平台 CI 通过。
+> 状态：已实现并实测。`cargo test` 71 项全绿，macOS/Linux/Windows 三平台 CI 通过。
 
 ## 0. 一句话结论
 
@@ -170,6 +170,8 @@ macOS，`/Applications`，519,518 节点（459,824 文件 + 59,694 目录），r
 | `zzzz-no-such-file` | 125 ns | 125 ns | 0 | 三元组（空） |
 
 ¹ Phase 2 那次测的是 `ext:png,mp4`，两个扩展名的全表扫描。
+
+语料在两次测量之间有过小幅变化（`*.png` 的候选从 12,474 变成 12,587），所以表里的"Phase 2"列是同一台机器、同一天、同一棵 `/Applications` 上的旧二进制结果，不是逐位相同的语料。
 
 内存不变：
 

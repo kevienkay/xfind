@@ -642,3 +642,20 @@ fn ext_matches_an_extension_not_a_substring_of_one() {
     // Wildcards still work.
     assert_eq!(names(&snap, "ext:rs*").len(), 2);
 }
+
+#[test]
+fn a_metadata_query_does_not_evaluate_every_node() {
+    // The whole point of the column bitset: the scan touches the columns, but the
+    // expression only runs on the survivors.
+    let snap = tree();
+    let q = Query::parse("size:>1KB", now_unix());
+    let (_hits, stats) = search(&snap, &q, 50);
+    assert!(stats.prefiltered, "no column prefilter was used");
+    assert!(!stats.full_scan);
+    assert!(
+        stats.candidates < snap.table.len(),
+        "candidates = {}, nodes = {}",
+        stats.candidates,
+        snap.table.len()
+    );
+}
