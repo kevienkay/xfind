@@ -694,9 +694,82 @@ fn cmd_bench(argv: &[String]) -> i32 {
         );
     }
 
+    bench_columns(&snap, iter);
     bench_catchup(&snap, &dir);
     bench_updates(snap);
     0
+}
+
+/// The floor for any pure-metadata query: how long does walking one column take
+/// when the loop does nothing but touch memory?
+///
+/// A query like `size:>1MB` has to look at every node, so this is the number it
+/// can never beat. The gap between this and the query's actual latency is the
+/// part that software can remove — dispatch, deleted-checks, scoring. Without
+/// this baseline it is impossible to tell "we need a new index" from "we need a
+/// tighter loop", and the honest answer decides where the next month goes.
+fn bench_columns(snap: &Snapshot, iter: usize) {
+    use std::hint::black_box;
+
+    let t = &snap.table;
+    let n = t.len();
+    let mut scan = |f: &dyn Fn() -> u64| -> u128 {
+        let mut best = u128::MAX;
+        for _ in 0..iter.max(1) {
+            let start = Instant::now();
+            black_box(f());
+            best = best.min(start.elapsed().as_nanos());
+        }
+        best
+    };
+
+    let size_sum = scan(&|| {
+        let mut acc = 0u64;
+        for i in 0..n {
+            acc = acc.wrapping_add(t.size[i]);
+        }
+        acc
+    });
+    let mtime_sum = scan(&|| {
+        let mut acc = 0i64;
+        for i in 0..n {
+            acc = acc.wrapping_add(t.mtime[i]);
+        }
+        acc as u64
+    });
+    let attr_sum = scan(&|| {
+        let mut acc = 0u32;
+        for i in 0..n {
+            acc = acc.wrapping_add(t.attrs[i]);
+        }
+        acc as u64
+    });
+
+    println!();
+    println!(
+        "{:<30} {:>10} {:>11} {:>10}  {}",
+        "column walk", "latency", "per node", "bandwidth", "note"
+    );
+    println!("{}", "-".repeat(76));
+    for (label, t_ns, bytes) in [
+        ("size   (u64, 8 B/node)", size_sum, 8),
+        ("mtime  (i64, 8 B/node)", mtime_sum, 8),
+        ("attrs  (u32, 4 B/node)", attr_sum, 4),
+    ] {
+        let gbs = if t_ns == 0 {
+            0.0
+        } else {
+            (n as f64 * bytes as f64) / t_ns as f64
+        };
+        println!(
+            "{:<30} {:>10} {:>11} {:>10}  {}",
+            label,
+            ns(t_ns),
+            format!("{:.1} ns", t_ns as f64 / n as f64),
+            format!("{gbs:.1} GB/s"),
+            "floor"
+        );
+    }
 }
 
 /// How long it takes to prove the index is still up to date.

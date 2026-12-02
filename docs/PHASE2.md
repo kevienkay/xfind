@@ -1,6 +1,6 @@
 # Phase 2 — 停机追赶与 `path:` 子树
 
-> 状态：已实现并实测。`cargo test` 63 项全绿，macOS/Linux/Windows 三平台 CI 通过。
+> 状态：已实现并实测。`cargo test` 64 项全绿，macOS/Linux/Windows 三平台 CI 通过。
 
 ## 0. 一句话结论
 

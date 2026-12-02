@@ -65,7 +65,7 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test                                    # 63 tests
+cargo test                                    # 64 tests
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
