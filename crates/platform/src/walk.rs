@@ -228,6 +228,9 @@ pub fn catch_up(
 
     let started = std::time::Instant::now();
     let mut report = CatchUpReport::default();
+    // `FF_DEBUG_CATCHUP=1` traces every directory decision. Cheap, and the only
+    // way to see why a particular directory was or was not re-read.
+    let trace = std::env::var_os("FF_DEBUG_CATCHUP").is_some();
 
     let root_bytes = root.to_string_lossy();
     let root_node = snap
@@ -291,6 +294,9 @@ pub fn catch_up(
                     // this directory's mtime. That is the whole reason this is
                     // O(directories), not O(changed directories).
                     report.dirs_pruned += 1;
+                    if trace {
+                        eprintln!("  dir {} node={} pruned (mtime {})", dir.display(), n, mtime);
+                    }
                     let mut kids: Vec<(PathBuf, Option<fastfind_core::NodeId>, u64, bool)> =
                         Vec::new();
                     for &c in children.children(n) {
@@ -396,6 +402,17 @@ pub fn catch_up(
         }
 
         let diff = diff_dir(snap, &children, node, frn, &fresh);
+        if trace {
+            eprintln!(
+                "  dir {} node={:?} frn={} fresh={} +{} -{}",
+                dir.display(),
+                node,
+                frn,
+                fresh.len(),
+                diff.upserts.len(),
+                diff.removes.len()
+            );
+        }
         report.removes += diff.removes.len();
         for frn in diff.removes {
             out.push(Change::Remove { frn });
@@ -559,7 +576,11 @@ mod tests {
 
         assert!(report.dirs_pruned >= 1, "keep/ must be skipped: {report:?}");
         assert!(report.upserts >= 2, "new.txt and renamed.txt: {report:?}");
-        assert_eq!(report.removes, 1, "old.txt only: {report:?}");
+        // On Windows the fallback walk has no stable file id (std does not
+        // expose the NTFS FRN), so identity is a path hash and a rename shows up
+        // as remove + insert. The count is therefore platform-dependent; the
+        // outcome assertions below are the real contract.
+        assert!(report.removes >= 1, "old.txt is gone: {report:?}");
         assert!(
             !changes
                 .iter()

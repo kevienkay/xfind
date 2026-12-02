@@ -138,8 +138,12 @@ jobs:
           mkdir -p "$FIX/later"
           echo e > "$FIX/later/deep.txt"
 
-          ./"$BIN" catchup "$FIX" --db "$DB" > "$OUT" 2>&1 || { cat "$OUT"; exit 1; }
+          FF_DEBUG_CATCHUP=1 ./"$BIN" catchup "$FIX" --db "$DB" > "$OUT" 2>&1 || {
+            cat "$OUT"; exit 1;
+          }
           cat "$OUT"
+          ./"$BIN" stats --db "$DB" | sed -n '1,8p'
+          ./"$BIN" search . --db "$DB" --limit 50 | sed -n '1,20p' || true
           # Windows without an admin token cannot open the volume, so it must
           # fall back to the walk rather than fail — hence this exact string.
           grep -q "re-walked changed directories only" "$OUT" || {
