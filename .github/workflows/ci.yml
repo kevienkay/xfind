@@ -9,9 +9,21 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# One job per OS, deliberately.
+#
+# The tests and the CLI smoke tests used to be two matrices, on the theory that a
+# starved macOS runner queue should not hide green Linux/Windows results. In
+# practice the opposite happened: the repository only ever got *one* macOS runner
+# per run, so the second macOS job sat in the queue until GitHub cancelled it at
+# fifteen minutes — and a cancelled job fails the run. Every push went red with
+# five green jobs and one that never started.
+#
+# Merging them keeps both kinds of coverage on every platform, halves the macOS
+# minutes spent, and removes the job that could never be scheduled. `fail-fast`
+# is still off, so a broken Windows job does not hide the Linux one.
 jobs:
-  test:
-    name: test / ${{ matrix.os }}
+  ci:
+    name: ci / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -39,27 +51,6 @@ jobs:
       - name: Build release
         run: cargo build --release
 
-  # Independent of `test` on purpose: a starved macOS runner queue (a known
-  # GitHub capacity issue) must not hide green results on Linux/Windows.
-  smoke:
-    name: cli smoke / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build release
-        run: cargo build --release
-
       - name: End-to-end index / search / verify / bench
         shell: bash
         run: |
@@ -75,6 +66,11 @@ jobs:
           echo "hello" > "$FIX/Users/Kevin/Documents/notes.md"
           echo "setup" > "$FIX/Users/Kevin/Downloads/chrome_setup.exe"
           printf 'xxxx' > "$FIX/Users/Kevin/Downloads/video.mp4"
+          # A name past the trigram prefix: the needle must still be findable.
+          # This file is 68 bytes long and once made `search needle` return
+          # nothing at all, silently.
+          LONG="$(printf 'a%.0s' $(seq 1 60))-needle.txt"
+          echo x > "$FIX/Users/Kevin/Documents/$LONG"
 
           # Never pipe a command's output straight into `grep -q`. grep exits on
           # the first match, the writer gets EPIPE, and under `pipefail` that is
@@ -100,6 +96,18 @@ jobs:
           assert_out "video.mp4" search 'ext:mp4' --db "$DB"
           assert_out "chrome_setup.exe" search 'path:Downloads' --db "$DB"
           assert_out "notes.md" search 'name:=notes.md' --db "$DB"
+          assert_out "needle.txt" search needle --db "$DB"
+
+          # The two candidate generators that keep a metadata query off the full
+          # scan: a column bitset and an extension lookup.
+          assert_out "chrome_setup.exe" search 'size:>5' --db "$DB"
+          assert_out "video.mp4" search 'ext:mp4 size:>1' --db "$DB"
+          assert_out "notes.md" search 'modified:<1d' --db "$DB"
+          if ./"$BIN" search 'size:>1gb' --db "$DB" > "$OUT" 2>&1; then
+            if grep -q "chrome_setup" "$OUT"; then
+              cat "$OUT"; echo "size filter matched a 6-byte file"; exit 1
+            fi
+          fi
           assert_out "^ok" verify --db "$DB"
           assert_out "nodes" stats --db "$DB"
 

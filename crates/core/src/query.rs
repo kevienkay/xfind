@@ -102,6 +102,22 @@ impl Pattern {
         Pattern::Glob(b.to_vec())
     }
 
+    /// Parse an `ext:` value.
+    ///
+    /// A bare word is an *exact* extension, not a substring of one. `ext:rs`
+    /// used to go through the generic parser and match `lib.rsx` as well, which
+    /// is not what "extension set" means — and it also kept two-byte extensions
+    /// out of the trigram index, since "rs" is too short to be a needle while
+    /// ".rs" is not. Wildcards still work: `ext:p*`.
+    pub fn for_ext(raw: &str) -> Pattern {
+        let lower = crate::model::fold_case(raw);
+        if lower.starts_with('=') || lower.contains(['*', '?']) {
+            Pattern::parse(raw)
+        } else {
+            Pattern::Exact(lower.into_bytes())
+        }
+    }
+
     /// Longest run of literal bytes, used to seed the trigram index for globs.
     pub fn longest_literal(&self) -> &[u8] {
         match self {
@@ -306,7 +322,7 @@ pub enum TimeField {
     Created,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeSpec {
     /// Age in seconds, e.g. `modified:<7d` -> Age(Lt, 604800).
     Age(CmpOp, i64),
@@ -516,7 +532,7 @@ impl Parser {
             let parts: Vec<Expr> = value
                 .split(',')
                 .filter(|s| !s.is_empty())
-                .map(|s| Expr::Term(Matcher::Ext(Pattern::parse(s))))
+                .map(|s| Expr::Term(Matcher::Ext(Pattern::for_ext(s))))
                 .collect();
             return match parts.len() {
                 0 => Expr::Term(Matcher::Unsupported(word.to_string())),
@@ -531,7 +547,7 @@ impl Parser {
         match field {
             "" | "name" | "n" => Matcher::Name(Pattern::parse(value)),
             "path" | "p" | "in" => Matcher::Path(Pattern::parse(value)),
-            "ext" | "e" => Matcher::Ext(Pattern::parse(value)),
+            "ext" | "e" => Matcher::Ext(Pattern::for_ext(value)),
             "size" | "s" => match parse_size(value) {
                 Some((op, v)) => Matcher::Size(op, v),
                 None => Matcher::Unsupported(word.to_string()),

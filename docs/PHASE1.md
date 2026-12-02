@@ -234,7 +234,9 @@ thread 'main' panicked at library/std/src/io/stdio.rs: failed printing to stdout
 
 ## 12. 仍未做的（诚实清单）
 
-> 第 1、2 项已在 Phase 2 解决（`docs/PHASE2.md`）：停机追赶 97 ms，`path:` 102 µs。以下保留原文，作为当时的记录。
+> 第 1、2 项已在 Phase 2 解决（`docs/PHASE2.md`）：停机追赶 97 ms，`path:` 102 µs。
+> 第 3 项在 Phase 3 处理了，但结论和第 3 项写的相反：不需要元数据倒排，需要的是把求值器挪出热路径（`docs/PHASE3.md`）。
+> 以下保留原文，作为当时的记录。
 
 1. **停机追赶**。Windows 有 USN Journal 可以回放（`plan_recovery` 已实现且已测），但还没接到 `LiveIndex` 上。macOS/Linux 关掉再打开就丢掉了停机期间的变化——只能重建，或者做一次"重扫 + 差异比对"。这是下一个必须做的功能，否则用户每次开机都要等全量扫描。
 2. **`path:` 仍是 61 ms**。要快就得有子树区间（DFS 序 + tin/tout），代价是 8~12 字节/节点。10M 下是 80~120 MB，与"低内存"目标冲突，需要先想清楚值不值。

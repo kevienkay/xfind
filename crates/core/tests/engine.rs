@@ -515,3 +515,130 @@ fn incremental_results_match_a_full_rebuild() {
         assert_eq!(a, b, "query {q} differs between live and rebuilt");
     }
 }
+
+#[test]
+fn a_needle_past_the_trigram_prefix_is_still_found() {
+    // The trigram index only covers the first 48 bytes of a name, to stay
+    // bounded on pathological ones. A name longer than that still has to be
+    // findable, or the candidate set stops being a superset of the answer and
+    // the query silently returns nothing.
+    let mut b = IndexBuilder::new(8, 1, b'/');
+    let now = now_unix();
+    b.upsert(1, 1, "/", 0, now, now, DIR);
+    let long = format!("{}-needle.txt", "a".repeat(60));
+    b.upsert(2, 1, &long, 10, now, now, 0);
+    let snap = b.finish();
+    assert_eq!(names(&snap, "needle"), vec!["/".to_string() + &long]);
+}
+
+#[test]
+fn a_node_added_after_the_build_is_not_trusted_for_a_path_seed() {
+    // `path:` seeds are "by construction": every node in the seed is under a
+    // directory whose name contains the needle, so the predicate does not have to
+    // run again. That reasoning covers the seed only. A node added since the
+    // build has no postings and lands in `delta`; trusting it would return a file
+    // that is nowhere near the directory the query asked for.
+    use fastfind_core::{Change, LiveIndex};
+
+    let mut b = IndexBuilder::new(16, 1, b'/');
+    let now = now_unix();
+    b.upsert(1, 1, "/", 0, now, now, DIR);
+    b.upsert(2, 1, "Documents", 0, now, now, DIR);
+    b.upsert(3, 2, "report.txt", 10, now, now, 0);
+    let live = LiveIndex::new(b.finish());
+    live.apply(&[Change::Upsert {
+        frn: 99,
+        parent_frn: 1,
+        name: "elsewhere.txt".into(),
+        size: 10,
+        mtime: now,
+        ctime: now,
+        attrs: 0,
+    }]);
+
+    let q = Query::parse("path:Documents", now);
+    let (hits, _) = live.read(|s| search(s, &q, 20));
+    let found: Vec<String> = hits
+        .iter()
+        .map(|h| live.read(|s| s.path_of(h.node)))
+        .collect();
+    // `/Documents` itself is a legitimate hit — its own path contains the
+    // needle. The file that was added outside it is not.
+    assert!(
+        found.contains(&"/Documents/report.txt".to_string()),
+        "{found:?}"
+    );
+    assert!(
+        !found.iter().any(|p| p.contains("elsewhere")),
+        "a delta node was trusted without being evaluated: {found:?}"
+    );
+}
+
+/// Every node the expression truly matches, found the slow way.
+///
+/// The candidate generators (`path:` subtrees, ext trigrams, column bitsets) are
+/// only allowed to shrink the search space, never to decide it — so the check
+/// that matters is "does the indexed answer equal the exhaustive one".
+fn brute_force(snap: &Snapshot, q: &str) -> Vec<String> {
+    let now = now_unix();
+    let query = Query::parse(q, now);
+    let mut out: Vec<String> = (0..snap.table.len() as u32)
+        .filter(|&n| !snap.table.is_deleted(n))
+        .filter(|&n| fastfind_core::eval::matches(snap, &query.expr, n, now))
+        .map(|n| snap.path_of(n))
+        .collect();
+    out.sort();
+    out
+}
+
+fn indexed(snap: &Snapshot, q: &str) -> Vec<String> {
+    let query = Query::parse(q, now_unix());
+    let (hits, _) = search(snap, &query, 10_000);
+    let mut out: Vec<String> = hits.iter().map(|h| snap.path_of(h.node)).collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn every_candidate_generator_agrees_with_a_brute_force_scan() {
+    let snap = tree();
+    for q in [
+        "size:>1MB",
+        "size:<1KB",
+        "size:>10kb",
+        "modified:<7d",
+        "created:<1d",
+        "is:dir",
+        "is:file",
+        "is:hidden",
+        "size:>1KB modified:<30d",
+        "ext:txt",
+        "ext:exe",
+        "ext:mp4,txt",
+        "type:image",
+        "type:video",
+        "type:other",
+        "ext:txt size:>100",
+        "path:Documents",
+        "path:Documents size:>1KB",
+        "chrome",
+    ] {
+        assert_eq!(indexed(&snap, q), brute_force(&snap, q), "query {q:?}");
+    }
+}
+
+#[test]
+fn ext_matches_an_extension_not_a_substring_of_one() {
+    let mut b = IndexBuilder::new(8, 1, b'/');
+    let now = now_unix();
+    b.upsert(1, 1, "/", 0, now, now, DIR);
+    b.upsert(2, 1, "lib.rs", 10, now, now, 0);
+    b.upsert(3, 1, "lib.rsx", 10, now, now, 0);
+    b.upsert(4, 1, "notes.tar.gz", 10, now, now, 0);
+    let snap = b.finish();
+    assert_eq!(names(&snap, "ext:rs"), vec!["/lib.rs".to_string()]);
+    assert_eq!(names(&snap, "ext:gz"), vec!["/notes.tar.gz".to_string()]);
+    assert_eq!(names(&snap, "ext:rs,gz").len(), 2);
+    // Wildcards still work.
+    assert_eq!(names(&snap, "ext:rs*").len(), 2);
+}

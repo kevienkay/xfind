@@ -104,6 +104,20 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// The extension of a raw name: the bytes after the last dot, or empty.
+///
+/// Byte-level twin of [`split_ext`], for the search hot loop where names are
+/// borrowed slices of the arena and building a `&str` would cost a UTF-8 check
+/// per node.
+#[inline]
+pub fn ext_of_name(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&c| c == b'.') {
+        // A leading dot means a hidden file with no extension (".bashrc").
+        Some(0) | None => b"",
+        Some(i) => &name[i + 1..],
+    }
+}
+
 /// Broad category used by `type:` queries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileType {
@@ -118,6 +132,46 @@ pub enum FileType {
 }
 
 impl FileType {
+    /// The extensions that map to this category.
+    ///
+    /// `type:` used to be a per-node comparison against the `from_ext` table.
+    /// Naming the members explicitly lets the query start from the name index
+    /// instead: a category is a small set of extensions, and each one of three
+    /// bytes or more is a trigram.
+    pub fn exts(self) -> &'static [&'static str] {
+        match self {
+            FileType::Image => &[
+                "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "heic", "ico",
+                "raw", "cr2", "nef", "avif",
+            ],
+            FileType::Video => &[
+                "mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "m4v", "mpg", "mpeg", "ts",
+                "rmvb",
+            ],
+            FileType::Audio => &[
+                "mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "opus", "aiff",
+            ],
+            FileType::Document => &[
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt",
+                "ods", "epub", "mobi", "pages", "numbers", "key", "csv",
+            ],
+            FileType::Code => &[
+                "rs", "c", "h", "cpp", "hpp", "cc", "go", "py", "js", "tsx", "jsx", "java", "kt",
+                "swift", "rb", "php", "cs", "sh", "toml", "yaml", "yml", "json", "xml", "html",
+                "css", "scss", "sql", "lua", "zig", "vue", "ini", "conf", "lock",
+            ],
+            FileType::Archive => &[
+                "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "dmg",
+            ],
+            FileType::Executable => &[
+                "exe", "dll", "so", "dylib", "msi", "app", "bin", "sys", "o", "a", "deb", "rpm",
+            ],
+            // "Everything else" is not a set of extensions, so there is nothing
+            // to look up. `type:other` keeps the scan.
+            FileType::Other => &[],
+        }
+    }
+
     pub fn from_ext(ext: &str) -> FileType {
         match ext {
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "heic"
@@ -206,5 +260,35 @@ mod tests {
     #[test]
     fn folding() {
         assert_eq!(fold_case("Chrome.EXE"), "chrome.exe");
+    }
+
+    #[test]
+    fn the_type_table_and_the_ext_table_agree() {
+        // `exts()` exists so `type:` can start from the trigram index instead of
+        // testing every node. Two hand-written lists drift; this is the pin.
+        let all = [
+            FileType::Image,
+            FileType::Video,
+            FileType::Audio,
+            FileType::Document,
+            FileType::Code,
+            FileType::Archive,
+            FileType::Executable,
+        ];
+        for t in all {
+            for e in t.exts() {
+                assert_eq!(FileType::from_ext(e), t, "{e} is listed under {t:?}");
+            }
+        }
+        assert!(FileType::Other.exts().is_empty());
+    }
+
+    #[test]
+    fn extension_of_a_raw_name() {
+        assert_eq!(ext_of_name(b"chrome.exe"), b"exe");
+        assert_eq!(ext_of_name(b"archive.tar.gz"), b"gz");
+        assert_eq!(ext_of_name(b".bashrc"), b"");
+        assert_eq!(ext_of_name(b"README"), b"");
+        assert_eq!(ext_of_name(b"trailing."), b"");
     }
 }

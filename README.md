@@ -4,11 +4,12 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 2 状态**：引擎、活索引、停机追赶、CLI 可用，UI 未开始。
+**Phase 3 状态**：引擎、活索引、停机追赶、CLI 可用，UI 未开始。
 
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
 - [`docs/PHASE1.md`](docs/PHASE1.md) — 增量更新：单条变更 2 µs 可见，1 万条 1.1 ms
 - [`docs/PHASE2.md`](docs/PHASE2.md) — 停机追赶（51.9 万节点 129 ms 确认）、`path:` 从 61 ms 到 102 µs
+- [`docs/PHASE3.md`](docs/PHASE3.md) — 纯过滤器：`size:>1MB` 1.86 ms → 409 µs，`ext:rs` 4.55 ms → 459 ns（并且推翻了"需要元数据倒排"这个判断）
 
 ```
 Windows  → NTFS MFT + USN Journal（Everything 级）
@@ -46,7 +47,7 @@ Windows（管理员 PowerShell）：
 chrome                  文件名子串
 name:=chrome.exe        精确名字
 chrome*  *.png  rep?rt  通配符
-ext:png,mp4             扩展名集合
+ext:png,mp4             扩展名集合（精确；ext:p* 可用通配符）
 path:project            路径子串
 size:>1GB  size:<10mb   大小
 modified:<7d  created:>2024-01-01
@@ -65,14 +66,14 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test                                    # 64 tests
+cargo test                                    # 70 tests
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
 ## 已知限制
 
 - `size:` / `modified:` 在 Windows MFT 枚举路径下不可用 —— `USN_RECORD` 不含大小与时间戳，见 `docs/PHASE0.md` §4。
-- 纯过滤器查询（`ext:` / `type:` / `size:` / `modified:`）仍是全表扫描，4~5 ms @51.9 万节点。位图预过滤是下一步。
+- 纯过滤器查询已经不走全表扫描（`size:>` / `modified:` 走列位图，`ext:` / `type:` 走三元组），但**宽查询**仍然贵：`a`（35.4 万候选）11.5 ms、`ext:strings`（8.7 万命中）2.86 ms，时间几乎全花在逐命中打分上。见 `docs/PHASE3.md` §7。
 - 停机追赶只保证**名字**准确：探测命中的目录里，文件的 `size`/`mtime` 可能是旧值（改内容不动父目录 mtime）。`fastfind index` 刷新全部元数据。
 - macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
 - 目录移动会触发一次全量重建（111.8 ms @51.9 万节点）。

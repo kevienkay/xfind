@@ -36,9 +36,9 @@ pub use engine::{IndexBuilder, Snapshot, Stats};
 pub use eval::{search, Hit, SearchStats};
 pub use live::{ApplyStats, Change, LiveIndex, Mutator, Row};
 pub use model::{
-    cmp_fold, fold_byte, fold_bytes, fold_case, is_dir, is_hidden, now_unix, split_ext, FileType,
-    NameId, NodeId, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, ATTR_SYSTEM, FLAG_DELETED,
-    FLAG_ROOT, NAME_NONE, NODE_NONE, SIZE_UNKNOWN, TIME_UNKNOWN,
+    cmp_fold, ext_of_name, fold_byte, fold_bytes, fold_case, is_dir, is_hidden, now_unix,
+    split_ext, FileType, NameId, NodeId, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT,
+    ATTR_SYSTEM, FLAG_DELETED, FLAG_ROOT, NAME_NONE, NODE_NONE, SIZE_UNKNOWN, TIME_UNKNOWN,
 };
 pub use query::{CmpOp, Expr, Kind, Matcher, Pattern, Query, TimeField, TimeSpec};
 

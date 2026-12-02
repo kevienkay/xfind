@@ -151,11 +151,7 @@ impl Snapshot {
 
     /// Extension without the dot, as stored (original casing).
     pub fn ext_of(&self, node: NodeId) -> &[u8] {
-        let name = self.names.get(self.table.name[node as usize]);
-        match name.iter().rposition(|&c| c == b'.') {
-            Some(0) | None => b"",
-            Some(i) => &name[i + 1..],
-        }
+        ext_of_name(self.names.get(self.table.name[node as usize]))
     }
 
     pub fn stats(&self) -> Stats {

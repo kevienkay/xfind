@@ -10,9 +10,12 @@
 //!                                              score + top-N heap ◀────┘
 //! ```
 //!
-//! A query with no usable name term (e.g. `size:>1GB` alone) falls back to a
-//! full table scan. That is correct but not fast; `path:` pruning and bitmap
-//! pre-filters are Phase 2 work, noted in docs/PHASE0.md §12.
+//! Two things keep a query that has no usable name term off the generic
+//! evaluator: `ext:`/`type:` are answered from the unique names (an extension is
+//! the tail of a name), and column-only predicates (`size:`, `modified:`,
+//! `is:dir`, …) are turned into a bitset before anything is scored. Both are
+//! candidate generators, so they can only ever hand the evaluator a superset.
+//! See docs/PHASE3.md for why neither of them is an inverted index.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -20,6 +23,7 @@ use std::collections::BinaryHeap;
 use crate::engine::Snapshot;
 use crate::model::*;
 use crate::query::*;
+use crate::table::FileTable;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Hit {
@@ -35,6 +39,8 @@ pub struct SearchStats {
     pub evaluated: usize,
     /// `true` when the query degenerated to a full scan.
     pub full_scan: bool,
+    /// `true` when a column bitset narrowed the scan before evaluation.
+    pub prefiltered: bool,
 }
 
 pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStats) {
@@ -49,12 +55,11 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
                 seed.kind,
                 seed.literal,
                 // A bare `path:foo` is answered by "every node under a directory
-                // whose name contains foo". That construction *proves* the path
-                // matcher, so the per-candidate path reconstruction can be
-                // skipped entirely — the difference between a slice walk and
-                // 200 ns of string building per descendant.
-                seed.by_construction
-                    && matches!(&q.expr, Expr::Term(Matcher::Path(Pattern::Substring(_)))),
+                // whose name contains foo", and a bare `ext:`/`type:` by "every
+                // node whose extension is one of these". Both constructions
+                // *prove* the matcher, so the per-candidate work — rebuilding a
+                // path, or re-deriving an extension — can be skipped entirely.
+                seed.by_construction && fully_proven(&q.expr),
             )
         }
         None => {
@@ -71,11 +76,16 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
     };
     let mut heap: BinaryHeap<Reverse<(i32, NodeId)>> = BinaryHeap::with_capacity(limit + 1);
 
-    let mut consider = |node: NodeId, ctx: &mut Ctx| {
+    // `trusted` is passed per node rather than captured: it is only sound for
+    // nodes the seed actually produced. A node added since the index was built
+    // has no postings, so its presence in `delta` proves nothing about whether it
+    // matches — skipping the predicate for those would return false positives
+    // (a file created outside `Documents/` answering `path:Documents`).
+    let mut consider = |node: NodeId, ctx: &mut Ctx, trusted: bool| {
         if ctx.snap.table.is_deleted(node) {
             return;
         }
-        if !(proven || ctx.eval(&q.expr, node)) {
+        if !(trusted || ctx.eval(&q.expr, node)) {
             return;
         }
         stats.evaluated += 1;
@@ -104,7 +114,7 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
     match seed {
         Some(nodes) => {
             for &node in &nodes {
-                consider(node, &mut ctx);
+                consider(node, &mut ctx, proven);
             }
             // The index is only a candidate generator. Nodes inserted or renamed
             // since it was built have no postings, so they are evaluated here.
@@ -113,15 +123,32 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
             if !snap.delta.is_empty() {
                 for &node in &snap.delta {
                     if nodes.binary_search(&node).is_err() {
-                        consider(node, &mut ctx);
+                        consider(node, &mut ctx, false);
                     }
                 }
                 stats.candidates += snap.delta.len();
             }
         }
         None => {
-            for node in 0..snap.table.len() as NodeId {
-                consider(node, &mut ctx);
+            // No name term at all: `size:>1GB`, `modified:<7d`, `is:dir`. The
+            // generic evaluator costs a call and an enum dispatch per node, which
+            // on a 500k-node corpus is 60x the cost of touching the column
+            // itself. Turn the column predicates into a bitset first and only
+            // the survivors reach the evaluator.
+            let narrow = column_candidates(snap, &q.expr, q.now);
+            match narrow {
+                Some(nodes) => {
+                    stats.prefiltered = true;
+                    stats.candidates = nodes.len();
+                    for node in nodes {
+                        consider(node, &mut ctx, false);
+                    }
+                }
+                None => {
+                    for node in 0..snap.table.len() as NodeId {
+                        consider(node, &mut ctx, false);
+                    }
+                }
             }
         }
     }
@@ -140,6 +167,324 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
     }
     hits.sort_unstable_by(|a, b| b.score.cmp(&a.score).then(a.node.cmp(&b.node)));
     (hits, stats)
+}
+
+// ------------------------------------------------------- column pre-filter ---
+
+/// A predicate that reads exactly one table column.
+///
+/// These are the terms that can be answered without names, paths or scoring, so
+/// the whole corpus can be tested in a single pass over contiguous memory. The
+/// point is not that the pass is cheap — it is that everything *else* the
+/// evaluator does per node (a call, an enum dispatch, a deleted-check, a branch
+/// on the match kind) costs an order of magnitude more than the column read.
+#[derive(Clone, Copy)]
+enum ColPred {
+    Size(CmpOp, u64),
+    Modified(TimeSpec),
+    Created(TimeSpec),
+    Dir,
+    File,
+    Hidden,
+}
+
+impl ColPred {
+    fn from_matcher(m: &Matcher) -> Option<ColPred> {
+        Some(match m {
+            Matcher::Size(op, want) => ColPred::Size(*op, *want),
+            Matcher::Time(TimeField::Modified, s) => ColPred::Modified(*s),
+            Matcher::Time(TimeField::Created, s) => ColPred::Created(*s),
+            Matcher::Kind(Kind::Dir) => ColPred::Dir,
+            Matcher::Kind(Kind::File) => ColPred::File,
+            Matcher::Kind(Kind::Hidden) => ColPred::Hidden,
+            _ => return None,
+        })
+    }
+
+    /// Set one bit per node that passes, without touching anything else.
+    fn mask(self, t: &FileTable, now: i64, words: &mut [u64]) {
+        macro_rules! keep {
+            ($i:expr, $cond:expr) => {
+                if $cond {
+                    words[$i >> 6] |= 1u64 << ($i & 63);
+                }
+            };
+        }
+        match self {
+            ColPred::Size(op, want) => {
+                for (i, &s) in t.size.iter().enumerate() {
+                    // Unknown size can never satisfy a comparison; treating it
+                    // as 0 would make `size:<1KB` claim every Windows record.
+                    keep!(i, s != SIZE_UNKNOWN && op.test_u64(s, want));
+                }
+            }
+            ColPred::Modified(spec) => {
+                for (i, &ts) in t.mtime.iter().enumerate() {
+                    keep!(i, spec.test(ts, now));
+                }
+            }
+            ColPred::Created(spec) => {
+                for (i, &ts) in t.ctime.iter().enumerate() {
+                    keep!(i, spec.test(ts, now));
+                }
+            }
+            ColPred::Dir => {
+                for (i, &a) in t.attrs.iter().enumerate() {
+                    keep!(i, is_dir(a));
+                }
+            }
+            ColPred::File => {
+                for (i, &a) in t.attrs.iter().enumerate() {
+                    keep!(i, !is_dir(a));
+                }
+            }
+            ColPred::Hidden => {
+                for (i, &a) in t.attrs.iter().enumerate() {
+                    keep!(i, is_hidden(a));
+                }
+            }
+        }
+    }
+}
+
+/// Column predicates that every match must satisfy.
+///
+/// Only terms reachable through top-level `AND`s qualify: under `OR` a predicate
+/// is one alternative among several, and under `NOT` it is the opposite, so
+/// using either as a filter would throw real matches away.
+fn collect_col_preds(e: &Expr, out: &mut Vec<ColPred>) {
+    match e {
+        Expr::Term(m) => {
+            if let Some(p) = ColPred::from_matcher(m) {
+                out.push(p);
+            }
+        }
+        Expr::And(v) => {
+            for x in v {
+                collect_col_preds(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Nodes that survive the column predicates, or `None` when the expression has
+/// none and the caller has to scan.
+///
+/// The result is a superset of the true match set — every predicate used here is
+/// necessary, so no match can be dropped — which is the only property a
+/// candidate generator has to have.
+fn column_candidates(snap: &Snapshot, e: &Expr, now: i64) -> Option<Vec<NodeId>> {
+    let mut preds: Vec<ColPred> = Vec::new();
+    collect_col_preds(e, &mut preds);
+    if preds.is_empty() {
+        return None;
+    }
+
+    let t = &snap.table;
+    let n = t.len();
+    let words = n.div_ceil(64);
+    let mut acc = vec![0u64; words];
+    let mut mask = vec![0u64; words];
+
+    for (k, p) in preds.iter().enumerate() {
+        mask.iter_mut().for_each(|w| *w = 0);
+        p.mask(t, now, &mut mask);
+        if k == 0 {
+            acc.copy_from_slice(&mask);
+        } else {
+            for (a, m) in acc.iter_mut().zip(mask.iter()) {
+                *a &= *m;
+            }
+        }
+    }
+
+    let mut out: Vec<NodeId> = Vec::new();
+    for (w, &word) in acc.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            let node = (w * 64 + b) as NodeId;
+            if !t.is_deleted(node) {
+                out.push(node);
+            }
+            bits &= bits - 1;
+        }
+    }
+    Some(out)
+}
+
+// ------------------------------------------------------------ ext / type ---
+
+/// What an `ext:`/`type:` term accepts, as a test over an extension.
+enum ExtSel<'a> {
+    /// `ext:png`, `ext:png,mp4` — one or more patterns, any of which may match.
+    Any(Vec<&'a Pattern>),
+    /// `type:image` — a category, i.e. a fixed set of extensions.
+    Type(FileType),
+}
+
+impl ExtSel<'_> {
+    fn test(&self, ext: &[u8]) -> bool {
+        match self {
+            ExtSel::Any(ps) => ps.iter().any(|p| p.matches(ext)),
+            ExtSel::Type(t) => FileType::from_ext_bytes(ext) == *t,
+        }
+    }
+
+    /// Trigram needles that every acceptable name must contain.
+    ///
+    /// `None` means "not every member of this selection can be looked up", and
+    /// the caller must fall back to the name scan: seeding from a partial set of
+    /// needles would silently drop the members it could not name.
+    ///
+    /// A two-byte extension is looked up as `".rs"`, because the dot makes it
+    /// three bytes. That is only sound when the pattern is anchored at the start
+    /// of the extension: `ext:rs` means "extension *contains* rs", and a name
+    /// like `lib.rsx` would be missed by a `".rs"` lookup, so the substring form
+    /// has to keep the name scan.
+    fn needles(&self) -> Option<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut add = |lit: &[u8], anchored: bool| -> bool {
+            match lit.len() {
+                0 | 1 => false,
+                2 if anchored => {
+                    let mut n = Vec::with_capacity(3);
+                    n.push(b'.');
+                    n.extend_from_slice(lit);
+                    out.push(n);
+                    true
+                }
+                2 => false,
+                _ => {
+                    out.push(lit.to_vec());
+                    true
+                }
+            }
+        };
+        let ok = match self {
+            ExtSel::Any(ps) => {
+                !ps.is_empty()
+                    && ps.iter().all(|p| {
+                        let anchored = matches!(p, Pattern::Exact(_) | Pattern::Prefix(_));
+                        add(Pattern::longest_literal(p), anchored)
+                    })
+            }
+            // `type:other` has no extension list by definition — "everything not
+            // in a category" cannot be enumerated, so it has to be scanned.
+            ExtSel::Type(t) => {
+                !t.exts().is_empty() && t.exts().iter().all(|e| add(e.as_bytes(), true))
+            }
+        };
+        if ok {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+/// The extension terms a seed may be built from.
+///
+/// `And` is searched because an ext term inside it is still necessary; `Or` only
+/// qualifies when *every* branch is an ext term, otherwise a branch like `path:`
+/// could match files with any extension at all.
+fn ext_selection(e: &Expr) -> Option<ExtSel<'_>> {
+    match e {
+        Expr::Term(Matcher::Ext(p)) => Some(ExtSel::Any(vec![p])),
+        Expr::Term(Matcher::Type(t)) => Some(ExtSel::Type(*t)),
+        Expr::Or(v) => {
+            let mut ps = Vec::with_capacity(v.len());
+            for x in v {
+                match x {
+                    Expr::Term(Matcher::Ext(p)) => ps.push(p),
+                    _ => return None,
+                }
+            }
+            if ps.is_empty() {
+                None
+            } else {
+                Some(ExtSel::Any(ps))
+            }
+        }
+        Expr::And(v) => v.iter().find_map(ext_selection),
+        _ => None,
+    }
+}
+
+/// Candidates for `ext:` / `type:` without visiting every node.
+///
+/// An extension is the tail of a name, so the 132k unique names are enough — a
+/// quarter of the nodes on a 500k corpus — and the name arena is contiguous, so
+/// the reads are sequential where `ext_of(node)` per node is a random jump into
+/// it. Extensions of three bytes or more also have a trigram, which turns the
+/// scan into a posting-list walk; shorter ones (`.rs`, `.c`) fall back to the
+/// name scan, which is still 4x cheaper than the node scan.
+fn seed_from_ext(snap: &Snapshot, sel: &ExtSel) -> Seed {
+    let idx = &snap.index;
+    let mut ids: Vec<NameId> = Vec::new();
+
+    match sel.needles() {
+        Some(needles) => {
+            for needle in &needles {
+                if let Some(cands) = idx.substring_candidates(needle) {
+                    ids.extend_from_slice(&cands);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            // The trigram only proves the bytes are *somewhere* in the name; the
+            // extension test is what makes it exact.
+            ids.retain(|&nid| sel.test(ext_of_name(snap.names.get(nid))));
+        }
+        None => {
+            // Some member of the selection has no trigram (`ext:c`, `ext:p*`).
+            // Walk the names instead — still a quarter of the nodes.
+            for &nid in idx.all_names() {
+                if sel.test(ext_of_name(snap.names.get(nid))) {
+                    ids.push(nid);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<NodeId> = Vec::new();
+    idx.collect_nodes(&ids, &mut out);
+    Seed {
+        nodes: out,
+        // Same ranking the full scan would have used: no literal, so every hit
+        // scores as a plain substring match.
+        kind: MatchKind::Substring,
+        literal: Vec::new(),
+        by_construction: true,
+    }
+}
+
+/// Expressions whose candidate set *is* the answer, so membership needs no
+/// further proof. Only shapes that the seed was built from on purpose belong
+/// here — anything with a second term has to be evaluated.
+fn fully_proven(e: &Expr) -> bool {
+    match e {
+        Expr::Term(Matcher::Path(Pattern::Substring(_))) => true,
+        Expr::Term(Matcher::Ext(_)) | Expr::Term(Matcher::Type(_)) => true,
+        Expr::Or(v) => !v.is_empty() && v.iter().all(|x| matches!(x, Expr::Term(Matcher::Ext(_)))),
+        _ => false,
+    }
+}
+
+/// Does `node` satisfy `expr`, evaluated at `now`?
+///
+/// The single-node form of what the evaluator does per candidate, exposed so a
+/// test can compare an indexed query against a brute-force scan. Slow by design:
+/// it rebuilds paths and re-derives extensions for one node.
+pub fn matches(snap: &Snapshot, expr: &Expr, node: NodeId, now: i64) -> bool {
+    let mut ctx = Ctx {
+        snap,
+        now,
+        buf: Vec::with_capacity(256),
+        spans: Vec::with_capacity(32),
+    };
+    ctx.eval(expr, node)
 }
 
 struct Ctx<'a> {
@@ -317,6 +662,9 @@ fn seed_candidates(snap: &Snapshot, e: &Expr) -> Option<Seed> {
     }
     if let Some(p) = best_path_pattern(e) {
         return seed_from_path(snap, p);
+    }
+    if let Some(sel) = ext_selection(e) {
+        return Some(seed_from_ext(snap, &sel));
     }
     None
 }

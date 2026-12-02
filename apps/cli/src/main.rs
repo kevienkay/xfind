@@ -567,7 +567,16 @@ fn cmd_search(argv: &[String]) -> i32 {
             "\n{} hit(s) · {} candidate(s){} · search {} · load {}",
             hits.len(),
             num(stats.candidates as u64),
-            if stats.full_scan { " (full scan)" } else { "" },
+            // Three different execution shapes, and the difference matters when
+            // reading a latency number: the index narrowed the candidates, a
+            // column bitset did, or nothing did.
+            if stats.prefiltered {
+                " (column prefilter)"
+            } else if stats.full_scan {
+                " (full scan)"
+            } else {
+                ""
+            },
             us(took_us),
             ms(std::time::Duration::from_micros(load_us as u64))
         );
@@ -646,6 +655,7 @@ fn cmd_bench(argv: &[String]) -> i32 {
         "chrome*",
         "*.png",
         "ext:rs",
+        "ext:png",
         "path:project",
         "size:>1MB",
         "modified:<7d",
@@ -713,7 +723,7 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
 
     let t = &snap.table;
     let n = t.len();
-    let mut scan = |f: &dyn Fn() -> u64| -> u128 {
+    let scan = |f: &dyn Fn() -> u64| -> u128 {
         let mut best = u128::MAX;
         for _ in 0..iter.max(1) {
             let start = Instant::now();

@@ -19,10 +19,20 @@ use crate::namepool::NamePool;
 use crate::query::{eq_fold, starts_with_fold};
 use crate::table::FileTable;
 
-/// Only index trigrams within the first `TRIGRAM_PREFIX` bytes of a name.
-/// Keeps the index bounded for pathological names while keeping normal
-/// filenames (<= 48 bytes) fully covered.
-const TRIGRAM_PREFIX: usize = 48;
+/// Trigrams are indexed over the **whole** name, not a prefix.
+///
+/// An earlier version capped this at 48 bytes to keep the index bounded, which
+/// made the candidate set stop being a superset: a 60-byte name with the needle
+/// at offset 50 had no posting for it, so the query returned nothing. Names are
+/// bounded by the OS anyway (255 bytes on APFS/ext4), so the worst case is 253
+/// postings for one name — and only for names that are actually that long.
+/// `a_needle_past_the_trigram_prefix_is_still_found` in tests/engine.rs pins it.
+const TRIGRAM_MIN_NAME: usize = 3;
+
+/// How many of a needle's trigrams to intersect. Every extra list shrinks the
+/// candidate set, so this trades lookup time for candidate count; capping it
+/// keeps a 200-byte query from intersecting 200 posting lists.
+const MAX_NEEDLE_TRIGRAMS: usize = 48;
 
 #[inline]
 fn trigram(b0: u8, b1: u8, b2: u8) -> u32 {
@@ -57,12 +67,11 @@ impl NameIndex {
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         for nid in 0..n_names as NameId {
             let raw = names.get(nid);
-            let limit = raw.len().min(TRIGRAM_PREFIX);
-            if limit < 3 {
+            if raw.len() < TRIGRAM_MIN_NAME {
                 continue;
             }
-            let f = crate::model::fold_bytes(&raw[..limit]);
-            for w in 0..=limit - 3 {
+            let f = crate::model::fold_bytes(raw);
+            for w in 0..=f.len() - 3 {
                 pairs.push((trigram(f[w], f[w + 1], f[w + 2]), nid));
             }
         }
@@ -215,12 +224,15 @@ impl NameIndex {
     /// Candidate name ids for a substring needle, sorted ascending.
     ///
     /// Returns `None` when the needle is too short to use the trigram index —
-    /// the caller then falls back to a linear scan.
+    /// the caller then falls back to a linear scan. The result is always a
+    /// superset of the names that actually contain the needle: at most
+    /// `MAX_NEEDLE_TRIGRAMS` of the needle's trigrams are intersected, and using
+    /// fewer lists can only make the set larger.
     pub fn substring_candidates(&self, needle: &[u8]) -> Option<Vec<NameId>> {
         if needle.len() < 3 {
             return None;
         }
-        let limit = needle.len().min(TRIGRAM_PREFIX);
+        let limit = needle.len().min(MAX_NEEDLE_TRIGRAMS);
         let mut lists: Vec<&[u32]> = Vec::with_capacity(limit - 2);
         for w in 0..=limit - 3 {
             let key = trigram(needle[w], needle[w + 1], needle[w + 2]);
