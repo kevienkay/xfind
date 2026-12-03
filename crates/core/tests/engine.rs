@@ -804,3 +804,33 @@ fn a_live_update_keeps_the_stored_depth_correct() {
     assert_eq!(depth(6), 2);
     assert_eq!(depth(7), 3);
 }
+
+#[test]
+fn a_nested_directory_with_the_same_name_is_not_duplicated() {
+    // The `path:` seed now emits merged subtree ranges instead of a sorted list
+    // of every node id. A directory whose name matches but which sits inside
+    // another matched directory contributes a range the outer one already
+    // covers, and a *file* whose name matches can sit inside a matched
+    // directory. Neither may be emitted twice: a duplicate is scored twice and
+    // can then appear twice in the result list.
+    let mut b = IndexBuilder::new(16, 1, b'/');
+    let now = now_unix();
+    b.upsert(1, 1, "/", 0, now, now, DIR);
+    b.upsert(2, 1, "src", 0, now, now, DIR);
+    b.upsert(3, 2, "src", 0, now, now, DIR);
+    b.upsert(4, 3, "a.txt", 10, now, now, 0);
+    b.upsert(5, 3, "src", 10, now, now, 0); // a file named src, inside src/src
+    let snap = b.finish();
+
+    let mut got = names(&snap, "path:src");
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "/src".to_string(),
+            "/src/src".to_string(),
+            "/src/src/a.txt".to_string(),
+            "/src/src/src".to_string(),
+        ]
+    );
+}

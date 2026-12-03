@@ -657,6 +657,7 @@ fn cmd_bench(argv: &[String]) -> i32 {
         "ext:rs",
         "ext:png",
         "path:project",
+        "path:node_modules",
         "size:>1MB",
         "modified:<7d",
         "type:image",

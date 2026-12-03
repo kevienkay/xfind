@@ -1,6 +1,6 @@
 # Phase 4 — 宽查询：候选循环的常数项
 
-> 状态：已实现并实测。`cargo test` 74 项全绿，`cargo check --target x86_64-pc-windows-msvc` 通过。
+> 状态：已实现并实测。`cargo test` 75 项全绿，`cargo check --target x86_64-pc-windows-msvc` 通过。
 
 ## 0. 一句话结论
 
@@ -12,7 +12,7 @@ Phase 3 的结尾写了下一步该做什么：
 
 1. **每个候选都做了一次 `push` 加一次 `pop`** —— 即使它连前 20 都进不去。堆只有 20 个元素，但 35 万个候选每个都走了两趟 sift。
 2. **每个候选把名字池查了两次** —— 一次判断"是不是精确/前缀命中"，一次取长度加分。同一个地址，两次依赖加载。
-3. **名字池之外还有一个 1.4 MB 的排序** —— 35.4 万个 `NodeId` 排序 + 去重，只为了让 delta 能二分查找；而 delta 在刚建好的快照上是空的。
+3. **名字池之外还有一个 1.4 MB 的排序** —— 35.4 万个 `NodeId` 排序 + 去重，只为了让 delta 能二分查找；而 delta 在刚建好的快照上是空的。`path:` 更糟：它对 9.8 万个 id 排了一次序，只为把重叠的子树区间去重。
 4. **列扫描的位图写入没被向量化** —— 这条是纯过滤器的问题，但根因和上面三条一样：循环体里有编译器搬不动的东西。
 
 改完之后：
@@ -25,7 +25,8 @@ Phase 3 的结尾写了下一步该做什么：
 | `type:image` | 747 µs | **361 µs** | 27,720 | ①② |
 | `size:>1MB` | 428 µs | **108 µs** | 3,252 | ④ |
 | `modified:<7d` | 315 µs | **100 µs** | 740 | ④ |
-| `path:project` | 96 µs | **56 µs** | 4,922 | ①②③ |
+| `path:project` | 96 µs | **39 µs** | 4,922 | ①②③⑥ |
+| `path:node_modules` | 1.71 ms | **405 µs** | 98,193 | ⑥ |
 | `chrome` | 6.5 µs | **4.6 µs** | 219 | ⑤ |
 
 顺带，一个测试抓到了一个**一直存在的排序 bug**：`--limit 1` 和 `--limit 10` 会给出不同的"最匹配文件"。根因是深度加分只加在幸存的 20 个上，而不是加在决定谁能幸存的键里。修法是给 `FileTable` 加一列 `depth`（1 字节/节点），代价 519 KB、快照格式 v4。
@@ -131,6 +132,23 @@ fn sorted_if_needed(snap: &Snapshot, mut nodes: Vec<NodeId>) -> Vec<NodeId> {
 
 `Seed.by_construction` 现在按 pattern 形状给：`Exact` 和 `Prefix` 的索引查找是精确的，长度 < 3 的 `Substring` 是名字扫描，两者都成立；`Suffix` 长度 < 3 时走的也是名字扫描，但扫的是 `contains`，比 `ends_with` 弱，所以不算。
 
+## 4.2 `path:`：区间是合并的，不是排序的
+
+`path:node_modules` 匹配 98,193 个节点 —— 17 个 `node_modules` 目录和它们的整棵子树。旧做法是把这些 id 全推进一个 `Vec`，然后 `sort_unstable` + `dedup`（因为一个名字命中的节点可能正好落在另一个名字命中的目录子树里）。
+
+但子树本来就是**连续区间**。所以：
+
+```text
+命中目录 → 它的 subtree 区间
+区间按起点排序、合并重叠与相邻
+顺序 emit 每个区间 → 天然有序、天然去重
+名字命中的文件 → 二分查一下是否已在某个区间里，不在才插入
+```
+
+98,193 个元素的排序换成 17 个区间的合并。**1.71 ms → 405 µs。**
+
+顺带这也是唯一能保证"不重复"的地方：重复的候选会被打两次分，如果两份都过了 floor，结果列表里就会出现同一个文件两次。区间合并从构造上排除了这件事，而不是靠事后去重。
+
 ## 5. 排序 bug：`--limit 1` 和 `--limit 10` 答案不同
 
 写 `the_top_n_heap_returns_the_same_prefix_as_a_full_sort` 这个测试时，`path:Documents` 在 `limit=1` 下返回 `/Users/Kevin/Documents`，而 `limit=10` 的第一条是 `test.txt`。
@@ -186,11 +204,12 @@ name:=chrome.exe              375 ns    375 ns    333 ns          0        0
 chrome*                       1.6 µs    1.8 µs    1.5 µs         88       20
 *.png                       122.4 µs  145.2 µs  110.0 µs     12,587       20
 ext:png                      93.7 µs  103.9 µs   86.0 µs     12,585       20
-path:project                 56.2 µs   63.2 µs   54.9 µs      4,922       20
+path:project                 38.8 µs   41.1 µs   35.6 µs      4,922       20
+path:node_modules           405.0 µs  427.6 µs  373.5 µs     98,193       20
 size:>1MB                   108.2 µs  128.1 µs  107.1 µs      3,252       20
 modified:<7d                 99.9 µs  120.5 µs   99.5 µs        740       20
 type:image                  360.9 µs    1.1 ms  337.8 µs     27,720       20
-a                            3.85 ms   4.69 ms   3.50 ms    353,567       20
+a                            3.76 ms   4.40 ms   3.40 ms    353,567       20
 ```
 
 内存：`total RAM 52.2 MB`，每节点 71 B（Phase 3 是 51.7 MB / 70 B，多出来的就是 `depth` 列）。快照 38.4 MB。
@@ -208,7 +227,7 @@ a                            3.85 ms   4.69 ms   3.50 ms    353,567       20
 ## 9. 怎么跑
 
 ```bash
-cargo test                       # 74 项
+cargo test                       # 75 项
 cargo build --release
 ./target/release/fastfind index /Applications --db /tmp/ffapp
 ./target/release/fastfind bench --db /tmp/ffapp -n 300

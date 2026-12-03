@@ -695,21 +695,82 @@ fn seed_from_path(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
         return None;
     }
     let cands = snap.index.substring_candidates(needle)?;
-    let mut out: Vec<NodeId> = Vec::new();
+
+    // A directory hit covers a contiguous subtree, so the answer is a handful of
+    // ranges plus a few single nodes. Emitting the merged ranges in order gives a
+    // sorted, duplicate-free list without sorting every node id — which is where
+    // `path:node_modules` (98k nodes) used to spend most of its millisecond.
+    let mut ranges: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut singles: Vec<NodeId> = Vec::new();
     for &nid in &cands {
         for &node in snap.index.nodes_with_name(nid) {
             if snap.table.is_deleted(node) {
                 continue;
             }
-            out.push(node);
             if snap.table.is_dir_node(node) {
-                let range = snap.subtree(node);
-                out.extend(range.start + 1..range.end);
+                let r = snap.subtree(node);
+                ranges.push((r.start, r.end));
+            } else {
+                singles.push(node);
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
+
+    ranges.sort_unstable();
+    let mut merged: Vec<(NodeId, NodeId)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            // `s <= pe` merges overlap *and* adjacency. A directory whose name
+            // matched but which sits inside another matched directory produces a
+            // range the outer one already covers.
+            Some((_, pe)) if s <= *pe => *pe = (*pe).max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+
+    let total: usize = merged.iter().map(|&(s, e)| (e - s) as usize).sum();
+    let mut out: Vec<NodeId> = Vec::with_capacity(total + singles.len());
+    for (s, e) in &merged {
+        out.extend(*s..*e);
+    }
+
+    // A file whose own name matched but which sits inside a matched directory is
+    // already in `out`. Dropping it here is what keeps the list duplicate-free
+    // without a dedup pass — a duplicate would be scored twice, and if both
+    // copies outrank the floor the result list would show the file twice.
+    singles.retain(|&n| {
+        merged
+            .binary_search_by(|&(s, e)| {
+                if n < s {
+                    std::cmp::Ordering::Greater
+                } else if n >= e {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_err()
+    });
+    if !singles.is_empty() {
+        singles.sort_unstable();
+        singles.dedup();
+        let mut both: Vec<NodeId> = Vec::with_capacity(out.len() + singles.len());
+        let mut it = singles.iter().copied().peekable();
+        for node in out {
+            while let Some(&s) = it.peek() {
+                if s < node {
+                    both.push(s);
+                    it.next();
+                } else {
+                    break;
+                }
+            }
+            both.push(node);
+        }
+        both.extend(it);
+        out = both;
+    }
+
     Some(Seed {
         nodes: out,
         kind: MatchKind::Substring,
