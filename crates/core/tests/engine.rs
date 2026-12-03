@@ -622,6 +622,15 @@ fn every_candidate_generator_agrees_with_a_brute_force_scan() {
         "path:Documents",
         "path:Documents size:>1KB",
         "chrome",
+        // One and two characters: too short for a trigram, so these are answered
+        // by scanning the unique names and are marked "proven by construction".
+        "a",
+        "e",
+        "ch",
+        "om",
+        "modified:>1d",
+        "created:>1d",
+        "size:>1MB",
     ] {
         assert_eq!(indexed(&snap, q), brute_force(&snap, q), "query {q:?}");
     }
@@ -658,4 +667,140 @@ fn a_metadata_query_does_not_evaluate_every_node() {
         stats.candidates,
         snap.table.len()
     );
+}
+
+#[test]
+fn an_undated_file_fails_both_directions_of_a_time_filter() {
+    // `modified:>7d` must not match a record the scanner could not date, for the
+    // same reason `modified:<7d` does not: the index does not know when the file
+    // was written, so neither answer can be proven. The column mask used to map
+    // "unknown" to a sentinel age, which made `>` true for every undated record
+    // — and on the NTFS path that is every record.
+    let mut b = IndexBuilder::new(8, 1, b'/');
+    let now = now_unix();
+    b.upsert(1, 1, "/", 0, now, now, DIR);
+    b.upsert(2, 1, "dated.txt", 10, now - 90 * 86_400, now, 0);
+    b.upsert(3, 1, "undated.txt", 10, TIME_UNKNOWN, TIME_UNKNOWN, 0);
+    let snap = b.finish();
+
+    for q in [
+        "modified:<7d",
+        "modified:>7d",
+        "modified:>0d",
+        "created:<7d",
+        "created:>7d",
+    ] {
+        let got = names(&snap, q);
+        assert!(
+            !got.iter().any(|p| p.contains("undated")),
+            "query {q:?} matched an undated file: {got:?}"
+        );
+    }
+    assert_eq!(names(&snap, "modified:>7d"), vec!["/dated.txt".to_string()]);
+    // Only the root is recent; the 90-day-old file and the undated one are not.
+    assert_eq!(names(&snap, "modified:<7d"), vec!["/".to_string()]);
+}
+
+#[test]
+fn the_top_n_heap_returns_the_same_prefix_as_a_full_sort() {
+    // The heap rejects a candidate that cannot beat the worst kept score before
+    // touching the heap at all. That shortcut has to be invisible: for every
+    // limit, the answer must be the first `limit` entries of the full ranking,
+    // including the tie-break (score descending, then node id ascending).
+    let snap = tree();
+    for q in [
+        "chrome",
+        "*.png",
+        "ext:txt",
+        "size:>1",
+        "is:file",
+        "a",
+        "e",
+        "path:Documents",
+        "modified:<30d",
+    ] {
+        let query = Query::parse(q, now_unix());
+        let (all, _) = search(&snap, &query, 10_000);
+        for k in [1usize, 2, 3, 5, 10] {
+            let (top, _) = search(&snap, &query, k);
+            let want: Vec<u32> = all.iter().take(k).map(|h| h.node).collect();
+            let got: Vec<u32> = top.iter().map(|h| h.node).collect();
+            assert_eq!(got, want, "query {q:?} limit {k}");
+        }
+    }
+}
+
+#[test]
+fn a_live_update_keeps_the_stored_depth_correct() {
+    // Depth is part of the ranking key and it is stored, not derived, so the
+    // incremental path has to maintain it. If it does not, the order of results
+    // changes silently after the first filesystem event — and the only symptom
+    // is "the search got worse", which nobody would connect to this.
+    use fastfind_core::{Change, LiveIndex};
+
+    let mut b = IndexBuilder::new(16, 1, b'/');
+    let now = now_unix();
+    b.upsert(1, 1, "/", 0, now, now, DIR);
+    b.upsert(2, 1, "a", 0, now, now, DIR);
+    b.upsert(3, 2, "b", 0, now, now, DIR);
+    b.upsert(4, 3, "c.txt", 10, now, now, 0);
+    let live = LiveIndex::new(b.finish());
+
+    let depth = |frn: u64| live.read(|s| s.depth_of(s.table.frn_map.get(frn).unwrap()));
+    let path = |frn: u64| live.read(|s| s.path_of(s.table.frn_map.get(frn).unwrap()));
+    assert_eq!(depth(1), 0);
+    assert_eq!(depth(4), 3);
+
+    // A new file under an existing directory: one node, no rebuild.
+    live.apply(&[Change::Upsert {
+        frn: 5,
+        parent_frn: 4,
+        name: "d.txt".into(),
+        size: 10,
+        mtime: now,
+        ctime: now,
+        attrs: 0,
+    }]);
+    assert_eq!(depth(5), 4);
+
+    // A directory moves: its whole subtree changes depth, and those nodes are
+    // not in the delta, so this is the case that needs the rebuild.
+    live.apply(&[Change::Upsert {
+        frn: 3,
+        parent_frn: 1,
+        name: "b".into(),
+        size: 0,
+        mtime: now,
+        ctime: now,
+        attrs: DIR,
+    }]);
+    assert_eq!(path(4), "/b/c.txt");
+    assert_eq!(depth(4), 2);
+    assert_eq!(depth(5), 3);
+
+    // Out of order: the child arrives before its parent, so the parent link is
+    // only resolved at the end of the batch.
+    live.apply(&[
+        Change::Upsert {
+            frn: 7,
+            parent_frn: 6,
+            name: "child.txt".into(),
+            size: 1,
+            mtime: now,
+            ctime: now,
+            attrs: 0,
+        },
+        Change::Upsert {
+            frn: 6,
+            parent_frn: 2,
+            name: "late".into(),
+            size: 0,
+            mtime: now,
+            ctime: now,
+            attrs: DIR,
+        },
+    ]);
+    assert_eq!(path(7), "/a/late/child.txt");
+    assert_eq!(depth(6), 2);
+    assert_eq!(depth(7), 3);
 }

@@ -48,7 +48,6 @@ pub struct SearchStats {
 pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStats) {
     let limit = limit.max(1);
     let mut stats = SearchStats::default();
-
     let (seed, kind, literal, proven) = match seed_candidates(snap, &q.expr) {
         Some(seed) => {
             stats.candidates = seed.nodes.len();
@@ -57,10 +56,12 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
                 seed.kind,
                 seed.literal,
                 // A bare `path:foo` is answered by "every node under a directory
-                // whose name contains foo", and a bare `ext:`/`type:` by "every
-                // node whose extension is one of these". Both constructions
-                // *prove* the matcher, so the per-candidate work — rebuilding a
-                // path, or re-deriving an extension — can be skipped entirely.
+                // whose name contains foo", a bare `ext:`/`type:` by "every node
+                // whose extension is one of these", and a short name needle by a
+                // scan of the unique names with the same `contains` test the
+                // evaluator would run. All three constructions *prove* the
+                // matcher, so the per-candidate work — rebuilding a path,
+                // re-deriving an extension, re-scanning the name — is skipped.
                 seed.by_construction && fully_proven(&q.expr),
             )
         }
@@ -76,7 +77,15 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
         buf: Vec::with_capacity(256),
         spans: Vec::with_capacity(32),
     };
-    let mut heap: BinaryHeap<Reverse<(i32, NodeId)>> = BinaryHeap::with_capacity(limit + 1);
+    // A top-N heap of `(score, Reverse(node))`: the minimum is the lowest score,
+    // and among equal scores the *largest* node id, so a tie at the boundary
+    // evicts the later node. That is exactly the order the final sort produces
+    // (score descending, then node id ascending), which is what makes "keep the
+    // best N as you go" equivalent to "score everything, then sort".
+    let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
+    // The worst key currently kept. `None` until the heap fills, which is what
+    // makes the early-out below free for small candidate sets.
+    let mut floor: Option<Key> = None;
 
     // `trusted` is passed per node rather than captured: it is only sound for
     // nodes the seed actually produced. A node added since the index was built
@@ -84,32 +93,51 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
     // matches — skipping the predicate for those would return false positives
     // (a file created outside `Documents/` answering `path:Documents`).
     let mut consider = |node: NodeId, ctx: &mut Ctx, trusted: bool| {
-        if ctx.snap.table.is_deleted(node) {
+        let t = &ctx.snap.table;
+        if t.is_deleted(node) {
             return;
         }
         if !(trusted || ctx.eval(&q.expr, node)) {
             return;
         }
         stats.evaluated += 1;
+
+        let i = node as usize;
+        // One name lookup serves both the match-kind upgrade and the length
+        // bonus. They used to be two independent `names.get` calls on the same
+        // node — two dependent loads of the same cache line, and on a broad
+        // query that is 350k of them.
+        let name = ctx.snap.names.get(t.name[i]);
         // A substring query whose needle equals the whole name is really an
         // exact hit — rank it that way. Without this, a directory named exactly
         // "Chrome" sorts below "chrome_setup.exe".
-        let eff = if !literal.is_empty() {
-            let name = ctx.snap.names.get(ctx.snap.table.name[node as usize]);
-            if eq_fold(name, &literal) {
-                MatchKind::Exact
-            } else if starts_with_fold(name, &literal) {
-                MatchKind::Prefix
-            } else {
-                kind
-            }
+        let eff = if literal.is_empty() {
+            kind
+        } else if eq_fold(name, &literal) {
+            MatchKind::Exact
+        } else if starts_with_fold(name, &literal) {
+            MatchKind::Prefix
         } else {
             kind
         };
-        let s = score(ctx.snap, node, eff, ctx.now);
-        heap.push(Reverse((s, node)));
+        let depth = t.depth[i].min(10) as i32;
+        let key: Key = (score(t, i, name.len(), depth, eff, ctx.now), Reverse(node));
+
+        // Reject before touching the heap. Pushing and then popping is two sift
+        // operations per candidate, and on a query that matches a third of the
+        // corpus almost every one of them is a candidate that was never going to
+        // make the top 20.
+        if let Some(f) = floor {
+            if key <= f {
+                return;
+            }
+        }
+        heap.push(Reverse(key));
         if heap.len() > limit {
             heap.pop();
+        }
+        if heap.len() == limit {
+            floor = heap.peek().map(|r| r.0);
         }
     };
 
@@ -135,7 +163,7 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
             // No name term at all: `size:>1GB`, `modified:<7d`, `is:dir`. The
             // generic evaluator costs a call and an enum dispatch per node, which
             // on a 500k-node corpus is 60x the cost of touching the column
-            // itself. Turn the column predicates into a bitset first and only
+            // itself. Turn the column predicates into a byte mask first and only
             // the survivors reach the evaluator.
             let narrow = column_candidates(snap, &q.expr, q.now);
             match narrow {
@@ -158,16 +186,9 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
 
     let mut hits: Vec<Hit> = heap
         .into_iter()
-        .map(|Reverse((score, node))| Hit { node, score })
+        .map(|Reverse((score, Reverse(node)))| Hit { node, score })
         .collect();
 
-    // Depth needs a parent-chain walk, so it is applied only to the handful of
-    // survivors instead of every candidate. Same ranking, ~5x less work on
-    // broad queries.
-    for h in &mut hits {
-        let depth = snap.depth_of(h.node).min(10) as i32;
-        h.score += (10 - depth) * 6;
-    }
     hits.sort_unstable_by(|a, b| b.score.cmp(&a.score).then(a.node.cmp(&b.node)));
     (hits, stats)
 }
@@ -204,48 +225,85 @@ impl ColPred {
         })
     }
 
-    /// Set one bit per node that passes, without touching anything else.
-    fn mask(self, t: &FileTable, now: i64, words: &mut [u64]) {
-        macro_rules! keep {
-            ($i:expr, $cond:expr) => {
-                if $cond {
-                    words[$i >> 6] |= 1u64 << ($i & 63);
-                }
-            };
-        }
+    /// Write one byte per node: 1 = passes, 0 = does not.
+    ///
+    /// `FIRST` selects between "this is the only predicate" and "and this into
+    /// what the earlier predicates already decided". It is a const parameter so
+    /// the loop body is a plain store in both cases.
+    ///
+    /// Bytes rather than bits, and the comparison resolved *before* the loop
+    /// rather than inside it. Both are the difference between a vectorised pass
+    /// and a scalar one, measured at 0.07 vs 0.44 ns per node (14x on a
+    /// 500k-node column):
+    ///
+    /// - `acc[i] = (cond) as u8` is a branch-free store; `bits[i >> 6] |= 1 << (i
+    ///   & 63)` has a variable shift and a read-modify-write.
+    /// - A `match` on `CmpOp` or `TimeSpec` inside the loop is not unswitched by
+    ///   LLVM, so every node pays a branch on a loop-invariant value and the
+    ///   loop stays scalar. Dispatching first and passing a monomorphised closure
+    ///   keeps one comparison per node.
+    fn mark<const FIRST: bool>(self, t: &FileTable, now: i64, acc: &mut [u8]) {
         match self {
-            ColPred::Size(op, want) => {
-                for (i, &s) in t.size.iter().enumerate() {
-                    // Unknown size can never satisfy a comparison; treating it
-                    // as 0 would make `size:<1KB` claim every Windows record.
-                    keep!(i, s != SIZE_UNKNOWN && op.test_u64(s, want));
+            ColPred::Size(op, want) => match op {
+                // Unknown size can never satisfy a comparison; treating it as 0
+                // would make `size:<1KB` claim every Windows record.
+                CmpOp::Lt => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s < want),
+                CmpOp::Le => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s <= want),
+                CmpOp::Gt => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s > want),
+                CmpOp::Ge => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s >= want),
+                CmpOp::Eq => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s == want),
+            },
+            ColPred::Modified(spec) => match spec {
+                TimeSpec::Age(op, secs) => {
+                    time_mask::<FIRST>(acc, &t.mtime, op, secs, |ts| now - ts)
                 }
-            }
-            ColPred::Modified(spec) => {
-                for (i, &ts) in t.mtime.iter().enumerate() {
-                    keep!(i, spec.test(ts, now));
+                TimeSpec::At(op, abs) => time_mask::<FIRST>(acc, &t.mtime, op, abs, |ts| ts),
+            },
+            ColPred::Created(spec) => match spec {
+                TimeSpec::Age(op, secs) => {
+                    time_mask::<FIRST>(acc, &t.ctime, op, secs, |ts| now - ts)
                 }
-            }
-            ColPred::Created(spec) => {
-                for (i, &ts) in t.ctime.iter().enumerate() {
-                    keep!(i, spec.test(ts, now));
-                }
-            }
-            ColPred::Dir => {
-                for (i, &a) in t.attrs.iter().enumerate() {
-                    keep!(i, is_dir(a));
-                }
-            }
-            ColPred::File => {
-                for (i, &a) in t.attrs.iter().enumerate() {
-                    keep!(i, !is_dir(a));
-                }
-            }
-            ColPred::Hidden => {
-                for (i, &a) in t.attrs.iter().enumerate() {
-                    keep!(i, is_hidden(a));
-                }
-            }
+                TimeSpec::At(op, abs) => time_mask::<FIRST>(acc, &t.ctime, op, abs, |ts| ts),
+            },
+            ColPred::Dir => set::<FIRST, _>(acc, &t.attrs, is_dir),
+            ColPred::File => set::<FIRST, _>(acc, &t.attrs, |a| !is_dir(a)),
+            ColPred::Hidden => set::<FIRST, _>(acc, &t.attrs, is_hidden),
+        }
+    }
+}
+
+/// Mark a timestamp column.
+///
+/// The `TIME_UNKNOWN` test is not optional for *any* comparison: an unknown
+/// timestamp has to fail `modified:>7d` just as it fails `modified:<7d`, because
+/// the index does not know when the file was written. Mapping it to a sentinel
+/// age instead would silently make `>` match every record the scanner could not
+/// date — which on the NTFS path is all of them (docs/PHASE0.md, "metadata gap").
+#[inline]
+fn time_mask<const FIRST: bool>(
+    acc: &mut [u8],
+    col: &[i64],
+    op: CmpOp,
+    bound: i64,
+    v: impl Fn(i64) -> i64,
+) {
+    match op {
+        CmpOp::Lt => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) < bound),
+        CmpOp::Le => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) <= bound),
+        CmpOp::Gt => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) > bound),
+        CmpOp::Ge => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) >= bound),
+        CmpOp::Eq => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) == bound),
+    }
+}
+
+/// One comparison per node, with the comparison already chosen.
+#[inline]
+fn set<const FIRST: bool, T: Copy>(acc: &mut [u8], col: &[T], f: impl Fn(T) -> bool) {
+    for (slot, &v) in acc.iter_mut().zip(col) {
+        if FIRST {
+            *slot = f(v) as u8;
+        } else {
+            *slot &= f(v) as u8;
         }
     }
 }
@@ -280,38 +338,41 @@ fn collect_col_preds(e: &Expr, out: &mut Vec<ColPred>) {
 fn column_candidates(snap: &Snapshot, e: &Expr, now: i64) -> Option<Vec<NodeId>> {
     let mut preds: Vec<ColPred> = Vec::new();
     collect_col_preds(e, &mut preds);
-    if preds.is_empty() {
-        return None;
-    }
+    let (first, rest) = preds.split_first()?;
 
     let t = &snap.table;
     let n = t.len();
-    let words = n.div_ceil(64);
-    let mut acc = vec![0u64; words];
-    let mut mask = vec![0u64; words];
-
-    for (k, p) in preds.iter().enumerate() {
-        mask.iter_mut().for_each(|w| *w = 0);
-        p.mask(t, now, &mut mask);
-        if k == 0 {
-            acc.copy_from_slice(&mask);
-        } else {
-            for (a, m) in acc.iter_mut().zip(mask.iter()) {
-                *a &= *m;
-            }
-        }
+    let mut acc = vec![0u8; n];
+    first.mark::<true>(t, now, &mut acc);
+    for p in rest {
+        p.mark::<false>(t, now, &mut acc);
     }
 
     let mut out: Vec<NodeId> = Vec::new();
-    for (w, &word) in acc.iter().enumerate() {
-        let mut bits = word;
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            let node = (w * 64 + b) as NodeId;
+    // Eight nodes per branch instead of one. On a sparse predicate (0.6% of a
+    // 500k corpus) a single-byte loop is one unpredictable-taken branch per
+    // node; a word at a time makes 99.99% of the iterations a compare and a
+    // skip, and only the rare non-zero word is expanded.
+    let mut base: NodeId = 0;
+    for chunk in acc.chunks_exact(8) {
+        if u64::from_ne_bytes(chunk.try_into().unwrap()) != 0 {
+            for (k, &v) in chunk.iter().enumerate() {
+                if v != 0 {
+                    let node = base + k as NodeId;
+                    if !t.is_deleted(node) {
+                        out.push(node);
+                    }
+                }
+            }
+        }
+        base += 8;
+    }
+    for (k, &v) in acc[base as usize..].iter().enumerate() {
+        if v != 0 {
+            let node = base + k as NodeId;
             if !t.is_deleted(node) {
                 out.push(node);
             }
-            bits &= bits - 1;
         }
     }
     Some(out)
@@ -452,9 +513,9 @@ fn seed_from_ext(snap: &Snapshot, sel: &ExtSel) -> Seed {
     }
 
     let mut out: Vec<NodeId> = Vec::new();
-    idx.collect_nodes(&ids, &mut out);
+    idx.collect_nodes_unsorted(&ids, &mut out);
     Seed {
-        nodes: out,
+        nodes: sorted_if_needed(snap, out),
         // Same ranking the full scan would have used: no literal, so every hit
         // scores as a plain substring match.
         kind: MatchKind::Substring,
@@ -470,6 +531,9 @@ fn fully_proven(e: &Expr) -> bool {
     match e {
         Expr::Term(Matcher::Path(Pattern::Substring(_))) => true,
         Expr::Term(Matcher::Ext(_)) | Expr::Term(Matcher::Type(_)) => true,
+        // The seed is built from this very name pattern, and `by_construction`
+        // records whether that build was exact for the pattern in question.
+        Expr::Term(Matcher::Name(_)) => true,
         Expr::Or(v) => !v.is_empty() && v.iter().all(|x| matches!(x, Expr::Term(Matcher::Ext(_)))),
         _ => false,
     }
@@ -539,6 +603,11 @@ impl Ctx<'_> {
 }
 
 // ------------------------------------------------------------ seed / rank ---
+
+/// Ranking key: score first, then node id *descending*, so that the heap's
+/// minimum is the entry a new candidate has to beat and ties keep the earlier
+/// node — the same order the final sort produces.
+type Key = (i32, Reverse<NodeId>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchKind {
@@ -685,13 +754,13 @@ fn seed_from_name(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
         }
         Pattern::Prefix(k) => {
             let (s, e) = idx.prefix_range(&snap.names, k);
-            idx.collect_nodes(idx.name_range(s, e), &mut out);
+            idx.collect_nodes_unsorted(idx.name_range(s, e), &mut out);
             MatchKind::Prefix
         }
         Pattern::Substring(k) => {
             if k.len() >= 3 {
                 let cands = idx.substring_candidates(k)?;
-                idx.collect_nodes(&cands, &mut out);
+                idx.collect_nodes_unsorted(&cands, &mut out);
             } else {
                 // Too short for a trigram. Scanning the 130k *unique names* is
                 // far cheaper than scanning 500k nodes.
@@ -702,7 +771,7 @@ fn seed_from_name(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
         Pattern::Suffix(k) => {
             if k.len() >= 3 {
                 let cands = idx.substring_candidates(k)?;
-                idx.collect_nodes(&cands, &mut out);
+                idx.collect_nodes_unsorted(&cands, &mut out);
             } else {
                 scan_names(snap, k, &mut out);
             }
@@ -711,39 +780,63 @@ fn seed_from_name(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
         Pattern::Glob(_) => {
             let lit = fold_bytes(Pattern::longest_literal(p));
             let cands = idx.substring_candidates(&lit)?;
-            idx.collect_nodes(&cands, &mut out);
+            idx.collect_nodes_unsorted(&cands, &mut out);
             MatchKind::Glob
         }
     };
-    // Sorted and deduplicated so the delta merge can binary-search it, and so a
-    // name shared by several nodes is evaluated once per node.
-    out.sort_unstable();
-    out.dedup();
+    // Name ids are unique, so no node appears twice; only the delta merge needs
+    // the result sorted, and `delta` is empty on a fresh snapshot.
+    let by_construction = match p {
+        Pattern::Exact(_) | Pattern::Prefix(_) => true,
+        // A needle too short for a trigram is answered by scanning the unique
+        // names with the same `contains` test the evaluator would run, so being
+        // in the seed *is* the proof.
+        Pattern::Substring(k) => k.len() < 3,
+        // A short suffix also goes through the name scan, but that scan tests
+        // `contains`, which is weaker than `ends_with`.
+        _ => false,
+    };
     Some(Seed {
-        nodes: out,
+        nodes: sorted_if_needed(snap, out),
         kind,
         literal,
-        by_construction: false,
+        by_construction,
     })
 }
 
 fn scan_names(snap: &Snapshot, needle: &[u8], out: &mut Vec<NodeId>) {
-    let mut ids: Vec<NameId> = Vec::new();
     for &nid in snap.index.all_names() {
         if contains_fold(snap.names.get(nid), needle) {
-            ids.push(nid);
+            out.extend_from_slice(snap.index.nodes_with_name(nid));
         }
     }
-    snap.index.collect_nodes(&ids, out);
+}
+
+/// Order the candidate list, but only when something is going to binary-search
+/// it. The delta merge is the only such caller, and a live index is the only
+/// place `delta` is non-empty.
+fn sorted_if_needed(snap: &Snapshot, mut nodes: Vec<NodeId>) -> Vec<NodeId> {
+    if snap.delta.is_empty() {
+        return nodes;
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    nodes
 }
 
 /// Ranking: match quality dominates, then "looks like what a human meant" —
 /// short names, shallow paths, recently touched files.
-fn score(snap: &Snapshot, node: NodeId, kind: MatchKind, now: i64) -> i32 {
-    let t = &snap.table;
-    let i = node as usize;
-    let name_len = snap.names.get(t.name[i]).len().min(32) as i32;
-    let mut s = kind.base_score() + (32 - name_len) * 3;
+///
+/// Everything here is part of the key that decides whether a candidate enters
+/// the top N. The depth bonus used to be added afterwards, to the survivors
+/// only, which made `--limit 1` and `--limit 10` disagree about the best match.
+///
+/// `name_len` is passed in rather than read here: the caller already has the name
+/// in hand for the match-kind check, and a second `names.get` would be a second
+/// dependent load into the name arena for every candidate.
+fn score(t: &FileTable, i: usize, name_len: usize, depth: i32, kind: MatchKind, now: i64) -> i32 {
+    let name_len = name_len.min(32) as i32;
+    let mut s = kind.base_score() + (32 - name_len) * 3 + (10 - depth) * 6;
 
     if is_hidden(t.attrs[i]) {
         s -= 40;

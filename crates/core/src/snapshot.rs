@@ -33,7 +33,7 @@ use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
@@ -88,6 +88,7 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     put_i64s(w, &t.ctime, &mut buf)?;
     put_u32s(w, &t.attrs, &mut buf)?;
     w.write_all(&t.flags)?;
+    w.write_all(&t.depth)?;
 
     put_u32(w, snap.roots.len() as u32)?;
     put_u32s(w, &snap.roots, &mut buf)?;
@@ -205,6 +206,7 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
     table.ctime = read_i64s(&mut r, n)?;
     table.attrs = read_u32s(&mut r, n)?;
     table.flags = r.take(n)?.to_vec();
+    table.depth = r.take(n)?.to_vec();
     mark("table-columns");
     table.reserve(n / 64 + 1024);
     table.rebuild_frn_map();

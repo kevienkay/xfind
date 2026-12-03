@@ -255,11 +255,18 @@ impl NameIndex {
 
     /// Union of node postings for a set of name ids.
     pub fn collect_nodes(&self, name_ids: &[NameId], out: &mut Vec<NodeId>) {
+        self.collect_nodes_unsorted(name_ids, out);
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// Same, without the sort. Only the delta merge binary-searches the result,
+    /// so a query on a fresh snapshot does not have to pay for ordering — and on
+    /// a one-character needle that ordering was 350k elements.
+    pub fn collect_nodes_unsorted(&self, name_ids: &[NameId], out: &mut Vec<NodeId>) {
         for &nid in name_ids {
             out.extend_from_slice(self.nodes_with_name(nid));
         }
-        out.sort_unstable();
-        out.dedup();
     }
 }
 

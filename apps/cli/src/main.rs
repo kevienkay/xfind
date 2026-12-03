@@ -723,7 +723,7 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
 
     let t = &snap.table;
     let n = t.len();
-    let scan = |f: &dyn Fn() -> u64| -> u128 {
+    let scan = |f: &mut dyn FnMut() -> u64| -> u128 {
         let mut best = u128::MAX;
         for _ in 0..iter.max(1) {
             let start = Instant::now();
@@ -733,26 +733,59 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
         best
     };
 
-    let size_sum = scan(&|| {
+    let size_sum = scan(&mut || {
         let mut acc = 0u64;
         for i in 0..n {
             acc = acc.wrapping_add(t.size[i]);
         }
         acc
     });
-    let mtime_sum = scan(&|| {
+    let mtime_sum = scan(&mut || {
         let mut acc = 0i64;
         for i in 0..n {
             acc = acc.wrapping_add(t.mtime[i]);
         }
         acc as u64
     });
-    let attr_sum = scan(&|| {
+    let attr_sum = scan(&mut || {
         let mut acc = 0u32;
         for i in 0..n {
             acc = acc.wrapping_add(t.attrs[i]);
         }
         acc as u64
+    });
+
+    // The same comparison, written three ways. The predicate pre-filter has to
+    // materialise a per-node answer rather than a sum, and *how* it does that
+    // decides whether the loop vectorises: 0.07 ns per node against 0.44 is the
+    // difference between 36 µs and 230 µs on this corpus. Kept in `bench` because
+    // it is the measurement that chose the byte mask (docs/PHASE4.md §2).
+    let want = 1u64 << 20;
+    let mut bits = vec![0u64; n.div_ceil(64)];
+    let mut bytes = vec![0u8; n];
+    let cmp_sum = scan(&mut || {
+        let mut c = 0u64;
+        for &s in t.size.iter() {
+            if s > want {
+                c += 1;
+            }
+        }
+        c
+    });
+    let bits_sum = scan(&mut || {
+        bits.iter_mut().for_each(|w| *w = 0);
+        for (i, &s) in t.size.iter().enumerate() {
+            if s > want {
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        bits[0]
+    });
+    let bytes_sum = scan(&mut || {
+        for (slot, &s) in bytes.iter_mut().zip(t.size.iter()) {
+            *slot = (s != SIZE_UNKNOWN && s > want) as u8;
+        }
+        bytes[0] as u64
     });
 
     println!();
@@ -765,6 +798,9 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
         ("size   (u64, 8 B/node)", size_sum, 8),
         ("mtime  (i64, 8 B/node)", mtime_sum, 8),
         ("attrs  (u32, 4 B/node)", attr_sum, 4),
+        ("compare only, counted", cmp_sum, 8),
+        ("compare -> bitmap", bits_sum, 8),
+        ("compare -> bytes", bytes_sum, 8),
     ] {
         let gbs = if t_ns == 0 {
             0.0
@@ -1340,6 +1376,21 @@ fn cmd_verify(argv: &[String]) -> i32 {
         let nid = snap.table.name[node];
         if (nid as usize) >= snap.names.len() {
             eprintln!("node {node}: name id {nid} out of range");
+            problems += 1;
+        }
+        // Depth is stored, not derived, so it can drift. It is part of the
+        // ranking key, which makes a wrong value a wrong answer rather than a
+        // cosmetic bug.
+        let want = if p == fastfind_core::NODE_NONE || (p as usize) >= n {
+            0
+        } else {
+            snap.table.depth[p as usize].saturating_add(1)
+        };
+        if snap.table.depth[node] != want {
+            eprintln!(
+                "node {node}: depth {} but parent {p} has {}",
+                snap.table.depth[node], snap.table.depth[p as usize]
+            );
             problems += 1;
         }
     }

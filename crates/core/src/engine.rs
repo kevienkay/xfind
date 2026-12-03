@@ -110,17 +110,13 @@ impl Snapshot {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
+    /// Distance from the root, saturating at 255.
+    ///
+    /// Read from the column instead of walking the parent chain: ranking needs
+    /// this for every candidate, and a walk is ~10 dependent loads each.
+    #[inline]
     pub fn depth_of(&self, node: NodeId) -> u32 {
-        let mut depth = 0;
-        let mut cur = node;
-        loop {
-            let p = self.table.parent[cur as usize];
-            if p == NODE_NONE || p == cur {
-                return depth;
-            }
-            depth += 1;
-            cur = p;
-        }
+        self.table.depth[node as usize] as u32
     }
 
     // ---------------------------------------------------- subtree ranges ---

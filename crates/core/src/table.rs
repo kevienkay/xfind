@@ -6,8 +6,8 @@
 //! 4x reduction in memory bandwidth — the dominant cost of a substring scan.
 //!
 //! Per node: 8 (frn) + 4 (parent) + 4 (name) + 8 (size) + 8 (mtime) + 8 (ctime)
-//! + 4 (attrs) + 1 (flags) = 45 bytes, plus the interned name amortized once per
-//! *unique* name.
+//! + 4 (attrs) + 1 (flags) + 1 (depth) = 46 bytes, plus the interned name
+//! amortized once per *unique* name.
 
 use crate::model::*;
 
@@ -145,6 +145,17 @@ pub struct FileTable {
     pub ctime: Vec<i64>,
     pub attrs: Vec<u32>,
     pub flags: Vec<u8>,
+    /// Distance from the root, saturating at 255.
+    ///
+    /// Stored rather than walked because ranking needs it for *every* candidate:
+    /// a parent-chain walk is ~10 dependent loads, and on a query that matches a
+    /// third of the corpus that is the entire query budget. One byte per node is
+    /// 519 KB at 500k and buys an O(1) `depth_of`.
+    ///
+    /// It is also what makes the ranking independent of `--limit`. The depth
+    /// bonus used to be added to the survivors only, so `--limit 1` could return
+    /// a different file than the first of `--limit 10`.
+    pub depth: Vec<u8>,
     pub frn_map: FrnMap,
 }
 
@@ -159,6 +170,7 @@ impl FileTable {
             ctime: Vec::with_capacity(n),
             attrs: Vec::with_capacity(n),
             flags: Vec::with_capacity(n),
+            depth: Vec::with_capacity(n),
             frn_map: FrnMap::with_capacity(n),
         }
     }
@@ -222,6 +234,9 @@ impl FileTable {
         self.ctime.push(ctime);
         self.attrs.push(attrs);
         self.flags.push(flags);
+        // Callers that know the parent fix this up (`Mutator::upsert`); the DFS
+        // layout recomputes the whole column.
+        self.depth.push(0);
         self.frn_map.insert(frn, node);
         node
     }
@@ -239,6 +254,7 @@ impl FileTable {
             + (self.ctime.capacity() * 8)
             + (self.attrs.capacity() * 4)
             + self.flags.capacity()
+            + self.depth.capacity()
             + self.frn_map.heap_bytes()
     }
 
@@ -253,6 +269,7 @@ impl FileTable {
         self.ctime.shrink_to_fit();
         self.attrs.shrink_to_fit();
         self.flags.shrink_to_fit();
+        self.depth.shrink_to_fit();
     }
 
     /// Reserve headroom for incremental inserts.
@@ -275,6 +292,7 @@ impl FileTable {
         self.ctime.reserve_exact(extra);
         self.attrs.reserve_exact(extra);
         self.flags.reserve_exact(extra);
+        self.depth.reserve_exact(extra);
     }
 
     /// Rebuild the FRN map from the `frn` column (after deserialization).
@@ -480,6 +498,16 @@ pub fn apply_layout(table: &mut FileTable, layout: &DfsLayout) -> Vec<(NodeId, u
     }
     for &r in &layout.roots {
         out.flags[r as usize] |= FLAG_ROOT;
+    }
+    // Depth in one forward pass: `order` is pre-order, so a parent is always
+    // laid down before its children and `depth[parent]` is already final.
+    for new in 0..n {
+        let p = layout.parent[new];
+        out.depth[new] = if p == NODE_NONE || p as usize >= new {
+            0
+        } else {
+            out.depth[p as usize].saturating_add(1)
+        };
     }
     *table = out;
     layout.dir_end.clone()

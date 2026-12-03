@@ -27,7 +27,7 @@ use crate::Error;
 const MAGIC: &[u8; 4] = b"FFCP";
 pub const CHECKPOINT_VERSION: u32 = 1;
 /// Bump whenever `snapshot.bin` layout or index semantics change.
-pub const INDEX_VERSION: u32 = 3;
+pub const INDEX_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {

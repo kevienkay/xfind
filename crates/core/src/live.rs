@@ -159,6 +159,10 @@ impl<'a> Mutator<'a> {
                     self.structure_dirty = true;
                 }
                 self.snap.table.parent[i] = parent;
+                // A file that moved: nothing below it, so its own depth is the
+                // whole update. A directory that moved set `structure_dirty`,
+                // and the rebuild recomputes the column for its descendants.
+                self.snap.table.depth[i] = self.snap.table.depth[parent as usize].saturating_add(1);
             }
             // Only a name change can leave the index unable to find this node.
             if renamed || was_deleted {
@@ -173,6 +177,10 @@ impl<'a> Mutator<'a> {
             .snap
             .table
             .push(frn, parent, nid, size, mtime, ctime, attrs, flags);
+        if parent != NODE_NONE {
+            let d = self.snap.table.depth[parent as usize];
+            self.snap.table.depth[node as usize] = d.saturating_add(1);
+        }
         if parent == NODE_NONE {
             self.snap.roots.push(node);
             if parent_frn != frn {
@@ -217,6 +225,9 @@ impl<'a> Mutator<'a> {
                 if self.snap.table.parent[i] != p && is_dir(self.snap.table.attrs[i]) {
                     self.structure_dirty = true;
                 }
+                if !is_dir(self.snap.table.attrs[i]) {
+                    self.snap.table.depth[i] = self.snap.table.depth[p as usize].saturating_add(1);
+                }
                 self.snap.table.parent[i] = p;
                 if self.snap.table.flags[i] & FLAG_ROOT != 0 {
                     self.snap.table.flags[i] &= !FLAG_ROOT;
@@ -256,6 +267,13 @@ impl<'a> Mutator<'a> {
                     Some(p) if p != node => {
                         let i = node as usize;
                         self.snap.table.parent[i] = p;
+                        // The node was laid down as a root, so its own depth and
+                        // every descendant's are wrong. `structure_dirty` is the
+                        // existing "ranges are stale, rebuild once" switch; the
+                        // rebuild recomputes depth from the layout. Arriving
+                        // out of order is rare enough that one rebuild is cheap
+                        // compared to a column that is quietly wrong.
+                        self.structure_dirty = true;
                         if self.snap.table.flags[i] & FLAG_ROOT != 0 {
                             self.snap.table.flags[i] &= !FLAG_ROOT;
                             self.snap.roots.retain(|&r| r != node);
