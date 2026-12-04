@@ -19,7 +19,6 @@ use std::path::Path;
 
 pub mod walk;
 
-#[cfg(any(windows, unix))]
 pub mod watch;
 
 #[cfg(windows)]
@@ -45,6 +44,96 @@ pub struct Entry<'a> {
     pub mtime: i64,
     pub ctime: i64,
     pub attrs: u32,
+}
+
+/// Metadata for one path, without any knowledge of the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMetadata {
+    pub size: u64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub attrs: u32,
+}
+
+impl FileMetadata {
+    pub fn is_dir(&self) -> bool {
+        self.attrs & fastfind_core::ATTR_DIRECTORY != 0
+    }
+}
+
+/// A live change registration.
+///
+/// The backend deliberately reports *paths*, not operations: FSEvents coalesces
+/// events, inotify duplicates them, and neither reports both halves of a rename
+/// reliably. Stat-ing the end state is immune to all of that, and it is also
+/// what lets a rename keep its identity (the FRN is unchanged, so the update is
+/// a no-op on the primary key).
+pub struct ChangeStream {
+    inner: watch::Watch,
+}
+
+impl ChangeStream {
+    /// Block for the first event, then collect until the tree is quiet for
+    /// `quiet` (bounded by `max`). Returns `None` on timeout.
+    pub fn recv_batch(
+        &self,
+        first_timeout: Option<std::time::Duration>,
+        quiet: std::time::Duration,
+        max: std::time::Duration,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        self.inner.recv_batch(first_timeout, quiet, max)
+    }
+}
+
+/// The unified backend interface from the architecture doc (§9).
+///
+/// Three methods, because those are the three things the index actually needs:
+/// an initial enumeration, a change stream, and a way to resolve one path. The
+/// implementations are *not* required to have the same cost model — Windows
+/// enumerates the MFT and reads the USN journal, POSIX walks and watches — and
+/// the trait makes no attempt to hide that. What it does guarantee is that
+/// `crates/core` never learns which one it is talking to.
+pub trait FilesystemIndexer {
+    /// Enumerate everything under `root`, streaming records to `cb`.
+    fn initial_scan(&self, root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport>;
+
+    /// Register for changes under `root`.
+    fn watch_changes(&self, root: &Path) -> io::Result<ChangeStream>;
+
+    /// Resolve one path (the reconcile-a-path model used by the watcher).
+    fn get_file_metadata(&self, path: &Path) -> io::Result<FileMetadata>;
+}
+
+/// The native backend for the host platform.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeIndexer;
+
+impl FilesystemIndexer for NativeIndexer {
+    fn initial_scan(&self, root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport> {
+        scan(root, cb)
+    }
+
+    fn watch_changes(&self, root: &Path) -> io::Result<ChangeStream> {
+        watch::watch(root)
+            .map(|inner| ChangeStream { inner })
+            .map_err(io::Error::other)
+    }
+
+    fn get_file_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        let e = stat_path(path)?;
+        Ok(FileMetadata {
+            size: e.size,
+            mtime: e.mtime,
+            ctime: e.ctime,
+            attrs: e.attrs,
+        })
+    }
+}
+
+/// The backend used by the application. One name, chosen at compile time, so
+/// callers do not have to `cfg` on the platform themselves.
+pub fn indexer() -> NativeIndexer {
+    NativeIndexer
 }
 
 #[derive(Debug, Clone, Default)]

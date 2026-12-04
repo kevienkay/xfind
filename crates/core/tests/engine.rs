@@ -834,3 +834,34 @@ fn a_nested_directory_with_the_same_name_is_not_duplicated() {
         ]
     );
 }
+
+#[test]
+fn a_page_is_the_middle_slice_of_the_full_ranking() {
+    // Paging must be a view of one ranking, not a second query: page 3 has to be
+    // exactly `all[2*limit .. 3*limit]`, including the tie-break order. If the
+    // heap kept only `limit` entries, the second page would silently repeat the
+    // first — the classic top-N pagination bug.
+    use fastfind_core::search_page;
+
+    let snap = tree();
+    let q = Query::parse("e", now_unix());
+    let (all, _) = search(&snap, &q, 10_000);
+    assert!(all.len() > 8, "fixture too small to page");
+    for limit in [1usize, 2, 3] {
+        for page in 0..3 {
+            let offset = page * limit;
+            let (got, _) = search_page(&snap, &q, limit, offset);
+            let want: Vec<u32> = all
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|h| h.node)
+                .collect();
+            let got: Vec<u32> = got.iter().map(|h| h.node).collect();
+            assert_eq!(got, want, "limit {limit} page {page}");
+        }
+    }
+    // Past the end: empty, not a panic and not a repeat of page 0.
+    let (past, _) = search_page(&snap, &q, 5, 10_000);
+    assert!(past.is_empty());
+}

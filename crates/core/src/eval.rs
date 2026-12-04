@@ -45,8 +45,26 @@ pub struct SearchStats {
     pub prefiltered: bool,
 }
 
+/// Top `limit` hits.
 pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStats) {
+    search_page(snap, q, limit, 0)
+}
+
+/// Top `limit` hits, skipping the first `offset`.
+///
+/// Paging is done *inside* the ranking pass, not by re-running the query: the
+/// heap keeps `limit + offset` entries and the first `offset` are dropped after
+/// the sort. Skipping results therefore costs memory proportional to the page
+/// depth, not a second scan of the corpus — which matters because a broad query
+/// has no cheap way to resume "after this node".
+pub fn search_page(
+    snap: &Snapshot,
+    q: &Query,
+    limit: usize,
+    offset: usize,
+) -> (Vec<Hit>, SearchStats) {
     let limit = limit.max(1);
+    let keep = limit.saturating_add(offset);
     let mut stats = SearchStats::default();
     let (seed, kind, literal, proven) = match seed_candidates(snap, &q.expr) {
         Some(seed) => {
@@ -82,7 +100,7 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
     // evicts the later node. That is exactly the order the final sort produces
     // (score descending, then node id ascending), which is what makes "keep the
     // best N as you go" equivalent to "score everything, then sort".
-    let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(keep + 1);
     // The worst key currently kept. `None` until the heap fills, which is what
     // makes the early-out below free for small candidate sets.
     let mut floor: Option<Key> = None;
@@ -133,10 +151,10 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
             }
         }
         heap.push(Reverse(key));
-        if heap.len() > limit {
+        if heap.len() > keep {
             heap.pop();
         }
-        if heap.len() == limit {
+        if heap.len() == keep {
             floor = heap.peek().map(|r| r.0);
         }
     };
@@ -190,7 +208,32 @@ pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStat
         .collect();
 
     hits.sort_unstable_by(|a, b| b.score.cmp(&a.score).then(a.node.cmp(&b.node)));
+    if offset > 0 {
+        // The heap kept `limit + offset`, so after the sort the page is a
+        // contiguous slice. Draining in place avoids a second allocation.
+        let skip = offset.min(hits.len());
+        hits.drain(..skip);
+    }
     (hits, stats)
+}
+
+/// Does one node satisfy `expr`?
+///
+/// The engines disagree about how to *find* candidates — the native engine seeds
+/// from trigrams, the content engine from BM25 — but a filter has to mean the
+/// same thing in both. This is that one meaning: the same `Matcher` code the
+/// native scan runs, callable on a single node.
+///
+/// Cost is a path reconstruction for `path:` and nothing else for the rest, so
+/// it is meant for a result page (tens of rows), not a corpus.
+pub fn eval_node(snap: &Snapshot, expr: &Expr, node: NodeId, now: i64) -> bool {
+    let mut ctx = Ctx {
+        snap,
+        now,
+        buf: Vec::with_capacity(256),
+        spans: Vec::with_capacity(32),
+    };
+    ctx.eval(expr, node)
 }
 
 // ------------------------------------------------------- column pre-filter ---

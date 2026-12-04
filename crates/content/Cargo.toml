@@ -1,0 +1,22 @@
+[package]
+name = "fastfind-content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FastFind content search: Tantivy index, CJK tokenizer, text extraction"
+
+[dependencies]
+fastfind-core = { workspace = true }
+# Default features pull in `columnar-zstd-compression`, which needs a C toolchain
+# (zstd-sys). LZ4 is pure Rust and is the docstore default, so we take the
+# smaller feature set: it also keeps `cargo check --target *-windows-msvc`
+# working from a machine with no MSVC.
+tantivy = { version = "0.27", default-features = false, features = [
+    "mmap",
+    "stopwords",
+    "stemmer", # `stopwords` imports `Language`, which is gated behind this
+    "lz4-compression",
+] }
+# `pure` forces the Rust implementation: the default build script compiles C/asm,
+# which breaks cross-target type checking.
+blake3 = { version = "1", features = ["pure"] }

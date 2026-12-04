@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/platform", "apps/cli"]
+members = ["crates/core", "crates/platform", "crates/content", "crates/app", "apps/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,8 @@ license = "MIT"
 [workspace.dependencies]
 fastfind-core = { path = "crates/core" }
 fastfind-platform = { path = "crates/platform" }
+fastfind-content = { path = "crates/content" }
+fastfind-app = { path = "crates/app" }
 
 [profile.release]
 opt-level = 3

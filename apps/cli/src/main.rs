@@ -20,6 +20,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest};
+use fastfind_content::extract::ExtractConfig;
+use fastfind_content::ContentEngine;
 use fastfind_core::checkpoint::Checkpoint;
 use fastfind_core::model::{is_dir, now_unix, SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_core::{
@@ -36,6 +39,7 @@ fn main() {
     let code = match argv[0].as_str() {
         "index" => cmd_index(&argv[1..]),
         "search" => cmd_search(&argv[1..]),
+        "content" => cmd_content(&argv[1..]),
         "stats" => cmd_stats(&argv[1..]),
         "bench" => cmd_bench(&argv[1..]),
         "verify" => cmd_verify(&argv[1..]),
@@ -85,6 +89,7 @@ fn usage() {
 
 USAGE
   fastfind index  <path>            build or rebuild the index for <path>
+  fastfind content [path]           extract text and build the content index
   fastfind search <query>           query the index
   fastfind catchup [path]           apply changes made while we were not running
   fastfind stats                    index statistics and memory footprint
@@ -94,7 +99,13 @@ USAGE
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
-  --limit <n>       max results (default 20)
+  --limit <n>       max results (default 20); content: max files (default 2000)
+  --offset <n>      skip the first n results
+  --mode <m>        filename (default) | fulltext | combined
+  --filter <k:v>    structured filter, repeatable: ext:rs,py  size:>1mb
+                    path:src  modified:<7d  type:image  is:dir|file|hidden
+  --max-bytes <n>   content: skip files larger than this (default 20MB)
+  --max-text <n>    content: keep at most this much text per file (default 2MB)
   --stat            fill size/mtime by stat-ing the result files
   --json            machine-readable output
   -n <iterations>   bench iterations (default 200)
@@ -172,7 +183,7 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
 
     let stats = snap.stats();
     let dir = volume_dir(db, root);
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
     if let Err(e) = snapshot::save(&snap, &snap_path) {
         eprintln!("cannot write snapshot: {e}");
         return None;
@@ -183,7 +194,7 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
     cp.generation = snap.generation;
     cp.node_count = stats.nodes as u64;
     cp.index_version = fastfind_core::checkpoint::INDEX_VERSION;
-    if let Err(e) = cp.save(&dir.join("checkpoint.bin")) {
+    if let Err(e) = cp.save(&native_dir(&dir).join("checkpoint.bin")) {
         eprintln!("cannot write checkpoint: {e}");
         return None;
     }
@@ -269,7 +280,7 @@ impl Resumed {
 /// it would cost more than rebuilding, rebuild.
 fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
     let dir = volume_dir(db, root);
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
     let root_bytes = root.to_string_lossy().into_owned();
     let started = Instant::now();
 
@@ -321,7 +332,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
         // was last written. `saved_at` is the last successful reconciliation —
         // using the *build* time instead would re-read, forever, every directory
         // that changed at any point since the index was created.
-        let last_seen = Checkpoint::load(&dir.join("checkpoint.bin"))
+        let last_seen = Checkpoint::load(&native_dir(&dir).join("checkpoint.bin"))
             .map(|c| c.saved_at)
             .unwrap_or(0)
             .max(snap.built_at);
@@ -373,7 +384,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
 }
 
 fn write_checkpoint(dir: &Path, live: &LiveIndex) {
-    let cp_path = dir.join("checkpoint.bin");
+    let cp_path = native_dir(&dir).join("checkpoint.bin");
     let mut cp = Checkpoint::load(&cp_path).unwrap_or_else(|_| Checkpoint::new(0));
     cp.generation = live.generation();
     cp.node_count = live.node_count() as u64;
@@ -394,7 +405,7 @@ fn usn_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Option<Vec<Change>>
 
     let letter = drive_letter(root)?;
     let vol = Volume::open(letter).ok()?;
-    let cp = Checkpoint::load(&dir.join("checkpoint.bin")).ok()?;
+    let cp = Checkpoint::load(&native_dir(&dir).join("checkpoint.bin")).ok()?;
     let (plan, info) = usn::resume_plan(letter, Some(&cp)).ok()?;
     let from_usn = match plan {
         fastfind_core::checkpoint::Recovery::Incremental { from_usn } => from_usn,
@@ -450,7 +461,7 @@ fn usn_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Option<Vec<Change>>
     cp.next_usn = info.next_usn;
     cp.node_count = snap.table.len() as u64;
     cp.saved_at = now_unix();
-    let _ = cp.save(&dir.join("checkpoint.bin"));
+    let _ = cp.save(&native_dir(&dir).join("checkpoint.bin"));
     Some(out)
 }
 
@@ -469,7 +480,7 @@ fn record_journal_checkpoint(root: &Path, dir: &Path) {
     let Ok(info) = vol.query_journal() else {
         return;
     };
-    let cp_path = dir.join("checkpoint.bin");
+    let cp_path = native_dir(&dir).join("checkpoint.bin");
     let mut cp = Checkpoint::load(&cp_path).unwrap_or_else(|_| Checkpoint::new(0));
     cp.journal_id = info.journal_id;
     // The scan may have raced a few journal records; replaying them is
@@ -514,9 +525,23 @@ fn cmd_search(argv: &[String]) -> i32 {
         .flag("limit")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
+    let offset: usize = args
+        .flag("offset")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mode = match args.flag("mode") {
+        Some(m) => match SearchMode::parse(m) {
+            Some(m) => m,
+            None => {
+                eprintln!("search: unknown mode {m:?} (filename|fulltext|combined)");
+                return 2;
+            }
+        },
+        None => SearchMode::Filename,
+    };
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
 
     let load_started = Instant::now();
     let snap = match snapshot::load(&snap_path) {
@@ -532,21 +557,49 @@ fn cmd_search(argv: &[String]) -> i32 {
     let load_us = load_started.elapsed().as_micros();
 
     let now = now_unix();
-    let q = Query::parse(&query, now);
-    let search_started = Instant::now();
-    let (hits, stats) = search(&snap, &q, limit);
-    let took_us = search_started.elapsed().as_micros();
+    let mut req = SearchRequest::new(query)
+        .mode(mode)
+        .limit(limit)
+        .offset(offset);
+    for (k, v) in &args.flags {
+        if k != "filter" {
+            continue;
+        }
+        match SearchFilter::parse(v, now) {
+            Some(f) => req.filters.push(f),
+            None => {
+                eprintln!("search: bad filter {v:?} (ext:|path:|size:|modified:|type:|is:)");
+                return 2;
+            }
+        }
+    }
+
+    // Only open the content engine when it exists. Opening it creates the
+    // directory and the volume marker, which a read-only search must not do.
+    let has_content = content_dir(&dir).join("tantivy").join("meta.json").exists();
+    let engine = if mode != SearchMode::Filename && has_content {
+        match ContentEngine::open(content_dir(&dir), snap.volume_id, 64 << 20) {
+            Ok(c) => Engine::with_content(snap, c),
+            Err(e) => {
+                eprintln!("search: content index unusable: {e}");
+                return 1;
+            }
+        }
+    } else {
+        Engine::new(snap)
+    };
+
+    let resp = engine.search(&req);
 
     if args.has("json") {
-        print_json(&snap, &hits, took_us, load_us, &stats);
+        print_json(&resp, load_us);
     } else {
-        for h in &hits {
-            let path = snap.path_of(h.node);
-            let mut size = snap.table.size[h.node as usize];
-            let mut mtime = snap.table.mtime[h.node as usize];
+        for r in &resp.results {
+            let mut size = r.size.unwrap_or(SIZE_UNKNOWN);
+            let mut mtime = r.modified_at.unwrap_or(TIME_UNKNOWN);
             // Phase 0 bridge for the metadata gap: stat only the rows we show.
             if args.has("stat") && size == SIZE_UNKNOWN {
-                if let Ok(md) = std::fs::metadata(&path) {
+                if let Ok(md) = std::fs::metadata(&r.path) {
                     size = if md.is_dir() { SIZE_UNKNOWN } else { md.len() };
                     mtime = md
                         .modified()
@@ -556,31 +609,177 @@ fn cmd_search(argv: &[String]) -> i32 {
                         .unwrap_or(TIME_UNKNOWN);
                 }
             }
+            let tag = match (
+                r.matched.contains(&MatchedField::Name),
+                r.matched.contains(&MatchedField::Content),
+            ) {
+                (true, true) => "name+text",
+                (false, true) => "text",
+                _ => "name",
+            };
             println!(
-                "{:>10}  {:>16}  {}",
+                "{:>10}  {:>16}  {:>9}  {}",
                 size_label(size),
                 fmt_time(mtime),
-                path
+                tag,
+                r.path
             );
+            if let Some(s) = &r.snippet {
+                println!("{:>40}{}", "", s);
+            }
+        }
+        for w in &resp.warnings {
+            eprintln!("note: {w}");
         }
         eprintln!(
-            "\n{} hit(s) · {} candidate(s){} · search {} · load {}",
-            hits.len(),
-            num(stats.candidates as u64),
-            // Three different execution shapes, and the difference matters when
-            // reading a latency number: the index narrowed the candidates, a
-            // column bitset did, or nothing did.
-            if stats.prefiltered {
-                " (column prefilter)"
-            } else if stats.full_scan {
-                " (full scan)"
-            } else {
-                ""
-            },
-            us(took_us),
+            "\n{} hit(s) · {} candidate(s) · mode {} · search {} · load {}",
+            resp.results.len(),
+            num(resp.candidates as u64),
+            resp.mode.as_str(),
+            us((resp.took_ms * 1000.0) as u128),
             ms(std::time::Duration::from_micros(load_us as u64))
         );
     }
+    0
+}
+
+/// Build the content index for a subtree, using the native index to enumerate
+/// files instead of walking the disk again.
+fn cmd_content(argv: &[String]) -> i32 {
+    let args = Args::parse(argv);
+    let db = args.db_dir();
+    let dir = find_index_dir(&db, args.flag("volume"));
+    let snap_path = native_dir(&dir).join("snapshot.bin");
+    let snap = match snapshot::load(&snap_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "no usable index at {}\n  {e}\n  run: fastfind index <path> first",
+                snap_path.display()
+            );
+            return 1;
+        }
+    };
+
+    let limit: usize = args
+        .flag("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2_000);
+    let mut cfg = ExtractConfig::default();
+    if let Some(v) = args.flag("max-bytes").and_then(|s| s.parse().ok()) {
+        cfg.max_file_bytes = v;
+    }
+    if let Some(v) = args.flag("max-text").and_then(|s| s.parse().ok()) {
+        cfg.max_text_bytes = v;
+    }
+
+    let mut engine = match ContentEngine::open(content_dir(&dir), snap.volume_id, 64 << 20) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("content: cannot open index: {e}");
+            return 1;
+        }
+    };
+    engine.set_extract_config(cfg);
+
+    // Restrict to the requested subtree when one is given. A subtree is a
+    // contiguous range after DFS layout, so this is a slice, not a filter.
+    let (lo, hi) = match args.pos.first() {
+        Some(root) => {
+            let abs = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+            let bytes = abs.to_string_lossy().into_owned();
+            match snap.resolve_path(bytes.as_bytes()) {
+                Some(n) => {
+                    let r = snap.subtree(n);
+                    (r.start, r.end)
+                }
+                None => {
+                    eprintln!("content: {root} is not inside the indexed tree");
+                    return 2;
+                }
+            }
+        }
+        None => (0, snap.table.len() as u32),
+    };
+
+    let started = Instant::now();
+    let (mut indexed, mut unchanged, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    // Count *text candidates*, not every file visited: with `--limit 2000` a
+    // user means "2000 documents", not "2000 entries, most of them in .git".
+    let mut considered = 0usize;
+    let mut bytes_indexed = 0u64;
+    let mut node = lo;
+    while node < hi {
+        let i = node as usize;
+        if snap.table.is_deleted(node) {
+            node += 1;
+            continue;
+        }
+        if is_dir(snap.table.attrs[i]) {
+            // A directory's subtree is a contiguous range, so skipping noise is
+            // a jump, not a filter.
+            if is_noise_dir(snap.names.get(snap.table.name[i])) {
+                node = snap.subtree_end(node);
+                continue;
+            }
+            node += 1;
+            continue;
+        }
+        let ext = fastfind_content::extract::ext_of(Path::new(&snap.path_of(node)));
+        if !fastfind_content::extract::is_text_ext(&ext) {
+            node += 1;
+            continue;
+        }
+        if considered >= limit {
+            break;
+        }
+        considered += 1;
+        let path = snap.path_of(node);
+        let size = snap.table.size[i];
+        let mtime = snap.table.mtime[i];
+        match engine.index_file(snap.table.frn[i], Path::new(&path), size, mtime) {
+            Ok(fastfind_content::IndexOutcome::Indexed) => {
+                indexed += 1;
+                if size != SIZE_UNKNOWN {
+                    bytes_indexed += size;
+                }
+            }
+            Ok(fastfind_content::IndexOutcome::Unchanged) => unchanged += 1,
+            Ok(fastfind_content::IndexOutcome::Skipped) => skipped += 1,
+            Ok(fastfind_content::IndexOutcome::Failed) => failed += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("content: {path}: {e}");
+            }
+        }
+        if let Err(e) = engine.maybe_commit() {
+            eprintln!("content: commit failed: {e}");
+            return 1;
+        }
+        if considered % 500 == 0 {
+            eprint!("\r  {considered} considered · {indexed} indexed · {skipped} skipped",);
+        }
+        node += 1;
+    }
+    match engine.commit() {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("\ncontent: final commit failed: {e}");
+            return 1;
+        }
+    }
+    let _ = engine.save_state();
+    eprintln!();
+    println!(
+        "{} indexed · {} unchanged · {} skipped · {} failed · {} docs total · {} in {:.2?}",
+        num(indexed as u64),
+        num(unchanged as u64),
+        num(skipped as u64),
+        num(failed as u64),
+        num(engine.doc_count()),
+        human_bytes(bytes_indexed),
+        started.elapsed()
+    );
     0
 }
 
@@ -588,7 +787,7 @@ fn cmd_stats(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
     let snap = match snapshot::load(&snap_path) {
         Ok(s) => s,
         Err(e) => {
@@ -637,7 +836,7 @@ fn cmd_bench(argv: &[String]) -> i32 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
     let dir = find_index_dir(&db, args.flag("volume"));
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
 
     let t = Instant::now();
     let snap = match snapshot::load(&snap_path) {
@@ -833,7 +1032,7 @@ fn bench_catchup(snap: &Snapshot, dir: &Path) {
     let t = Instant::now();
     // Same fence the real resume path uses: the last reconciliation, not the
     // build, or every directory touched since the build would be re-read.
-    let fence = Checkpoint::load(&dir.join("checkpoint.bin"))
+    let fence = Checkpoint::load(&native_dir(&dir).join("checkpoint.bin"))
         .map(|c| c.saved_at)
         .unwrap_or(0)
         .max(snap.built_at)
@@ -1038,7 +1237,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
         .unwrap_or(20);
 
     let dir = volume_dir(&db, &root);
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
     let root_bytes = root.to_string_lossy().into_owned();
 
     // Reconcile whatever happened while we were not running. Without this every
@@ -1331,7 +1530,7 @@ fn cmd_verify(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
-    let snap_path = dir.join("snapshot.bin");
+    let snap_path = native_dir(&dir).join("snapshot.bin");
     let mut snap = match snapshot::load(&snap_path) {
         Ok(s) => s,
         Err(e) => {
@@ -1481,29 +1680,52 @@ fn cmd_verify(argv: &[String]) -> i32 {
 
 // -------------------------------------------------------------- helpers ----
 
-fn print_json(
-    snap: &Snapshot,
-    hits: &[fastfind_core::Hit],
-    took_us: u128,
-    load_us: u128,
-    stats: &fastfind_core::SearchStats,
-) {
+fn print_json(resp: &fastfind_app::SearchResponse, load_us: u128) {
     let mut out = String::from("{\"results\":[");
-    for (i, h) in hits.iter().enumerate() {
+    for (i, r) in resp.results.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
+        let matched: Vec<&str> = r
+            .matched
+            .iter()
+            .map(|m| match m {
+                MatchedField::Name => "name",
+                MatchedField::Content => "content",
+            })
+            .collect();
         out.push_str(&format!(
-            "{{\"path\":\"{}\",\"score\":{},\"size\":{},\"is_dir\":{}}}",
-            escape(&snap.path_of(h.node)),
-            h.score,
-            snap.table.size[h.node as usize],
-            is_dir(snap.table.attrs[h.node as usize])
+            "{{\"path\":\"{}\",\"name\":\"{}\",\"file_id\":{},\"score\":{:.6},\"matched\":[{}],\"snippet\":{},\"size\":{},\"modified_at\":{},\"is_dir\":{}}}",
+            escape(&r.path),
+            escape(&r.name),
+            r.file_id,
+            r.score,
+            matched
+                .iter()
+                .map(|m| format!("\"{m}\""))
+                .collect::<Vec<_>>()
+                .join(","),
+            match &r.snippet {
+                Some(s) => format!("\"{}\"", escape(s)),
+                None => "null".to_string(),
+            },
+            r.size.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            r.modified_at.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            r.is_dir
         ));
     }
+    let warnings: Vec<String> = resp
+        .warnings
+        .iter()
+        .map(|w| format!("\"{}\"", escape(w)))
+        .collect();
     out.push_str(&format!(
-        "],\"took_us\":{took_us},\"load_us\":{load_us},\"candidates\":{}}}",
-        stats.candidates
+        "],\"mode\":\"{}\",\"candidates\":{},\"took_ms\":{:.3},\"load_us\":{},\"warnings\":[{}]}}",
+        resp.mode.as_str(),
+        resp.candidates,
+        resp.took_ms,
+        load_us,
+        warnings.join(",")
     ));
     println!("{out}");
 }
@@ -1529,6 +1751,51 @@ fn fnv32(b: &[u8]) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
+}
+
+/// Directory holding the native index for one volume.
+///
+/// The layout separates the two engines (doc §8): `native-index/` can be
+/// rebuilt from the filesystem in seconds, `content-index/` cannot, and a
+/// corrupt content index must never force a native rebuild. Older builds wrote
+/// `snapshot.bin` / `checkpoint.bin` directly in the volume directory; the
+/// first call moves them in, so an existing index keeps working.
+fn native_dir(dir: &Path) -> PathBuf {
+    let nd = dir.join("native-index");
+    if !nd.exists() {
+        let _ = std::fs::create_dir_all(&nd);
+        for f in ["snapshot.bin", "checkpoint.bin"] {
+            let old = dir.join(f);
+            if old.exists() {
+                let _ = std::fs::rename(&old, nd.join(f));
+            }
+        }
+    }
+    nd
+}
+
+/// Directories that are never worth extracting text from: version control
+/// internals, build output and dependency caches. They hold orders of magnitude
+/// more files than the user's own documents, and almost none of them are text
+/// the user wrote.
+fn is_noise_dir(name: &[u8]) -> bool {
+    const NOISE: [&[u8]; 9] = [
+        b".git",
+        b".svn",
+        b".hg",
+        b"node_modules",
+        b"target",
+        b".cache",
+        b"__pycache__",
+        b".venv",
+        b"dist",
+    ];
+    NOISE.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Directory holding the Tantivy content index for one volume.
+fn content_dir(dir: &Path) -> PathBuf {
+    dir.join("content-index")
 }
 
 fn default_db() -> PathBuf {
@@ -1575,7 +1842,12 @@ fn find_index_dir(db: &Path, volume: Option<&str>) -> PathBuf {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     if let Ok(rd) = std::fs::read_dir(db) {
         for ent in rd.flatten() {
-            let p = ent.path().join("snapshot.bin");
+            // New layout first, then the pre-split one, so an existing index is
+            // found and migrated instead of being reported as missing.
+            let mut p = ent.path().join("native-index").join("snapshot.bin");
+            if !p.exists() {
+                p = ent.path().join("snapshot.bin");
+            }
             if let Ok(md) = std::fs::metadata(&p) {
                 if let Ok(modified) = md.modified() {
                     if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {

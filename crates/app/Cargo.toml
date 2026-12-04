@@ -1,0 +1,10 @@
+[package]
+name = "fastfind-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FastFind application layer: unified search across native and content engines"
+
+[dependencies]
+fastfind-core = { workspace = true }
+fastfind-content = { workspace = true }

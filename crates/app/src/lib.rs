@@ -1,0 +1,534 @@
+//! The application layer: one search request, two engines, one result list.
+//!
+//! This crate is what a UI (or the CLI) talks to. It owns the policy that the
+//! engines deliberately do not:
+//!
+//! * **mode selection** — filename only, content only, or both;
+//! * **structured filters** — an ext/size/type filter is compiled to the same
+//!   expression the query language produces, so there is exactly one filter
+//!   implementation;
+//! * **fusion** — native scores are integer heuristics (exact > prefix >
+//!   substring, minus depth), content scores are BM25. They are not comparable.
+//!   Ranking fusion therefore uses ranks, not raw scores (see [`RRF_K`]);
+//! * **resolution** — the content index is keyed by platform identity, so a hit
+//!   is mapped back to a path through the native table, and a hit whose file
+//!   disappeared between the two engines is dropped rather than shown as a
+//!   ghost.
+//!
+//! ```no_run
+//! use fastfind_app::{Engine, SearchMode, SearchRequest};
+//! use fastfind_core::IndexBuilder;
+//!
+//! let mut b = IndexBuilder::new(16, 1, b'/');
+//! b.upsert(1, 1, "/", 0, 0, 0, 0x10);
+//! b.upsert(2, 1, "report.md", 10, 0, 0, 0);
+//! let engine = Engine::new(b.finish());
+//! let resp = engine.search(&SearchRequest {
+//!     query: "report".into(),
+//!     mode: SearchMode::Filename,
+//!     ..Default::default()
+//! });
+//! assert_eq!(resp.results.len(), 1);
+//! ```
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use fastfind_content::extract::{extract_text, snippet, ExtractConfig};
+use fastfind_content::ContentEngine;
+use fastfind_core::eval::{eval_node, search_page, Hit};
+use fastfind_core::model::{is_dir, is_hidden, SIZE_UNKNOWN, TIME_UNKNOWN};
+use fastfind_core::{
+    parse_size, parse_time, CmpOp, Expr, FileType, Kind, Matcher, NodeId, Pattern, Query, Snapshot,
+    TimeField, TimeSpec,
+};
+
+/// Reciprocal-rank-fusion constant, from the original TREC work (Cormack et al.
+/// 2009). 60 is the value everyone uses; it makes the top few ranks dominate
+/// without letting rank 1 swamp the agreement of ranks 2–10.
+pub const RRF_K: f32 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    /// Names and paths only. Works with no content index at all.
+    Filename,
+    /// Contents only. Requires a content index.
+    FullText,
+    /// Both, fused. Degrades to `Filename` when there is no content index.
+    Combined,
+}
+
+impl SearchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SearchMode::Filename => "filename",
+            SearchMode::FullText => "fulltext",
+            SearchMode::Combined => "combined",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "filename" | "name" | "file" => SearchMode::Filename,
+            "fulltext" | "text" | "content" => SearchMode::FullText,
+            "combined" | "all" | "both" => SearchMode::Combined,
+            _ => return None,
+        })
+    }
+}
+
+/// A filter that a UI can express with a checkbox, compiled to the same AST the
+/// query language uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchFilter {
+    /// Extension set; each member is an exact extension (`rs`) or a glob (`p*`).
+    Ext(Vec<String>),
+    /// Substring of the full path.
+    Path(String),
+    Size(CmpOp, u64),
+    Modified(TimeSpec),
+    Created(TimeSpec),
+    Type(FileType),
+    IsDir,
+    IsFile,
+    IsHidden,
+}
+
+impl SearchFilter {
+    /// Parse the `key:value` form used on the command line (`ext:rs,py`,
+    /// `size:>1mb`, `modified:<7d`, `type:image`, `is:dir`).
+    pub fn parse(s: &str, now: i64) -> Option<Self> {
+        let (key, value) = s.split_once(':')?;
+        let value = value.trim();
+        Some(match key.to_ascii_lowercase().as_str() {
+            "ext" => {
+                let list: Vec<String> = value
+                    .split(',')
+                    .map(|x| x.trim().trim_start_matches('.').to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if list.is_empty() {
+                    return None;
+                }
+                SearchFilter::Ext(list)
+            }
+            "path" => SearchFilter::Path(value.to_string()),
+            "size" => {
+                let (op, n) = parse_size(value)?;
+                SearchFilter::Size(op, n)
+            }
+            "modified" => SearchFilter::Modified(parse_time(value, now)?),
+            "created" => SearchFilter::Created(parse_time(value, now)?),
+            "type" => SearchFilter::Type(FileType::parse(value)?),
+            "is" => match value.to_ascii_lowercase().as_str() {
+                "dir" | "directory" | "folder" => SearchFilter::IsDir,
+                "file" => SearchFilter::IsFile,
+                "hidden" => SearchFilter::IsHidden,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn to_expr(&self) -> Expr {
+        match self {
+            SearchFilter::Ext(list) => Expr::Or(
+                list.iter()
+                    .map(|e| Expr::Term(Matcher::Ext(Pattern::for_ext(e))))
+                    .collect(),
+            ),
+            SearchFilter::Path(p) => Expr::Term(Matcher::Path(Pattern::parse(p))),
+            SearchFilter::Size(op, n) => Expr::Term(Matcher::Size(*op, *n)),
+            SearchFilter::Modified(s) => Expr::Term(Matcher::Time(TimeField::Modified, *s)),
+            SearchFilter::Created(s) => Expr::Term(Matcher::Time(TimeField::Created, *s)),
+            SearchFilter::Type(t) => Expr::Term(Matcher::Type(*t)),
+            SearchFilter::IsDir => Expr::Term(Matcher::Kind(Kind::Dir)),
+            SearchFilter::IsFile => Expr::Term(Matcher::Kind(Kind::File)),
+            SearchFilter::IsHidden => Expr::Term(Matcher::Kind(Kind::Hidden)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    /// Free text. In `Filename` mode this is the native query language; in
+    /// `FullText`/`Combined` it is plain text (a search box, not a syntax).
+    pub query: String,
+    pub mode: SearchMode,
+    pub filters: Vec<SearchFilter>,
+    pub limit: usize,
+    pub offset: usize,
+    /// Generate a content snippet for content-matched rows. Off by default for
+    /// filename mode, where there is no content match to centre it on.
+    pub snippets: bool,
+}
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            mode: SearchMode::Filename,
+            filters: Vec::new(),
+            limit: 20,
+            offset: 0,
+            snippets: false,
+        }
+    }
+}
+
+impl SearchRequest {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn mode(mut self, mode: SearchMode) -> Self {
+        self.mode = mode;
+        if mode != SearchMode::Filename {
+            self.snippets = true;
+        }
+        self
+    }
+
+    pub fn filter(mut self, f: SearchFilter) -> Self {
+        self.filters.push(f);
+        self
+    }
+
+    pub fn limit(mut self, n: usize) -> Self {
+        self.limit = n;
+        self
+    }
+
+    pub fn offset(mut self, n: usize) -> Self {
+        self.offset = n;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchedField {
+    Name,
+    Content,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    /// Platform identity ([`fastfind_core::FileIdentity::key`]).
+    pub file_id: u64,
+    pub name: String,
+    pub path: String,
+    /// Fused score. Comparable only within this response.
+    pub score: f32,
+    pub matched: Vec<MatchedField>,
+    pub snippet: Option<String>,
+    pub size: Option<u64>,
+    pub modified_at: Option<i64>,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResponse {
+    pub results: Vec<SearchResult>,
+    pub mode: SearchMode,
+    /// Candidates the engines considered before ranking (native only).
+    pub candidates: usize,
+    pub took_ms: f64,
+    /// Non-fatal degradations, e.g. "fulltext requested without a content
+    /// index". The UI should show these; they explain an empty result list.
+    pub warnings: Vec<String>,
+}
+
+pub struct Engine {
+    snap: Arc<Snapshot>,
+    content: Option<ContentEngine>,
+}
+
+impl Engine {
+    pub fn new(snap: Snapshot) -> Self {
+        Self {
+            snap: Arc::new(snap),
+            content: None,
+        }
+    }
+
+    pub fn with_content(snap: Snapshot, content: ContentEngine) -> Self {
+        Self {
+            snap: Arc::new(snap),
+            content: Some(content),
+        }
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snap
+    }
+
+    pub fn content(&self) -> Option<&ContentEngine> {
+        self.content.as_ref()
+    }
+
+    pub fn search(&self, req: &SearchRequest) -> SearchResponse {
+        let started = Instant::now();
+        let limit = req.limit.max(1);
+        let mut warnings = Vec::new();
+
+        // `keep` per engine: enough rows that a fused page after offset is still
+        // correct. Fusing two lists of `offset + limit` and then slicing is not
+        // the same as fusing full lists, but it is the standard approximation
+        // and it is exact whenever one engine dominates the other.
+        let keep = limit.saturating_add(req.offset).min(10_000);
+
+        let native = if req.mode != SearchMode::FullText {
+            let q = self.native_query(req);
+            let (hits, stats) = search_page(&self.snap, &q, keep, 0);
+            (hits, stats.candidates)
+        } else {
+            (Vec::new(), 0)
+        };
+
+        let content = match req.mode {
+            SearchMode::Filename => None,
+            SearchMode::FullText | SearchMode::Combined => match &self.content {
+                Some(engine) => match engine.search_page(&req.query, keep, 0) {
+                    Ok(hits) => Some(hits),
+                    Err(e) => {
+                        warnings.push(format!("content search failed: {e}"));
+                        None
+                    }
+                },
+                None => {
+                    warnings.push(match req.mode {
+                        SearchMode::FullText => {
+                            "no content index; build one with `fastfind content <path>`".into()
+                        }
+                        _ => "no content index; showing filename matches only".into(),
+                    });
+                    None
+                }
+            },
+        };
+
+        // Filters are applied to the native query (so they narrow the
+        // candidate set) *and* to every content-derived row, because a content
+        // hit never went through the native evaluator. One expression, one
+        // meaning — see `eval_node`.
+        let now = fastfind_core::model::now_unix();
+        let filter = self.filter_expr(req);
+        let results = match (req.mode, content) {
+            (SearchMode::Filename, _) => self.rows_from_native(&native.0, &filter, now),
+            (SearchMode::FullText, Some(hits)) => self.rows_from_content(hits, req, &filter, now),
+            (SearchMode::FullText, None) => Vec::new(),
+            (SearchMode::Combined, Some(hits)) => self.fuse(&native.0, &hits, req, &filter, now),
+            (SearchMode::Combined, None) => self.rows_from_native(&native.0, &filter, now),
+        };
+
+        let page: Vec<SearchResult> = results.into_iter().skip(req.offset).take(limit).collect();
+
+        SearchResponse {
+            results: page,
+            mode: req.mode,
+            candidates: native.1,
+            took_ms: started.elapsed().as_secs_f64() * 1000.0,
+            warnings,
+        }
+    }
+
+    fn filter_expr(&self, req: &SearchRequest) -> Option<Expr> {
+        let mut parts: Vec<Expr> = req.filters.iter().map(|f| f.to_expr()).collect();
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Expr::And(parts)),
+        }
+    }
+
+    fn passes(&self, filter: &Option<Expr>, node: NodeId, now: i64) -> bool {
+        match filter {
+            None => true,
+            Some(e) => eval_node(&self.snap, e, node, now),
+        }
+    }
+
+    /// Parse the native query and AND every structured filter into it.
+    fn native_query(&self, req: &SearchRequest) -> Query {
+        let now = fastfind_core::model::now_unix();
+        let base = Query::parse(&req.query, now);
+        if req.filters.is_empty() {
+            return base;
+        }
+        let mut parts = Vec::with_capacity(req.filters.len() + 1);
+        // An empty free-text query must not constrain anything.
+        if !req.query.trim().is_empty() {
+            parts.push(base.expr);
+        }
+        parts.extend(req.filters.iter().map(|f| f.to_expr()));
+        Query {
+            expr: if parts.len() == 1 {
+                parts.pop().unwrap()
+            } else {
+                Expr::And(parts)
+            },
+            raw: base.raw,
+            now,
+        }
+    }
+
+    fn row(&self, node: NodeId, score: f32, matched: Vec<MatchedField>) -> SearchResult {
+        let t = &self.snap.table;
+        let i = node as usize;
+        let name = String::from_utf8_lossy(self.snap.names.get(t.name[i])).into_owned();
+        let size = (t.size[i] != SIZE_UNKNOWN).then_some(t.size[i]);
+        let modified_at = (t.mtime[i] != TIME_UNKNOWN).then_some(t.mtime[i]);
+        SearchResult {
+            file_id: t.frn[i],
+            path: self.snap.path_of(node),
+            name,
+            score,
+            matched,
+            snippet: None,
+            size,
+            modified_at,
+            is_dir: is_dir(t.attrs[i]),
+        }
+    }
+
+    fn rows_from_native(&self, hits: &[Hit], filter: &Option<Expr>, now: i64) -> Vec<SearchResult> {
+        hits.iter()
+            .filter(|h| self.passes(filter, h.node, now))
+            .map(|h| self.row(h.node, h.score as f32, vec![MatchedField::Name]))
+            .collect()
+    }
+
+    fn rows_from_content(
+        &self,
+        hits: Vec<fastfind_content::ContentHit>,
+        req: &SearchRequest,
+        filter: &Option<Expr>,
+        now: i64,
+    ) -> Vec<SearchResult> {
+        let needles = if req.snippets {
+            tokenize_needles(&req.query)
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let Some(node) = self.snap.node_by_identity(fastfind_core::FileIdentity::new(
+                self.snap.volume_id,
+                h.file_id,
+            )) else {
+                // The content index still has a document for a file the native
+                // index no longer knows. Drop it: showing a ghost row with no
+                // path is worse than showing one fewer result.
+                continue;
+            };
+            if !self.passes(filter, node, now) {
+                continue;
+            }
+            let mut row = self.row(node, h.score, vec![MatchedField::Content]);
+            if req.snippets {
+                row.snippet = self.make_snippet(&row.path, &needles);
+            }
+            out.push(row);
+        }
+        out
+    }
+
+    /// Reciprocal rank fusion.
+    ///
+    /// `1/(k + rank)` per list, summed. Ranks start at 1. A document that is
+    /// rank 1 in both lists scores 2/61 ≈ 0.0328; one that is rank 1 in a single
+    /// list scores 1/61 ≈ 0.0164. Raw scores are never compared, which is the
+    /// whole point: the native engine's "exact name" bonus and BM25 live on
+    /// different scales and have no calibration between them.
+    fn fuse(
+        &self,
+        native: &[Hit],
+        content: &[fastfind_content::ContentHit],
+        req: &SearchRequest,
+        filter: &Option<Expr>,
+        now: i64,
+    ) -> Vec<SearchResult> {
+        let mut fused: HashMap<u64, (f32, bool, bool, NodeId)> = HashMap::new();
+        for (rank, h) in native.iter().enumerate() {
+            let frn = self.snap.table.frn[h.node as usize];
+            let e = fused.entry(frn).or_insert((0.0, false, false, h.node));
+            e.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
+            e.1 = true;
+        }
+        for (rank, h) in content.iter().enumerate() {
+            let Some(node) = self.snap.node_by_identity(fastfind_core::FileIdentity::new(
+                self.snap.volume_id,
+                h.file_id,
+            )) else {
+                continue;
+            };
+            let e = fused.entry(h.file_id).or_insert((0.0, false, false, node));
+            e.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
+            e.2 = true;
+        }
+
+        let needles = if req.snippets {
+            tokenize_needles(&req.query)
+        } else {
+            Vec::new()
+        };
+        let mut rows: Vec<SearchResult> = fused
+            .into_values()
+            .filter(|(_, _, _, node)| self.passes(filter, *node, now))
+            .map(|(score, in_name, in_content, node)| {
+                let mut matched = Vec::new();
+                if in_name {
+                    matched.push(MatchedField::Name);
+                }
+                if in_content {
+                    matched.push(MatchedField::Content);
+                }
+                let mut row = self.row(node, score, matched);
+                if in_content && req.snippets {
+                    row.snippet = self.make_snippet(&row.path, &needles);
+                }
+                row
+            })
+            .collect();
+        // Deterministic tie-break: path, then identity. Without it the same
+        // query can return a different order run to run (HashMap iteration).
+        rows.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+        rows
+    }
+
+    fn make_snippet(&self, path: &str, needles: &[String]) -> Option<String> {
+        let cfg = ExtractConfig::default();
+        let text = extract_text(std::path::Path::new(path), &cfg).ok()?;
+        let refs: Vec<&str> = needles.iter().map(|s| s.as_str()).collect();
+        Some(snippet(&text.text, &refs, 160))
+    }
+}
+
+/// Split a free-text query into words for snippet centring. Uses the same
+/// tokenizer as the index, so a snippet is centred on a token that actually
+/// exists in the index.
+fn tokenize_needles(q: &str) -> Vec<String> {
+    let toks = fastfind_content::tokenizer::tokens(q);
+    // Prefer the longest tokens: "长江" is a better anchor than "长".
+    let mut toks = toks;
+    toks.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    toks.dedup();
+    toks.truncate(4);
+    toks
+}
+
+/// `true` when the node would be hidden from a default listing. Exposed because
+/// both the UI and the CLI need the same definition.
+pub fn is_hidden_node(snap: &Snapshot, node: NodeId) -> bool {
+    is_hidden(snap.table.attrs[node as usize])
+}

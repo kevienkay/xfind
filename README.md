@@ -4,13 +4,15 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 4 状态**：引擎、活索引、停机追赶、CLI 可用，UI 未开始。
+**Phase 5 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、CLI 可用，UI 未开始。
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
 - [`docs/PHASE1.md`](docs/PHASE1.md) — 增量更新：单条变更 2 µs 可见，1 万条 1.1 ms
 - [`docs/PHASE2.md`](docs/PHASE2.md) — 停机追赶（51.9 万节点 129 ms 确认）、`path:` 从 61 ms 到 102 µs
 - [`docs/PHASE3.md`](docs/PHASE3.md) — 纯过滤器：`size:>1MB` 1.86 ms → 409 µs，`ext:rs` 4.55 ms → 459 ns（并且推翻了"需要元数据倒排"这个判断）
 - [`docs/PHASE4.md`](docs/PHASE4.md) — 宽查询：`a` 11.8 ms → 3.8 ms，`path:node_modules` 1.71 ms → 405 µs（并且推翻了"需要上界剪枝"这个判断）
+- [`docs/PHASE5.md`](docs/PHASE5.md) — 全文：Tantivy + CJK bigram，3,000 文件 572 ms / 9 MB，查询 184 µs；三个静默 bug
 
 ```
 Windows  → NTFS MFT + USN Journal（Everything 级）
@@ -28,6 +30,11 @@ cargo build --release
 ./target/release/fastfind search  chrome
 ./target/release/fastfind bench
 ./target/release/fastfind verify
+
+# 全文：先把文本抽出来建索引，再跨两个引擎搜
+./target/release/fastfind content ~/Documents --db ~/.fastfind
+./target/release/fastfind search  长江 --db ~/.fastfind --mode fulltext
+./target/release/fastfind search  bridge --db ~/.fastfind --mode combined --filter ext:md
 
 # 活索引：边监听边查询，文件一变就能搜到
 ./target/release/fastfind watch ~/Documents
@@ -56,18 +63,30 @@ type:image  is:dir  is:hidden
 a b   a | b   !a   (a|b) c
 ```
 
+`search` 还可以用结构化参数，和查询语法等价、可叠加：
+
+```
+--mode filename|fulltext|combined    默认 filename
+--filter ext:rs,py  --filter size:>1mb  --filter type:image
+--filter path:src   --filter modified:<7d  --filter is:dir
+--offset 20 --limit 20
+--json                               给 UI 用的稳定契约
+```
+
 ## 结构
 
 | crate | 职责 |
 |---|---|
-| `crates/core` | 平台无关：FileTable / NamePool / trigram 索引 / 查询引擎 / 快照 / 恢复判定 / 增量更新（`live.rs`）/ 停机差异（`catchup.rs`） |
-| `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历与 mtime 探测、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW） |
-| `apps/cli` | `fastfind index\|search\|catchup\|stats\|bench\|verify\|watch` |
+| `crates/core` | 平台无关：FileTable / NamePool / trigram 索引 / 查询引擎 / 快照 / 恢复判定 / 增量更新（`live.rs`）/ 停机差异（`catchup.rs`）/ 文件身份（`identity.rs`） |
+| `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历与 mtime 探测、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW）、统一的 `FilesystemIndexer` 接口 |
+| `crates/content` | Tantivy 全文索引、CJK bigram 分词、文本提取与过滤、内容状态表 |
+| `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析 |
+| `apps/cli` | `fastfind index\|content\|search\|catchup\|stats\|bench\|verify\|watch` |
 
 ## 验证
 
 ```bash
-cargo test                                    # 75 tests
+cargo test                                    # 115 tests
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
@@ -80,3 +99,6 @@ cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可�
 - macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
 - 目录移动会触发一次全量重建（111.8 ms @51.9 万节点）。
 - 活索引的落盘节奏是 10 秒一次，每次写全量快照；1000 万文件规模下需要改成增量日志。
+- 全文只覆盖 P0 文本格式（代码、Markdown、JSON/YAML、CSV/LOG、HTML/CSS）；PDF/Office 需要 P1 解析器。
+- 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。
+- 内容检索先取页再按过滤器复核，过滤很严时某一页可能偏短；精确做法是把条件下推到 Tantivy fast field。

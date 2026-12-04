@@ -577,7 +577,11 @@ impl Parser {
     }
 }
 
-fn parse_size(v: &str) -> Option<(CmpOp, u64)> {
+/// Parse a size expression (`>1mb`, `<10k`, `=0`), without the `size:` prefix.
+///
+/// Public so the application layer can build structured filters from typed
+/// values without re-implementing the unit table.
+pub fn parse_size(v: &str) -> Option<(CmpOp, u64)> {
     let (op, rest) = split_op(v)?;
     let rest = rest.trim();
     let digits_end = rest
@@ -596,7 +600,8 @@ fn parse_size(v: &str) -> Option<(CmpOp, u64)> {
     Some((op, (num * mult) as u64))
 }
 
-fn parse_time(v: &str, now: i64) -> Option<TimeSpec> {
+/// Parse a time expression (`<7d`, `>2024-01-01`), without the field prefix.
+pub fn parse_time(v: &str, now: i64) -> Option<TimeSpec> {
     let lower = v.trim().to_ascii_lowercase();
     // Keywords.
     match lower.as_str() {
