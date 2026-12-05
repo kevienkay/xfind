@@ -497,4 +497,4 @@ mod unsupported {
 }
 
 #[cfg(not(unix))]
-use unsupported::{accept, bind, connect, unlink};
+use unsupported::{accept, bind, connect, unlink, Stream};
