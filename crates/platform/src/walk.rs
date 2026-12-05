@@ -27,6 +27,43 @@ fn identity(md: &fs::Metadata, path: &Path) -> (u64, u64) {
     (md.ino(), md.dev())
 }
 
+/// The filesystem this metadata belongs to.
+///
+/// `0` everywhere except POSIX: on Windows this walker is only the fallback for
+/// FAT/exFAT, where there is no stable device number to compare, and the
+/// comparison below then degenerates to `0 == 0` — which is what we want, since
+/// those volumes are enumerated one drive letter at a time anyway.
+#[cfg(unix)]
+fn device_of(md: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.dev()
+}
+
+#[cfg(not(unix))]
+fn device_of(_md: &fs::Metadata) -> u64 {
+    0
+}
+
+/// Subtrees that are a second view of content this volume already has.
+///
+/// On macOS `/System/Volumes/Data` is the data volume reached through a
+/// firmlink, and it reports the *same* `st_dev` as `/` because an APFS volume
+/// group presents one device. The device check in `scan` therefore does not
+/// catch it, and descending would index every user file twice — once as
+/// `/Users/alice/x`, once as `/System/Volumes/Data/Users/alice/x` — with the
+/// same inode, which the FRN map would silently collapse into whichever was
+/// walked last. `/System/Volumes/{Preboot,VM,Update}` hold the OS image, the
+/// swapfile and update staging: nobody searches them.
+#[cfg(target_os = "macos")]
+fn is_alternate_view(path: &Path) -> bool {
+    path.starts_with("/System/Volumes")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_alternate_view(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn identity(md: &fs::Metadata, path: &Path) -> (u64, u64) {
     // On NTFS we never get here (MFT enumeration is used instead). For FAT/exFAT
@@ -71,7 +108,7 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
     let mut report = crate::ScanReport::default();
 
     let root_md = fs::symlink_metadata(root)?;
-    let (root_id, _dev) = identity(&root_md, root);
+    let (root_id, root_dev) = identity(&root_md, root);
     // The root's name is the full absolute path, so reconstructed paths come out
     // absolute ("/Applications/...") instead of relative ("Applications/...").
     let root_name = root.to_string_lossy().into_owned();
@@ -152,7 +189,19 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
 
             if is_dir {
                 report.dirs += 1;
-                stack.push((path, id));
+                // Two ways a directory is not ours to walk into, and both are
+                // silent corruption if missed: another filesystem is grafted
+                // there (its inodes are numbered independently, so they would
+                // overwrite ours in the FRN map), or it is a firmlink to
+                // content we already indexed under another path.
+                //
+                // The entry itself stays: `/Volumes/MuMu` and `/System/Volumes`
+                // are real directories in this volume's namespace.
+                if device_of(&md) != root_dev || is_alternate_view(&path) {
+                    report.mounts += 1;
+                } else {
+                    stack.push((path, id));
+                }
             } else {
                 report.files += 1;
             }
@@ -566,6 +615,38 @@ mod tests {
         assert_eq!(report.dirs, 2); // root + sub
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The rule that makes "one index per volume" true.
+    ///
+    /// `/System/Volumes` on macOS holds one entry per APFS helper volume, and
+    /// `Data` is a firmlink to the very files we index as `/`. Walking it would
+    /// add millions of nodes under a second path prefix, keyed by inodes that
+    /// are already in the map — so the failure is not "slow", it is "the index
+    /// now says `/System/Volumes/Data/Users/...`". `Preboot` and `VM` sit on
+    /// different devices, so they exercise the `st_dev` half of the rule.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_view_of_the_volume_is_not_walked() {
+        let p = Path::new("/System/Volumes");
+        if !p.exists() {
+            return;
+        }
+        let mut dirs = 0u64;
+        let report = scan(p, &mut |e| {
+            if e.attrs & fastfind_core::model::ATTR_DIRECTORY != 0 {
+                dirs += 1;
+            }
+        })
+        .unwrap();
+
+        assert!(report.mounts > 0, "nothing under /System/Volumes was skipped");
+        // Descending into `Data` would be millions. A handful of top-level
+        // entries is the only way this number stays small.
+        assert!(
+            dirs < 50,
+            "walked {dirs} directories under /System/Volumes — it descended into a mount"
+        );
     }
 
     #[test]

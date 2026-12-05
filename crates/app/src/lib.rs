@@ -233,6 +233,15 @@ pub struct SearchResult {
     pub path: String,
     /// Fused score. Comparable only within this response.
     pub score: f32,
+    /// The native engine's own score, when this file matched by name.
+    ///
+    /// Unlike [`score`](Self::score) this one *is* comparable across responses
+    /// and across volumes: it is a function of the file alone — kind of match,
+    /// name length, depth, hidden bit, age — and never of the corpus. That is
+    /// what lets a daemon holding one index per disk answer a single query over
+    /// all of them by merging on this number, and get exactly the order one big
+    /// index would have produced.
+    pub native_score: Option<i32>,
     pub matched: Vec<MatchedField>,
     pub snippet: Option<String>,
     pub size: Option<u64>,
@@ -424,6 +433,7 @@ impl Engine {
         snap: &Snapshot,
         node: NodeId,
         score: f32,
+        native_score: Option<i32>,
         matched: Vec<MatchedField>,
     ) -> SearchResult {
         let t = &snap.table;
@@ -436,6 +446,7 @@ impl Engine {
             path: snap.path_of(node),
             name,
             score,
+            native_score,
             matched,
             snippet: None,
             size,
@@ -453,7 +464,15 @@ impl Engine {
     ) -> Vec<SearchResult> {
         hits.iter()
             .filter(|h| self.passes(snap, filter, h.node, now))
-            .map(|h| self.row(snap, h.node, h.score as f32, vec![MatchedField::Name]))
+            .map(|h| {
+                self.row(
+                    snap,
+                    h.node,
+                    h.score as f32,
+                    Some(h.score),
+                    vec![MatchedField::Name],
+                )
+            })
             .collect()
     }
 
@@ -483,7 +502,9 @@ impl Engine {
             if !self.passes(snap, filter, node, now) {
                 continue;
             }
-            let mut row = self.row(snap, node, h.score, vec![MatchedField::Content]);
+            // Content-only: no native score, so a cross-volume merge puts it
+            // after every name match rather than inventing a rank for it.
+            let mut row = self.row(snap, node, h.score, None, vec![MatchedField::Content]);
             if req.snippets {
                 row.snippet = self.make_snippet(&row.path, &needles);
             }
@@ -508,12 +529,15 @@ impl Engine {
         filter: &Option<Expr>,
         now: i64,
     ) -> Vec<SearchResult> {
-        let mut fused: HashMap<u64, (f32, bool, bool, NodeId)> = HashMap::new();
+        let mut fused: HashMap<u64, (f32, bool, bool, NodeId, Option<i32>)> = HashMap::new();
         for (rank, h) in native.iter().enumerate() {
             let frn = snap.table.frn[h.node as usize];
-            let e = fused.entry(frn).or_insert((0.0, false, false, h.node));
+            let e = fused
+                .entry(frn)
+                .or_insert((0.0, false, false, h.node, None));
             e.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
             e.1 = true;
+            e.4 = Some(h.score);
         }
         for (rank, h) in content_hits.iter().enumerate() {
             let Some(node) =
@@ -521,7 +545,9 @@ impl Engine {
             else {
                 continue;
             };
-            let e = fused.entry(h.file_id).or_insert((0.0, false, false, node));
+            let e = fused
+                .entry(h.file_id)
+                .or_insert((0.0, false, false, node, None));
             e.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
             e.2 = true;
         }
@@ -533,8 +559,8 @@ impl Engine {
         };
         let mut rows: Vec<SearchResult> = fused
             .into_values()
-            .filter(|(_, _, _, node)| self.passes(snap, filter, *node, now))
-            .map(|(score, in_name, in_content, node)| {
+            .filter(|(_, _, _, node, _)| self.passes(snap, filter, *node, now))
+            .map(|(score, in_name, in_content, node, native_score)| {
                 let mut matched = Vec::new();
                 if in_name {
                     matched.push(MatchedField::Name);
@@ -542,7 +568,7 @@ impl Engine {
                 if in_content {
                     matched.push(MatchedField::Content);
                 }
-                let mut row = self.row(snap, node, score, matched);
+                let mut row = self.row(snap, node, score, native_score, matched);
                 if in_content && req.snippets {
                     row.snippet = self.make_snippet(&row.path, &needles);
                 }

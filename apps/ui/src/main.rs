@@ -219,6 +219,41 @@ fn main() {
             })
             .detach();
 
+            // A daemon that had to be started answers later. The window is
+            // already on screen and the query already typed; this is what
+            // turns "starting" into results.
+            cx.spawn({
+                let view = view.clone();
+                async move |cx: &mut gpui_kit::AsyncApp| {
+                    loop {
+                        // Cloned, not taken: `pending` is what the render
+                        // reads to say "starting" instead of "no matches", and
+                        // it has to stay set until the daemon actually answers.
+                        let Some(rx) = view.update(cx, |v, _| v.pending.clone()) else {
+                            break;
+                        };
+                        let got = rx.recv().await;
+                        let reached = handle
+                            .update(cx, |_, _, cx| {
+                                view.update(cx, |view, cx| match got {
+                                    Ok(Ok(conn)) => view.attach(conn, cx),
+                                    Ok(Err(e)) => {
+                                        view.pending = None;
+                                        view.startup = Some(e);
+                                        cx.notify();
+                                    }
+                                    Err(_) => {}
+                                })
+                            })
+                            .is_ok();
+                        if !reached {
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+
             // One foreground task owns the hotkey for the life of the app. It
             // awaits a channel the listener thread feeds, so it costs nothing
             // while the window is hidden.
@@ -308,6 +343,15 @@ struct FastFind {
     query_notice: Option<String>,
     /// The summoning key as the user reads it, when it registered.
     hotkey: Option<String>,
+    /// A daemon that is still starting.
+    ///
+    /// Resuming a whole disk is not instant — 3.1M nodes takes ~20 s, most of
+    /// it stat-ing every directory to find what changed. Waiting for that in
+    /// the window's constructor meant the window did not exist yet, so a
+    /// launcher summoned by a hotkey would do nothing for twenty seconds and
+    /// then appear. The constructor now only takes the cheap path and hands
+    /// the slow one to a thread; `run` collects the result and searches.
+    pending: Option<Pending>,
 }
 
 impl FastFind {
@@ -325,9 +369,10 @@ impl FastFind {
             // search before the connection exists.
             input.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
         }
-        let (conn, notice) = connect_or_spawn(&db);
+        let (conn, pending, notice) = connect_or_start(&db);
         let mut this = Self {
             conn,
+            pending,
             input,
             results: Rc::new(Vec::new()),
             list: UniformListScrollHandle::new(),
@@ -452,6 +497,19 @@ impl FastFind {
         cx.notify();
     }
 
+    /// Take the daemon that finished starting, and answer the query that is
+    /// already in the box.
+    ///
+    /// The query matters: a launch with `--query foo` sets the text before the
+    /// connection exists, and `set_value` suppresses the change event, so
+    /// nothing would search it. This is the search that was waiting.
+    fn attach(&mut self, conn: Conn, cx: &mut Context<Self>) {
+        self.conn = Some(conn);
+        self.pending = None;
+        self.query_notice = None;
+        self.search(cx);
+    }
+
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.results.is_empty() {
             return;
@@ -513,6 +571,11 @@ impl Render for FastFind {
 
         // An empty list would take the space and say nothing, so the hint
         // replaces it rather than sitting above it.
+        //
+        // Three states, not two: while a daemon is being started there is
+        // nothing to have matched *yet*, and "No matches" would be a lie about
+        // a query that has not run.
+        let starting = self.pending.is_some();
         let body = if count == 0 {
             div()
                 .flex_1()
@@ -521,6 +584,8 @@ impl Render for FastFind {
                 .text_color(rgb(0x6b7280))
                 .child(if empty_query {
                     "Type to search."
+                } else if starting {
+                    "Starting the index — this takes a few seconds on a full disk."
                 } else {
                     "No matches."
                 })
@@ -833,73 +898,85 @@ fn row_menu(menu: PopupMenu, path: SharedString, name: SharedString) -> PopupMen
         .menu("Copy Name", Box::new(CopyName { text: name }))
 }
 
+/// A daemon connection that is being established on another thread.
+type Pending = async_channel::Receiver<Result<Conn, String>>;
+
 /// Connect to a running daemon, or start one from the index on disk.
 ///
 /// A UI that says "start the daemon first" is a UI that most people never get
 /// past. The daemon outlives this window on purpose: quitting the window and
 /// reopening it is then instant.
-fn connect_or_spawn(db: &Path) -> (Option<Conn>, Option<String>) {
+///
+/// Returns the connection if there is one already, or a receiver for one that
+/// is being started. The split is what keeps the window instant: `Conn::open`
+/// on a warm daemon is a socket connect, while *starting* one means resuming a
+/// multi-million-node index.
+fn connect_or_start(db: &Path) -> (Option<Conn>, Option<Pending>, Option<String>) {
     let dir = find_index_dir(db, None);
-    if let Ok(c) = Conn::open(&dir) {
-        return (Some(c), None);
+    // The daemon's endpoint is the *database*: it serves every volume indexed
+    // under it. `dir` is only used to answer "is there anything indexed at all".
+    if let Ok(c) = Conn::open(db) {
+        return (Some(c), None, None);
     }
     if !has_native(&dir) {
         return (
             None,
+            None,
             Some(format!(
-                "no index in {} — run: fastfind index <path> --db {}",
+                "no index in {} — run: fastfind index --all --db {}",
                 db.display(),
                 db.display()
             )),
         );
     }
-    let snap_path = dir.join("native-index").join("snapshot.bin");
-    let root = fastfind_core::snapshot::load(&snap_path)
-        .ok()
-        .and_then(|s| {
-            s.root_path()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-        });
-    let Some(root) = root else {
-        return (None, Some("the index has no recorded root".into()));
-    };
 
-    let bin = std::env::current_exe().ok().and_then(|e| {
-        e.parent().map(|d| {
-            d.join(if cfg!(windows) {
-                "fastfind.exe"
-            } else {
-                "fastfind"
-            })
-        })
+    let (tx, rx) = async_channel::bounded(1);
+    let db = db.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(start_daemon(&db));
     });
-    let Some(bin) = bin.filter(|b| b.exists()) else {
-        return (
-            None,
-            Some("cannot find the `fastfind` binary next to this app".into()),
-        );
-    };
-    let spawned = Command::new(&bin)
+    (None, Some(rx), None)
+}
+
+/// Start a daemon for a database and wait until it answers.
+///
+/// Runs on its own thread, so the timeout below is a bound on how long the
+/// *thread* waits, not how long the window takes to appear. It is generous
+/// because the work is: 3.1M nodes resume in ~20 s, and a cold page cache on a
+/// spinning disk would be slower than that.
+fn start_daemon(db: &Path) -> Result<Conn, String> {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(exe_name())))
+        .filter(|b| b.exists())
+        .ok_or_else(|| "cannot find the `fastfind` binary next to this app".to_string())?;
+
+    Command::new(&bin)
         .arg("serve")
-        .arg(&root)
         .arg("--db")
         .arg(db)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
-    if let Err(e) = spawned {
-        return (None, Some(format!("cannot start {}: {e}", bin.display())));
-    }
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
 
-    // Startup is a full load plus catch-up; 5 s is generous for 500k nodes and
-    // bounded so a wedged binary does not hang the window.
-    for _ in 0..100 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        if let Ok(c) = Conn::open(&dir) {
-            return (Some(c), None);
+    // 90 s. The daemon's own first act is to reconcile the disk, and the index
+    // it is reconciling is now every disk rather than one folder.
+    for _ in 0..900 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(c) = Conn::open(db) {
+            return Ok(c);
         }
     }
-    (None, Some("the daemon did not start in time".into()))
+    Err("the index did not finish loading in 90 s".to_string())
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "fastfind.exe"
+    } else {
+        "fastfind"
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +1023,7 @@ mod menu {
             name: "report.md".into(),
             path: "/Users/alice/Documents/report.md".into(),
             score: 1.0,
+            native_score: Some(97),
             matched: vec![MatchedField::Name],
             snippet: None,
             size: Some(2048),
@@ -977,7 +1055,7 @@ mod menu {
     fn right_click_opens_the_row_menu(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let seen = Rc::new(RefCell::new(Vec::new()));
-        let (_view, mut vx) = cx.add_window_view({
+        let (_view, vx) = cx.add_window_view({
             let seen = seen.clone();
             move |_, _| Harness { seen }
         });
@@ -990,7 +1068,7 @@ mod menu {
             "the menu was on screen before the row was right-clicked"
         );
 
-        right_click_the_row(&mut vx);
+        right_click_the_row(vx);
 
         for label in [
             "Open",
@@ -1010,12 +1088,12 @@ mod menu {
     fn a_menu_item_carries_the_row_it_was_opened_on(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let seen = Rc::new(RefCell::new(Vec::new()));
-        let (_view, mut vx) = cx.add_window_view({
+        let (_view, vx) = cx.add_window_view({
             let seen = seen.clone();
             move |_, _| Harness { seen }
         });
         vx.update(|window, cx| window.render_frame(cx));
-        right_click_the_row(&mut vx);
+        right_click_the_row(vx);
 
         // Click the item, not the action: this is the chain a person takes —
         // right click, menu, item — and it has to end at a handler holding the

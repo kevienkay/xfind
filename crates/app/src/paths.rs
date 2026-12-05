@@ -82,6 +82,51 @@ pub fn has_native(dir: &Path) -> bool {
     dir.join("native-index").join("snapshot.bin").exists() || dir.join("snapshot.bin").exists()
 }
 
+/// Record which tree an index directory belongs to.
+///
+/// The directory name is a slug and a slug is lossy — `/Users/alice` and
+/// `/Users_alice` both become `Users_alice` — so the root is written down
+/// rather than recovered. A resume that guessed wrong would reconcile the
+/// index against a different tree and delete everything that is not in it.
+pub fn write_root(dir: &Path, root: &Path) {
+    let _ = std::fs::write(dir.join("root.txt"), root.to_string_lossy().as_bytes());
+}
+
+/// The root an index directory was built from, if it was recorded.
+pub fn read_root(dir: &Path) -> Option<PathBuf> {
+    let s = std::fs::read_to_string(dir.join("root.txt")).ok()?;
+    let s = s.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// Every indexed volume under a database, as `(index dir, root)`.
+///
+/// Sorted by root so that two daemons built from the same database answer in
+/// the same order. Directories without a recorded root are skipped: they are
+/// either a pre-`root.txt` build or not an index at all, and neither can be
+/// resumed safely.
+pub fn indexed_volumes(db: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(db) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let dir = ent.path();
+        if !dir.is_dir() || !has_native(&dir) {
+            continue;
+        }
+        if let Some(root) = read_root(&dir) {
+            out.push((dir, root));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
 /// With one index on disk, use it. With several, prefer `volume`, else the most
 /// recently built one.
 pub fn find_index_dir(db: &Path, volume: Option<&str>) -> PathBuf {

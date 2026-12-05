@@ -9,6 +9,11 @@ description = "FastFind platform backends: NTFS MFT/USN, POSIX inode walk"
 fastfind-core = { workspace = true }
 notify = "9"
 
+[target.'cfg(unix)'.dependencies]
+# `getfsstat` for the volume table. Parsing `mount(8)` output instead would put
+# a subprocess and a localised text format between us and one syscall.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
     "Win32_Foundation",

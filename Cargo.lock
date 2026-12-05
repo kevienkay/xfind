@@ -1897,6 +1897,7 @@ name = "fastfind-platform"
 version = "0.1.0"
 dependencies = [
  "fastfind-core",
+ "libc",
  "notify",
  "windows 0.101.0",
 ]

@@ -55,7 +55,7 @@ use fastfind_content::ContentEngine;
 use fastfind_core::model::now_unix;
 use fastfind_core::LiveIndex;
 
-use crate::{Engine, SearchFilter, SearchMode, SearchRequest, SearchResponse};
+use crate::{Engine, SearchFilter, SearchMode, SearchRequest, SearchResponse, SearchResult};
 
 /// One request. Field names are the wire format.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -195,14 +195,29 @@ pub struct ServeOptions {
     pub on_exit: Option<Box<dyn FnOnce() + Send>>,
 }
 
+/// One indexed filesystem, as the daemon holds it.
+///
+/// The daemon serves one of these per disk. They are kept separate rather than
+/// merged into one index because the native identity of a file (its inode, its
+/// MFT record number) is only unique *within* a volume — inode 2 is the root of
+/// every filesystem there is. Merging would need a composite key through the
+/// engine's hottest path; keeping them apart needs only that the merge order be
+/// meaningful, and it is: the native score is a function of the file alone.
+pub struct Volume {
+    pub live: Arc<LiveIndex>,
+    /// The content index for *this* volume, if one was built. A Tantivy index
+    /// is opened for one volume and refuses documents from another, so this
+    /// cannot be shared across volumes.
+    pub content: Option<ContentEngine>,
+}
+
 /// Everything a request handler needs. One per daemon, shared by connections.
 struct Ctx {
-    live: Arc<LiveIndex>,
-    engine: Engine,
     /// `Mutex` because `ContentEngine` owns a Tantivy `IndexWriter`, which is
     /// `Send` but not `Sync`. Contention is a non-issue: a content search holds
     /// it for ~300 µs and this is a single-user desktop tool.
-    content: Option<Mutex<ContentEngine>>,
+    volumes: Vec<Mutex<Volume>>,
+    engine: Engine,
     started: Instant,
     last_request: AtomicU64,
 }
@@ -229,20 +244,70 @@ impl Ctx {
             snippets: req.snippets,
         };
 
-        // Search inside the read lock: a rebuild renumbers nodes, so resolving
-        // ids outside it can name a different file. See `LiveIndex::search_rows`.
-        let (response, nodes) = match &self.content {
-            Some(c) => {
-                let guard = c.lock().unwrap_or_else(|e| e.into_inner());
-                let r = self
-                    .live
-                    .read(|s| self.engine.search_with(s, Some(&guard), &sreq));
-                (r, self.live.node_count())
-            }
-            None => {
-                let r = self.live.read(|s| self.engine.search_with(s, None, &sreq));
-                (r, self.live.node_count())
-            }
+        let started = Instant::now();
+        let mut merged: Vec<SearchResult> = Vec::new();
+        let mut nodes = 0usize;
+        let mut candidates = 0usize;
+        let mut warnings: Vec<String> = Vec::new();
+
+        // Ask each volume for enough rows to fill the window *after* the merge.
+        // A volume's tenth row can outrank another's first, so asking each for
+        // `limit` would drop rows that belong on screen.
+        let per_volume = SearchRequest {
+            limit: sreq.offset.saturating_add(sreq.limit),
+            ..sreq.clone()
+        };
+
+        for slot in &self.volumes {
+            let vol = slot.lock().unwrap_or_else(|e| e.into_inner());
+            nodes += vol.live.node_count();
+            // Search inside the read lock: a rebuild renumbers nodes, so
+            // resolving ids outside it can name a different file. See
+            // `LiveIndex::search_rows`.
+            let r = vol
+                .live
+                .read(|s| self.engine.search_with(s, vol.content.as_ref(), &per_volume));
+            candidates += r.candidates;
+            warnings.extend(r.warnings);
+            merged.extend(r.results);
+        }
+
+        // The merge order.
+        //
+        // `SearchResult::score` is reciprocal-rank fusion and is explicitly only
+        // comparable inside one response, so it cannot order a merge. The native
+        // score can: it is `kind + name length + depth + hidden + age`, every
+        // term a property of the file. Two files with the same name therefore
+        // get the same score whichever disk they are on, which is what makes
+        // this merge produce the order one big index would have produced.
+        //
+        // Content-only hits have no native score and sort after every name
+        // match — a deliberate degradation, and the reason a content hit does
+        // not appear above a name match just because it came from volume zero.
+        merged.sort_by(|a, b| {
+            b.native_score
+                .cmp(&a.native_score)
+                .then_with(|| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+
+        let results: Vec<SearchResult> = merged
+            .into_iter()
+            .skip(sreq.offset)
+            .take(sreq.limit)
+            .collect();
+
+        let response = SearchResponse {
+            results,
+            mode: sreq.mode,
+            candidates,
+            took_ms: started.elapsed().as_secs_f64() * 1000.0,
+            warnings,
         };
         Reply::ok(response, nodes)
     }
@@ -262,6 +327,20 @@ pub fn serve(
     db: &Path,
     opts: ServeOptions,
 ) -> std::io::Result<()> {
+    serve_volumes(vec![Volume { live, content }], db, opts)
+}
+
+/// Serve one index per disk.
+///
+/// The socket lives in `db`, so every volume indexed under the same database is
+/// reachable at one endpoint and one connection answers for all of them. That
+/// is the whole point: the client asks "where is report.pdf" and does not know
+/// or care which disk it is on.
+pub fn serve_volumes(
+    volumes: Vec<Volume>,
+    db: &Path,
+    opts: ServeOptions,
+) -> std::io::Result<()> {
     let ep = endpoint(db);
 
     // Single instance, and the ordering matters: probe *before* unlinking, or
@@ -275,9 +354,8 @@ pub fn serve(
     }
 
     let ctx = Arc::new(Ctx {
-        live,
+        volumes: volumes.into_iter().map(Mutex::new).collect(),
         engine: Engine::detached(),
-        content: content.map(Mutex::new),
         started: Instant::now(),
         last_request: AtomicU64::new(0),
     });

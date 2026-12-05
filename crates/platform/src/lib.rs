@@ -26,6 +26,7 @@ pub mod windows;
 
 #[cfg(unix)]
 pub mod posix;
+pub mod volumes;
 
 pub use walk::{catch_up, stat_path, CatchUpReport, OwnedEntry};
 
@@ -141,6 +142,9 @@ pub struct ScanReport {
     pub files: u64,
     pub dirs: u64,
     pub errors: u64,
+    /// Directories that were indexed as entries but not descended into,
+    /// because another filesystem is grafted there.
+    pub mounts: u64,
     pub elapsed_ms: u128,
 }
 
