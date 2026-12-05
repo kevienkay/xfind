@@ -1,0 +1,519 @@
+//! A window over the daemon.
+//!
+//! The whole UI is three rows: a text field, a result list, a status bar. That
+//! is not a limitation of the framework — it is the shape of the product. A
+//! file search window that needs a toolbar has lost the argument with
+//! Everything before it starts.
+//!
+//! # Why the search runs on the UI thread
+//!
+//! An IPC round trip is 22 µs and the worst query (`a` on 500k nodes) is
+//! 3.9 ms. Blocking the frame for 3.9 ms costs one dropped frame; routing it
+//! through the background executor would cost a state machine, a generation
+//! counter to discard stale replies, and the bug where an old reply overwrites
+//! a new one. When a query can exceed a frame budget, that trade flips — see
+//! the note in `docs/ROADMAP.md` about cancellation.
+//!
+//! # Why the input is polled rather than observed
+//!
+//! `TextInput` is vendored (see `input.rs`) and has no change event. Comparing
+//! the string once per frame is one memcmp of a few dozen bytes, and it cannot
+//! miss an edit the way a missed callback can.
+
+mod input;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gpui::prelude::*;
+use gpui::{
+    div, px, rgb, size, App, Application, Bounds, Context, Entity, Focusable, KeyBinding,
+    SharedString, Window, WindowBounds, WindowOptions,
+};
+
+use fastfind_app::ipc::{Conn, Request};
+use fastfind_app::paths::{default_db, find_index_dir, has_native};
+use fastfind_app::{MatchedField, SearchMode, SearchResult};
+
+use input::TextInput;
+use input::{
+    Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
+    SelectRight, ShowCharacterPalette,
+};
+
+const ROW: f32 = 26.0;
+
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        // Same bindings as GPUI's own example: the platform's editing
+        // conventions are not ours to redesign.
+        cx.bind_keys([
+            KeyBinding::new("backspace", Backspace, None),
+            KeyBinding::new("delete", Delete, None),
+            KeyBinding::new("left", Left, None),
+            KeyBinding::new("right", Right, None),
+            KeyBinding::new("shift-left", SelectLeft, None),
+            KeyBinding::new("shift-right", SelectRight, None),
+            KeyBinding::new("cmd-a", SelectAll, None),
+            KeyBinding::new("cmd-v", Paste, None),
+            KeyBinding::new("cmd-c", Copy, None),
+            KeyBinding::new("cmd-x", Cut, None),
+            KeyBinding::new("home", Home, None),
+            KeyBinding::new("end", End, None),
+            KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
+        ]);
+
+        let (db, query) = parse_args();
+        // gpui 0.2.2 interprets `window_bounds` as device pixels on macOS:
+        // 760 gave a 380-point window on a 2x display. These are the physical
+        // dimensions for a 760x520 point window.
+        let bounds = Bounds::centered(None, size(px(1520.), px(1040.)), cx);
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(1120.), px(640.))),
+                    ..Default::default()
+                },
+                move |_, cx| cx.new(|cx| FastFind::new(db, query.clone(), cx)),
+            )
+            .expect("open window");
+
+        // The search field is the reason the window exists; typing must work
+        // before the first click.
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_input(window, cx);
+            })
+            .ok();
+        cx.activate(true);
+    });
+}
+
+fn parse_args() -> (PathBuf, String) {
+    let mut db = None;
+    let mut query = String::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--db" => {
+                if let Some(v) = args.next() {
+                    db = Some(PathBuf::from(v));
+                }
+            }
+            "--query" | "-q" => {
+                if let Some(v) = args.next() {
+                    query = v;
+                }
+            }
+            "-h" | "--help" => {
+                println!("fastfind-ui [--db DIR]");
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    (db.unwrap_or_else(default_db), query)
+}
+
+struct FastFind {
+    conn: Option<Conn>,
+    input: Entity<TextInput>,
+    results: Vec<SearchResult>,
+    selected: usize,
+    nodes: usize,
+    took_ms: f64,
+    mode: SearchMode,
+    /// One line shown when something is wrong, or a hint when nothing is.
+    notice: Option<String>,
+    last_query: String,
+}
+
+impl FastFind {
+    fn new(db: PathBuf, query: String, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| TextInput::new(cx).with_content(query.clone()));
+        let (conn, notice) = connect_or_spawn(&db);
+        let mut this = Self {
+            conn,
+            input,
+            results: Vec::new(),
+            selected: 0,
+            nodes: 0,
+            took_ms: 0.0,
+            mode: SearchMode::Filename,
+            notice,
+            last_query: String::new(),
+        };
+        this.search(cx);
+        this
+    }
+
+    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.input.read(cx).focus_handle(cx);
+        window.focus(&handle);
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).content().to_string();
+        // `Query::parse("")` produces an expression that matches nothing, so an
+        // empty box would clear the list anyway — just say so without the round
+        // trip. Everything shows every file here; we show a prompt, because 200
+        // arbitrary rows are not information.
+        if query.trim().is_empty() {
+            self.results.clear();
+            self.selected = 0;
+            self.took_ms = 0.0;
+            return;
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let req = Request {
+            query,
+            mode: self.mode,
+            limit: 200,
+            offset: 0,
+            filters: Vec::new(),
+            snippets: false,
+        };
+        match conn.send(&req) {
+            Ok(reply) if reply.ok => {
+                self.nodes = reply.nodes;
+                self.notice = None;
+                if let Some(resp) = reply.response {
+                    self.took_ms = resp.took_ms;
+                    self.results = resp.results;
+                    self.selected = 0;
+                    if let Some(w) = resp.warnings.first() {
+                        self.notice = Some(w.clone());
+                    }
+                }
+            }
+            Ok(reply) => self.notice = reply.error,
+            Err(e) => {
+                // The daemon went away: say so once, keep the last results on
+                // screen rather than blanking the window.
+                self.conn = None;
+                self.notice = Some(format!("daemon lost: {e}"));
+            }
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.results.is_empty() {
+            return;
+        }
+        let last = self.results.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, last as isize);
+        self.selected = next as usize;
+        cx.notify();
+    }
+
+    fn open_selected(&mut self) {
+        if let Some(r) = self.results.get(self.selected) {
+            open_path(&r.path);
+        }
+    }
+
+    fn set_mode(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.search(cx);
+        cx.notify();
+    }
+}
+
+impl Render for FastFind {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Poll for edits. See the module note for why this is not an event.
+        let now_query = self.input.read(cx).content().to_string();
+        if now_query != self.last_query {
+            self.last_query = now_query;
+            self.search(cx);
+        }
+
+        let can_fulltext = self.mode != SearchMode::Filename || self.notice.is_none();
+        let nodes = self.nodes;
+        let took = self.took_ms;
+        let mode = self.mode;
+        let count = self.results.len();
+        let selected = self.selected;
+        let notice = self.notice.clone();
+        let results = std::mem::take(&mut self.results);
+
+        let rows: Vec<_> = results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| row(i, r, i == selected))
+            .collect();
+
+        let body = div()
+            .id("results")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(rows)
+            .when(results.is_empty(), |d| {
+                d.child(div().p_4().text_sm().text_color(rgb(0x6b7280)).child(
+                    if self.last_query.is_empty() {
+                        "Type to search."
+                    } else {
+                        "No matches."
+                    },
+                ))
+            });
+
+        self.results = results;
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(0x111318))
+            .text_color(rgb(0xe6e8ec))
+            .font_family("PingFang SC")
+            .track_focus(&cx.focus_handle())
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "down" => this.move_selection(1, cx),
+                        "up" => this.move_selection(-1, cx),
+                        "enter" => this.open_selected(),
+                        "escape" => cx.quit(),
+                        "tab" => this.set_mode(
+                            match this.mode {
+                                SearchMode::Filename => SearchMode::Combined,
+                                _ => SearchMode::Filename,
+                            },
+                            cx,
+                        ),
+                        _ => {}
+                    }
+                }),
+            )
+            .child(
+                // Search bar.
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(0x232733))
+                    .child(div().text_color(rgb(0x6b7280)).child("⌕"))
+                    .child(div().flex_1().child(self.input.clone())),
+            )
+            .child(body)
+            .child(
+                // Status bar.
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(rgb(0x232733))
+                    .text_xs()
+                    .text_color(rgb(0x8b93a7))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .gap_3()
+                            .child(format!("{} of {}", count, num(nodes as u64)))
+                            .child(format!("{:.1} ms", took))
+                            .child(mode_label(mode, can_fulltext)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .justify_end()
+                            .gap_3()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .children(
+                                notice.map(|n| {
+                                    div().text_color(rgb(0xd97757)).child(truncate(&n, 48))
+                                }),
+                            )
+                            .child("↑↓ ⏎ · tab · esc"),
+                    ),
+            )
+    }
+}
+
+fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
+    let content_hit = r.matched.contains(&MatchedField::Content);
+    div()
+        .id(("row", index))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .h(px(ROW))
+        .px_4()
+        .text_sm()
+        .when(selected, |d| d.bg(rgb(0x1f2937)))
+        .hover(|d| d.bg(rgb(0x181d26)))
+        .child(
+            div()
+                .w(px(200.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(SharedString::from(r.name.clone())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(rgb(0x8b93a7))
+                .child(SharedString::from(r.path.clone())),
+        )
+        .when(content_hit, |d| {
+            d.child(div().text_xs().text_color(rgb(0x4ade80)).child("text"))
+        })
+        .child(
+            div()
+                .w(px(72.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_color(rgb(0x6b7280))
+                .child(match r.size {
+                    Some(v) if !r.is_dir => human_bytes(v),
+                    _ => String::new(),
+                }),
+        )
+}
+
+fn mode_label(mode: SearchMode, _fulltext_possible: bool) -> String {
+    match mode {
+        SearchMode::Filename => "filename".into(),
+        SearchMode::FullText => "fulltext".into(),
+        SearchMode::Combined => "combined".into(),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn human_bytes(v: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut f = v as f64;
+    let mut i = 0;
+    while f >= 1024.0 && i + 1 < UNITS.len() {
+        f /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{v} B")
+    } else {
+        format!("{f:.1} {}", UNITS[i])
+    }
+}
+
+fn num(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn open_path(path: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Connect to a running daemon, or start one from the index on disk.
+///
+/// A UI that says "start the daemon first" is a UI that most people never get
+/// past. The daemon outlives this window on purpose: quitting the window and
+/// reopening it is then instant.
+fn connect_or_spawn(db: &Path) -> (Option<Conn>, Option<String>) {
+    let dir = find_index_dir(db, None);
+    if let Ok(c) = Conn::open(&dir) {
+        return (Some(c), None);
+    }
+    if !has_native(&dir) {
+        return (
+            None,
+            Some(format!(
+                "no index in {} — run: fastfind index <path> --db {}",
+                db.display(),
+                db.display()
+            )),
+        );
+    }
+    let snap_path = dir.join("native-index").join("snapshot.bin");
+    let root = fastfind_core::snapshot::load(&snap_path)
+        .ok()
+        .and_then(|s| {
+            s.root_path()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        });
+    let Some(root) = root else {
+        return (None, Some("the index has no recorded root".into()));
+    };
+
+    let bin = std::env::current_exe().ok().and_then(|e| {
+        e.parent().map(|d| {
+            d.join(if cfg!(windows) {
+                "fastfind.exe"
+            } else {
+                "fastfind"
+            })
+        })
+    });
+    let Some(bin) = bin.filter(|b| b.exists()) else {
+        return (
+            None,
+            Some("cannot find the `fastfind` binary next to this app".into()),
+        );
+    };
+    let spawned = Command::new(&bin)
+        .arg("serve")
+        .arg(&root)
+        .arg("--db")
+        .arg(db)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(e) = spawned {
+        return (None, Some(format!("cannot start {}: {e}", bin.display())));
+    }
+
+    // Startup is a full load plus catch-up; 5 s is generous for 500k nodes and
+    // bounded so a wedged binary does not hang the window.
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Ok(c) = Conn::open(&dir) {
+            return (Some(c), None);
+        }
+    }
+    (None, Some("the daemon did not start in time".into()))
+}

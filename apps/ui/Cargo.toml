@@ -1,0 +1,13 @@
+[package]
+name = "fastfind-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FastFind desktop window: a search box over the daemon"
+
+[dependencies]
+gpui = "0.2"
+fastfind-app = { workspace = true }
+fastfind-core = { workspace = true }
+# `input.rs` is vendored from gpui's own example, which segments by grapheme.
+unicode-segmentation = "1"

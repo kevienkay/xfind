@@ -32,6 +32,7 @@
 //! ```
 
 pub mod ipc;
+pub mod paths;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -4,7 +4,7 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 6 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、CLI 可用，UI 未开始。
+**Phase 7 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口，全链路可用。
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
@@ -14,7 +14,8 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE4.md`](docs/PHASE4.md) — 宽查询：`a` 11.8 ms → 3.8 ms，`path:node_modules` 1.71 ms → 405 µs（并且推翻了"需要上界剪枝"这个判断）
 - [`docs/PHASE5.md`](docs/PHASE5.md) — 全文：Tantivy + CJK bigram，3,000 文件 445 ms / 9.1 MB，查询 ~300 µs；三个静默 bug
 - [`docs/PHASE6.md`](docs/PHASE6.md) — 常驻服务：`chrome` 17 ms → **22 µs**（加载 16.8 ms vs 搜索 0.06 ms），`a` 3.87 ms
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — 下一步：UI 的选型取舍与验收标准
+- [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — 方向与取舍
 
 ```
 Windows  → NTFS MFT + USN Journal（Everything 级）
@@ -44,6 +45,10 @@ cargo build --release
 
 # 活索引：边监听边查询，文件一变就能搜到
 ./target/release/fastfind watch ~/Documents
+
+# 窗口（GPUI）：自动连上 daemon，连不上就自己起一个
+cargo build -p fastfind-ui --release
+./target/release/fastfind-ui --db ~/.fastfind --query 报告
 > chrome
 > :quit
 ```
@@ -87,12 +92,13 @@ a b   a | b   !a   (a|b) c
 | `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历与 mtime 探测、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW）、统一的 `FilesystemIndexer` 接口 |
 | `crates/content` | Tantivy 全文索引、CJK bigram 分词、文本提取与过滤、内容状态表 |
 | `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析 |
-| `apps/cli` | `fastfind index\|content\|search\|catchup\|stats\|bench\|verify\|watch` |
+| `apps/cli` | `fastfind index\|content\|search\|serve\|catchup\|stats\|bench\|verify\|watch` |
+| `apps/ui` | GPUI 窗口：搜索框、结果列表、键盘导航（`input.rs` 从 gpui 示例 vendored） |
 
 ## 验证
 
 ```bash
-cargo test                                    # 124 tests
+cargo test --workspace --exclude fastfind-ui  # 123 tests（UI 需 Metal 工具链，见 PHASE7）
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 

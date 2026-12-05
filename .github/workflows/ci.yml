@@ -50,11 +50,15 @@ jobs:
 
       # The Windows job is the important one: it compiles the NTFS backend and
       # runs the USN_RECORD parser tests, which cannot execute on macOS/Linux.
+      # `fastfind-ui` is excluded: GPUI compiles Metal shaders on macOS and
+      # needs a Vulkan/X11 stack on Linux, neither of which a stock runner has.
+      # The engine and the daemon — everything the tests actually cover — build
+      # everywhere. The UI is verified locally; see docs/PHASE7.md.
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --workspace --exclude fastfind-ui --all-targets
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --workspace --exclude fastfind-ui
 
       - name: End-to-end index / search / verify / bench
         shell: bash

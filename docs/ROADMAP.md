@@ -36,9 +36,11 @@ load = 16.8 ms      search = 0.06 ms
 
 **验收**：`search` 走 socket 时 P50 < 1 ms（含 IPC 往返）；kill -9 daemon 后下一次 `search` 仍能返回正确结果（回落生效）；daemon 启动时 catchup 完成前不接受查询（返回 `warming up` 而不是空结果）。
 
-### B. 桌面 UI
+### B. 桌面 UI — **已完成（GPUI），见 [`PHASE7.md`](PHASE7.md)**
 
 **证据**：没有 UI 就没有用户。这是唯一一条不来自测量的结论，也是最贵的一条。
+
+**结果**：GPUI 窗口，搜索框 + 结果列表 + 键盘导航，自动连接/拉起 daemon。代价：Metal 工具链 838 MB、vendored 653 行文本输入。未做全局热键、虚拟化、多卷、CI 覆盖。
 
 **技术选型的真实取舍**（方案文档写的是 Tauri 2 + Svelte，值得重新评估）：
 
@@ -83,7 +85,7 @@ A (daemon) ✓  ──→  B (UI, egui)  ──→  C (重复/大文件)
 ```
 
 - **A 已完成**，IPC 契约稳定（`ipc::Conn` 可被 UI 直接复用）。
-- **B 现在可以开始**：一个 egui 窗口 + 一个 `Conn` + 一个列表，就是完整的第一版。
+- **B 已完成**（GPUI，不是 egui —— 见 `PHASE7.md` §1 的取舍表）。
 - **C 可以和 B 并行**，它只碰 `crates/app` 和 CLI，不碰 UI。
 
 如果只想做一件事、且不打算做 UI：做 C。它是唯一能独立交付用户价值（Pro 功能）的方向。

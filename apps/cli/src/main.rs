@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastfind_app::ipc;
+use fastfind_app::paths::{content_dir, default_db, find_index_dir, native_dir, volume_dir};
 use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest, SearchResponse};
 use fastfind_content::extract::ExtractConfig;
 use fastfind_content::ContentEngine;
@@ -1963,20 +1964,6 @@ fn fnv32(b: &[u8]) -> u32 {
 /// corrupt content index must never force a native rebuild. Older builds wrote
 /// `snapshot.bin` / `checkpoint.bin` directly in the volume directory; the
 /// first call moves them in, so an existing index keeps working.
-fn native_dir(dir: &Path) -> PathBuf {
-    let nd = dir.join("native-index");
-    if !nd.exists() {
-        let _ = std::fs::create_dir_all(&nd);
-        for f in ["snapshot.bin", "checkpoint.bin"] {
-            let old = dir.join(f);
-            if old.exists() {
-                let _ = std::fs::rename(&old, nd.join(f));
-            }
-        }
-    }
-    nd
-}
-
 /// Directories that are never worth extracting text from: version control
 /// internals, build output and dependency caches. They hold orders of magnitude
 /// more files than the user's own documents, and almost none of them are text
@@ -1994,73 +1981,6 @@ fn is_noise_dir(name: &[u8]) -> bool {
         b"dist",
     ];
     NOISE.iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
-/// Directory holding the Tantivy content index for one volume.
-fn content_dir(dir: &Path) -> PathBuf {
-    dir.join("content-index")
-}
-
-fn default_db() -> PathBuf {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".fastfind")
-}
-
-fn slug(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut out = String::with_capacity(64);
-    let mut last_sep = false;
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-            last_sep = false;
-        } else if !last_sep {
-            out.push('_');
-            last_sep = true;
-        }
-        if out.len() >= 64 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('_').to_string();
-    if trimmed.is_empty() {
-        "root".to_string()
-    } else {
-        trimmed
-    }
-}
-
-fn volume_dir(db: &Path, root: &Path) -> PathBuf {
-    db.join(slug(root))
-}
-
-/// With one index on disk, use it. With several, prefer `--volume`, else the
-/// most recently built one.
-fn find_index_dir(db: &Path, volume: Option<&str>) -> PathBuf {
-    if let Some(v) = volume {
-        return db.join(slug(Path::new(v)));
-    }
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    if let Ok(rd) = std::fs::read_dir(db) {
-        for ent in rd.flatten() {
-            // New layout first, then the pre-split one, so an existing index is
-            // found and migrated instead of being reported as missing.
-            let mut p = ent.path().join("native-index").join("snapshot.bin");
-            if !p.exists() {
-                p = ent.path().join("snapshot.bin");
-            }
-            if let Ok(md) = std::fs::metadata(&p) {
-                if let Ok(modified) = md.modified() {
-                    if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
-                        best = Some((modified, ent.path()));
-                    }
-                }
-            }
-        }
-    }
-    best.map(|(_, p)| p).unwrap_or_else(|| db.to_path_buf())
 }
 
 fn num(n: u64) -> String {
