@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size, white, App, Bounds,
+    actions, div, fill, hsla, point, prelude::*, px, relative, rgba, size, App, Bounds,
     ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
@@ -297,10 +297,25 @@ impl TextInput {
         self
     }
 
+    /// Replace the whole value and put the caret at the end.
+    #[allow(dead_code)]
     pub fn set_content(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         let end = self.content.len();
         self.selected_range = end..end;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    /// Select everything, so the next keystroke replaces the old value.
+    ///
+    /// `SelectAll` is an action and needs the input to already hold focus and a
+    /// key event to dispatch through; the hotkey handler has neither, so it
+    /// calls this directly.
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        let end = self.content.len();
+        self.selected_range = 0..end;
+        self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
     }

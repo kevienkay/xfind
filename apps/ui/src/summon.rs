@@ -1,0 +1,112 @@
+//! Summoning and dismissing the window.
+//!
+//! A search window is not a document window: it is called for, used for four
+//! seconds, and dismissed. Closing it would throw away the query and the
+//! selection; minimizing it leaves a Dock tile that keeps saying "still here".
+//!
+//! # Why the window and not the app
+//!
+//! `-[NSApplication hide:]` is the obvious call, and it does not work here: it
+//! queues the request behind the app's event processing, and GPUI keeps the
+//! run loop busy, so `isHidden` was still `false` a full second after the call
+//! and the window stayed on screen. `orderOut:` on the window itself takes
+//! effect immediately, which is what a hotkey needs — the window must be gone
+//! before the next frame.
+//!
+//! # Why the title
+//!
+//! GPUI 0.2 exposes no native window handle, so the window is found by title
+//! in `NSApp.windows`. That means the title is load-bearing: [`TITLE`] is set
+//! once at startup and must not be changed. The window draws no titlebar, so
+//! the string is never seen.
+
+/// The window's title, used as its identity in AppKit. Set once in `main`.
+pub const TITLE: &str = "fastFind";
+
+/// Whether the window is currently off screen.
+pub fn is_hidden() -> bool {
+    imp::is_hidden()
+}
+
+/// Take the window off screen. The process, the daemon connection, the query
+/// and the selection all survive.
+pub fn hide(window: &mut gpui::Window) {
+    imp::hide(window)
+}
+
+/// Put the window back and give it focus.
+pub fn show(window: &mut gpui::Window) {
+    imp::show(window)
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    use super::TITLE;
+
+    fn app() -> objc2::rc::Retained<NSApplication> {
+        // Every caller runs inside a GPUI window callback, which is the main
+        // thread. A missing marker is a caller bug, not a runtime condition.
+        let mtm = MainThreadMarker::new().expect("AppKit calls must be on the main thread");
+        NSApplication::sharedApplication(mtm)
+    }
+
+    /// Runs `f` for the window whose title is [`TITLE`].
+    fn with_window<R>(f: impl FnOnce(&objc2_app_kit::NSWindow) -> R) -> Option<R> {
+        let app = app();
+        let windows = app.windows();
+        for window in windows.iter() {
+            if window.title().to_string() == TITLE {
+                return Some(f(&window));
+            }
+        }
+        None
+    }
+
+    pub fn is_hidden() -> bool {
+        // A missing window counts as hidden: the hotkey's job is then to bring
+        // it back, which is the only useful thing it could do.
+        !with_window(|w| w.isVisible()).unwrap_or(false)
+    }
+
+    pub fn hide(_window: &mut gpui::Window) {
+        with_window(|w| w.orderOut(None));
+    }
+
+    #[allow(deprecated)]
+    pub fn show(_window: &mut gpui::Window) {
+        with_window(|w| w.makeKeyAndOrderFront(None));
+        // `makeKeyAndOrderFront:` orders the window but does not activate the
+        // app; without this the window appears behind whatever had focus.
+        app().activateIgnoringOtherApps(true);
+    }
+}
+
+/// Windows and X11 fallback.
+///
+/// GPUI 0.2 exposes no way to hide a window on these platforms, and `activate`
+/// does not undo a minimize, so the toggle degrades to minimize-and-activate.
+/// The state is kept locally because there is nothing to ask. `docs/ROADMAP.md`
+/// tracks the real implementation.
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_hidden() -> bool {
+        HIDDEN.load(Ordering::Relaxed)
+    }
+
+    pub fn hide(window: &mut gpui::Window) {
+        HIDDEN.store(true, Ordering::Relaxed);
+        window.minimize_window();
+    }
+
+    pub fn show(window: &mut gpui::Window) {
+        HIDDEN.store(false, Ordering::Relaxed);
+        window.activate_window();
+    }
+}

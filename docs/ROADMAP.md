@@ -2,6 +2,8 @@
 
 写于 Phase 5 之后（提交 `7a915a9`）。本文不是功能清单，而是**按证据排序的取舍**：每一条都先给测量，再给结论，最后给可验证的验收标准。
 
+> 状态更新到 Phase 8：A（daemon）、B（UI）、D（全局热键）已完成，见 [`PHASE6.md`](PHASE6.md) / [`PHASE7.md`](PHASE7.md) / [`PHASE8.md`](PHASE8.md)。下面 §0 的「产品为零」是写作时的状态，保留原样是因为它解释了为什么先做 daemon。
+
 ## 0. 现状：引擎完整，产品为零
 
 四个 crate、115 项测试、两个引擎都通了。但所有数字都是在 CLI 上测的，而 CLI 每次调用都从磁盘加载快照：
@@ -36,11 +38,11 @@ load = 16.8 ms      search = 0.06 ms
 
 **验收**：`search` 走 socket 时 P50 < 1 ms（含 IPC 往返）；kill -9 daemon 后下一次 `search` 仍能返回正确结果（回落生效）；daemon 启动时 catchup 完成前不接受查询（返回 `warming up` 而不是空结果）。
 
-### B. 桌面 UI — **已完成（GPUI），见 [`PHASE7.md`](PHASE7.md)**
+### B. 桌面 UI — **已完成（GPUI），见 [`PHASE7.md`](PHASE7.md) / [`PHASE8.md`](PHASE8.md)**
 
 **证据**：没有 UI 就没有用户。这是唯一一条不来自测量的结论，也是最贵的一条。
 
-**结果**：GPUI 窗口，搜索框 + 结果列表 + 键盘导航，自动连接/拉起 daemon。代价：Metal 工具链 838 MB、vendored 653 行文本输入。未做全局热键、虚拟化、多卷、CI 覆盖。
+**结果**：GPUI 窗口，搜索框 + 结果列表 + 键盘导航，自动连接/拉起 daemon。代价：Metal 工具链 838 MB、vendored 653 行文本输入。全局热键已完成（Phase 8，⌘⇧Space，Carbon，无需辅助功能权限）；未做虚拟化、多卷、CI 覆盖。
 
 **技术选型的真实取舍**（方案文档写的是 Tauri 2 + Svelte，值得重新评估）：
 
@@ -79,13 +81,14 @@ files in such groups:     885   (27%)
 ## 2. 建议顺序
 
 ```
-A (daemon) ✓  ──→  B (UI, egui)  ──→  C (重复/大文件)
-                        │                    ↑
-                        └───── 可并行 ───────┘
+A (daemon) ✓  ──→  B (UI, GPUI) ✓  ──→  D (热键) ✓  ──→  C (重复/大文件)
+                            │                                ↑
+                            └────────── 可并行 ──────────────┘
 ```
 
 - **A 已完成**，IPC 契约稳定（`ipc::Conn` 可被 UI 直接复用）。
 - **B 已完成**（GPUI，不是 egui —— 见 `PHASE7.md` §1 的取舍表）。
+- **D 已完成**（`PHASE8.md`）：⌘⇧Space 唤出/隐藏，Carbon 注册不需要权限。
 - **C 可以和 B 并行**，它只碰 `crates/app` 和 CLI，不碰 UI。
 
 如果只想做一件事、且不打算做 UI：做 C。它是唯一能独立交付用户价值（Pro 功能）的方向。
@@ -101,6 +104,8 @@ A (daemon) ✓  ──→  B (UI, egui)  ──→  C (重复/大文件)
 | Windows `size`/`modified` | 有人在 Windows 上抱怨排序不准 | 中（要裸读 `$MFT`） |
 | 10M 落盘改追加日志 | 真的有人索引 1000 万文件 | 大 |
 | P1 提取器（PDF/Office） | 用户问"为什么搜不到 PDF 里的字" | 中（每格式一个 crate） |
+| gpui-kit / 组件库 | 上游修掉 `trim_prefix_suffix` | 大（要迁移到 `gpui-pre 0.3`，等于重写 UI） |
+| Windows/Linux 真隐藏窗口 | 有人在这两个平台上用热键 | 中（GPUI 0.2 无 API，要么等上游要么直接动 `ShowWindow`/X11） |
 
 ## 4. 明确不做
 

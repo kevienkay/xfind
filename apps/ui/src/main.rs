@@ -19,8 +19,17 @@
 //! `TextInput` is vendored (see `input.rs`) and has no change event. Comparing
 //! the string once per frame is one memcmp of a few dozen bytes, and it cannot
 //! miss an edit the way a missed callback can.
+//!
+//! # Why the window is summoned rather than launched
+//!
+//! A file search is a reflex, not a task: the window should appear where the
+//! eyes already are, take a query, and get out of the way. That means a
+//! system-wide hotkey (see `hotkey.rs`) and a hide that is not a quit (see
+//! `summon.rs`). Esc dismisses; ⌘Q quits.
 
+mod hotkey;
 mod input;
+mod summon;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,6 +44,7 @@ use fastfind_app::ipc::{Conn, Request};
 use fastfind_app::paths::{default_db, find_index_dir, has_native};
 use fastfind_app::{MatchedField, SearchMode, SearchResult};
 
+use hotkey::Hotkey;
 use input::TextInput;
 use input::{
     Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
@@ -63,7 +73,17 @@ fn main() {
             KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
         ]);
 
-        let (db, query) = parse_args();
+        let (db, query, hotkey_spec) = parse_args();
+
+        // Registered before the window exists: if the key is taken (another
+        // instance, another launcher) the window still opens, and the status
+        // bar carries the reason instead of the app failing to start.
+        let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(e)),
+        };
+        let hotkey_label = hotkey.as_ref().map(|h| h.label());
+
         // gpui 0.2.2 interprets `window_bounds` as device pixels on macOS:
         // 760 gave a 380-point window on a 2x display. These are the physical
         // dimensions for a 760x520 point window.
@@ -75,24 +95,57 @@ fn main() {
                     window_min_size: Some(size(px(1120.), px(640.))),
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|cx| FastFind::new(db, query.clone(), cx)),
+                move |_, cx| {
+                    cx.new(|cx| FastFind::new(db, query.clone(), hotkey_label, hotkey_error, cx))
+                },
             )
             .expect("open window");
 
         // The search field is the reason the window exists; typing must work
-        // before the first click.
+        // before the first click. The title is not decoration: `summon.rs` uses
+        // it to find the window in AppKit.
         window
             .update(cx, |view, window, cx| {
+                window.set_window_title(summon::TITLE);
+                // The close button dismisses, it does not end the app. A
+                // launcher whose red button kills the process behind the
+                // hotkey is a launcher you have to restart to use again.
+                window.on_window_should_close(cx, |window, _cx| {
+                    summon::hide(window);
+                    false
+                });
                 view.focus_input(window, cx);
             })
             .ok();
+
+        // One foreground task owns the hotkey for the life of the app. It
+        // awaits a channel the listener thread feeds, so it costs nothing
+        // while the window is hidden.
+        if let Some(hotkey) = hotkey {
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                loop {
+                    hotkey.next_press().await;
+                    // A closed window ends the loop; `Err` means the app is
+                    // going away, not that this press was lost.
+                    if window
+                        .update(cx, |view, window, cx| view.toggle(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         cx.activate(true);
     });
 }
 
-fn parse_args() -> (PathBuf, String) {
+fn parse_args() -> (PathBuf, String, String) {
     let mut db = None;
     let mut query = String::new();
+    let mut hotkey = hotkey::default_spec().to_string();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -106,14 +159,23 @@ fn parse_args() -> (PathBuf, String) {
                     query = v;
                 }
             }
+            "--hotkey" => {
+                if let Some(v) = args.next() {
+                    hotkey = v;
+                }
+            }
             "-h" | "--help" => {
-                println!("fastfind-ui [--db DIR]");
+                println!(
+                    "fastfind-ui [--db DIR] [--query TEXT] [--hotkey SPEC]\n\n\
+                     --hotkey   system-wide key, e.g. cmd+shift+space (default: {})",
+                    hotkey::default_spec()
+                );
                 std::process::exit(0);
             }
             _ => {}
         }
     }
-    (db.unwrap_or_else(default_db), query)
+    (db.unwrap_or_else(default_db), query, hotkey)
 }
 
 struct FastFind {
@@ -127,10 +189,18 @@ struct FastFind {
     /// One line shown when something is wrong, or a hint when nothing is.
     notice: Option<String>,
     last_query: String,
+    /// The summoning key as the user reads it, when it registered.
+    hotkey: Option<String>,
 }
 
 impl FastFind {
-    fn new(db: PathBuf, query: String, cx: &mut Context<Self>) -> Self {
+    fn new(
+        db: PathBuf,
+        query: String,
+        hotkey: Option<String>,
+        startup_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| TextInput::new(cx).with_content(query.clone()));
         let (conn, notice) = connect_or_spawn(&db);
         let mut this = Self {
@@ -141,11 +211,30 @@ impl FastFind {
             nodes: 0,
             took_ms: 0.0,
             mode: SearchMode::Filename,
-            notice,
+            notice: startup_notice.or(notice),
             last_query: String::new(),
+            hotkey,
         };
         this.search(cx);
         this
+    }
+
+    /// The hotkey's whole purpose: one key, either here or gone.
+    ///
+    /// Coming back keeps the query and the selection — a launcher that forgets
+    /// what you typed the moment you look away cannot be used to continue a
+    /// search. The text is selected so the first keystroke replaces it, which
+    /// is the behaviour of every other launcher.
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if summon::is_hidden() {
+            summon::show(window);
+            window.activate_window();
+            self.focus_input(window, cx);
+            self.input.update(cx, |input, cx| input.select_all_text(cx));
+            cx.notify();
+        } else {
+            summon::hide(window);
+        }
     }
 
     fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -238,6 +327,7 @@ impl Render for FastFind {
         let count = self.results.len();
         let selected = self.selected;
         let notice = self.notice.clone();
+        let hotkey = self.hotkey.clone();
         let results = std::mem::take(&mut self.results);
 
         let rows: Vec<_> = results
@@ -275,24 +365,25 @@ impl Render for FastFind {
             .text_color(rgb(0xe6e8ec))
             .font_family("PingFang SC")
             .track_focus(&cx.focus_handle())
-            .on_key_down(
-                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "down" => this.move_selection(1, cx),
-                        "up" => this.move_selection(-1, cx),
-                        "enter" => this.open_selected(),
-                        "escape" => cx.quit(),
-                        "tab" => this.set_mode(
-                            match this.mode {
-                                SearchMode::Filename => SearchMode::Combined,
-                                _ => SearchMode::Filename,
-                            },
-                            cx,
-                        ),
-                        _ => {}
-                    }
-                }),
-            )
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "down" => this.move_selection(1, cx),
+                    "up" => this.move_selection(-1, cx),
+                    "enter" => this.open_selected(),
+                    // Esc dismisses the window, it does not end the app.
+                    // ⌘Q is still there for that, and the daemon outlives
+                    // both.
+                    "escape" => summon::hide(window),
+                    "tab" => this.set_mode(
+                        match this.mode {
+                            SearchMode::Filename => SearchMode::Combined,
+                            _ => SearchMode::Filename,
+                        },
+                        cx,
+                    ),
+                    _ => {}
+                }
+            }))
             .child(
                 // Search bar.
                 div()
@@ -345,6 +436,11 @@ impl Render for FastFind {
                                     div().text_color(rgb(0xd97757)).child(truncate(&n, 48))
                                 }),
                             )
+                            .children(hotkey.map(|k| {
+                                div()
+                                    .text_color(rgb(0x5f6a7d))
+                                    .child(format!("{k} to summon"))
+                            }))
                             .child("↑↓ ⏎ · tab · esc"),
                     ),
             )

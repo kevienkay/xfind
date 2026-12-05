@@ -85,11 +85,11 @@ tab                      切换 filename / combined
 esc                      退出
 ```
 
-没有全局热键、没有托盘、没有多窗口。这三样都需要平台特定的 API（`RegisterEventHotKey`、`NSStatusItem`），属于下一步。
+没有全局热键、没有托盘、没有多窗口。这三样都需要平台特定的 API（`RegisterEventHotKey`、`NSStatusItem`），属于下一步。（热键已在 Phase 8 补上，见 [`PHASE8.md`](PHASE8.md)。）
 
 ## 5. 未做
 
-- **全局热键**。需要 `RegisterEventHotKey`（macOS）/ `RegisterHotKey`（Windows）。「按热键立刻出现」是这个产品的核心体验，也是 GPUI 相对 Tauri 的唯一硬优势 —— 没做，优势就还没兑现。
+- **全局热键**。需要 `RegisterEventHotKey`（macOS）/ `RegisterHotKey`（Windows）。「按热键立刻出现」是这个产品的核心体验，也是 GPUI 相对 Tauri 的唯一硬优势 —— 没做，优势就还没兑现。（Phase 8 已完成。）
 - **结果虚拟化**。`limit 200` 一次全渲染。200 行没问题，`limit 10000` 会卡。GPUI 有 `uniform_list`，需要时再换。
 - **多卷**。一个 daemon 一个卷，UI 只连最新的那个。
 - **CI**。GPUI 在 ubuntu runner 上需要 Vulkan/X11 开发包，在 macOS runner 上需要 Metal 工具链，两者都没有。CI 里 `--exclude fastfind-ui`，UI 只在本地验证。这是已知的空白，不是「通过」。

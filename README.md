@@ -4,7 +4,7 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 7 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口，全链路可用。
+**Phase 8 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口、全局热键唤出，全链路可用。
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
@@ -15,6 +15,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE5.md`](docs/PHASE5.md) — 全文：Tantivy + CJK bigram，3,000 文件 445 ms / 9.1 MB，查询 ~300 µs；三个静默 bug
 - [`docs/PHASE6.md`](docs/PHASE6.md) — 常驻服务：`chrome` 17 ms → **22 µs**（加载 16.8 ms vs 搜索 0.06 ms），`a` 3.87 ms
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
+- [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — 方向与取舍
 
 ```
@@ -49,6 +50,9 @@ cargo build --release
 # 窗口（GPUI）：自动连上 daemon，连不上就自己起一个
 cargo build -p fastfind-ui --release
 ./target/release/fastfind-ui --db ~/.fastfind --query 报告
+
+# 全局热键：⌘⇧Space 唤出/隐藏（macOS；Windows/Linux 用 Ctrl+Shift+Space）
+./target/release/fastfind-ui --db ~/.fastfind --hotkey cmd+shift+space
 > chrome
 > :quit
 ```

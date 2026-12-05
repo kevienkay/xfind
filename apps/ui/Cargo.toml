@@ -11,3 +11,19 @@ fastfind-app = { workspace = true }
 fastfind-core = { workspace = true }
 # `input.rs` is vendored from gpui's own example, which segments by grapheme.
 unicode-segmentation = "1"
+# System-wide hotkey: Carbon on macOS, RegisterHotKey on Windows, X11 on Linux.
+# Carbon's registration does not require Accessibility permission, which is why
+# this is not a CGEventTap.
+global-hotkey = "0.11"
+# The hotkey listener runs on its own thread; this is how it hands an event
+# back to the UI thread without the UI thread polling.
+async-channel = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# GPUI 0.2 has no `Window::hide`, so the toggle goes through AppKit directly.
+# Same versions GPUI itself already links, so this adds no new build units.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSRunningApplication",
+] }
