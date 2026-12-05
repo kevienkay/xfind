@@ -41,11 +41,12 @@ use std::rc::Rc;
 
 use gpui_kit::assets::Assets;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::{Icon, IconName, Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, rgb, size, uniform_list, App, Bounds, Context, Entity, KeyBinding, ScrollStrategy,
-    SharedString, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    div, px, rgb, size, uniform_list, App, Bounds, ClipboardItem, Context, Entity, KeyBinding,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 
 use fastfind_app::ipc::{Conn, Request};
@@ -69,6 +70,47 @@ gpui_kit::actions!(
     fastfind,
     [MoveUp, MoveDown, OpenSelected, Dismiss, ToggleMode]
 );
+
+// The row menu's items carry the path they act on.
+//
+// The alternative — remembering "which row was right-clicked" in the view and
+// reading it when a unit action arrives — is one shared mutable field for an
+// operation that is inherently about one row, and it goes wrong the moment two
+// menus are open or a re-render moves the selection. An action that names its
+// own target cannot be pointed at the wrong file.
+//
+// They are dispatched from the row's own dispatch node (`ContextMenuExt` sets
+// the menu's action context to the trigger), so the root element's `on_action`
+// sees them exactly as it sees the keyboard actions.
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct OpenFile {
+    path: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct RevealInFinder {
+    path: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct OpenInTerminal {
+    path: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct CopyPath {
+    text: SharedString,
+}
+
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct CopyName {
+    text: SharedString,
+}
 
 fn main() {
     let (db, query, hotkey_spec) = parse_args();
@@ -589,12 +631,25 @@ impl Render for FastFind {
         .on_action(cx.listener(|this, _: &OpenSelected, _window, _cx| this.open_selected()))
         .on_action(cx.listener(|_this, _: &Dismiss, window, _cx| summon::hide(window)))
         .on_action(cx.listener(|this, _: &ToggleMode, _window, cx| this.toggle_mode(cx)))
+        // The row menu. Each action names its own target, so there is no
+        // "which row was clicked" state to get out of step with the list.
+        .on_action(cx.listener(|_this, a: &OpenFile, _window, _cx| open_path(&a.path)))
+        .on_action(cx.listener(|_this, a: &RevealInFinder, _window, _cx| reveal_path(&a.path)))
+        .on_action(cx.listener(|_this, a: &OpenInTerminal, _window, _cx| open_in_terminal(&a.path)))
+        .on_action(cx.listener(|_this, a: &CopyPath, _window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(a.text.to_string()));
+        }))
+        .on_action(cx.listener(|_this, a: &CopyName, _window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(a.text.to_string()));
+        }))
     }
 }
 
 fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
     let content_hit = r.matched.contains(&MatchedField::Content);
     let path = SharedString::from(r.path.clone());
+    let menu_path = SharedString::from(r.path.clone());
+    let menu_name = SharedString::from(r.name.clone());
     div()
         .id(("row", index))
         .flex()
@@ -612,6 +667,9 @@ fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
         .when(selected, |d| d.bg(rgb(0x1f2937)))
         .hover(|d| d.bg(rgb(0x181d26)))
         .on_click(move |_, _window, _cx| open_path(&path))
+        .context_menu(move |menu, _window, _cx| {
+            row_menu(menu, menu_path.clone(), menu_name.clone())
+        })
         .child(
             // `min_w_0` is what makes the fixed width hold: a flex item's
             // default `min-width: auto` is the min-content width of its text,
@@ -704,6 +762,77 @@ fn open_path(path: &str) {
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
+/// Show the file in the file manager, selected.
+///
+/// This is the "jump to the folder it lives in" that a result list owes the
+/// user: the row tells you a name, and the next question is always *where*.
+/// Opening the parent folder is not the same thing — it loses which of the
+/// forty files there you meant.
+fn reveal_path(path: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer")
+        .arg(format!("/select,{path}"))
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // No portable "select this file"; the containing folder is the closest
+        // honest answer.
+        let dir = Path::new(path).parent().unwrap_or(Path::new(path));
+        let _ = Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+/// Open a terminal at the file's directory.
+fn open_in_terminal(path: &str) {
+    let p = Path::new(path);
+    // A file's "terminal here" is its directory; a directory's is itself.
+    let dir = if p.is_dir() {
+        p
+    } else {
+        p.parent().unwrap_or(p)
+    };
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open")
+        .arg("-a")
+        .arg("Terminal")
+        .arg(dir)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd")
+        .arg("/c")
+        .arg("start")
+        .arg("cmd")
+        .arg("/k")
+        .arg("cd")
+        .arg("/d")
+        .arg(dir)
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("x-terminal-emulator").arg(dir).spawn();
+}
+
+/// The right-click menu for one row.
+///
+/// Built per row rather than once, because every item carries that row's path.
+/// The order is the order of the questions a person asks: *open it*, *where is
+/// it*, *put its name somewhere*.
+fn row_menu(menu: PopupMenu, path: SharedString, name: SharedString) -> PopupMenu {
+    menu.menu("Open", Box::new(OpenFile { path: path.clone() }))
+        .menu(
+            "Reveal in Finder",
+            Box::new(RevealInFinder { path: path.clone() }),
+        )
+        .menu(
+            "Open in Terminal",
+            Box::new(OpenInTerminal { path: path.clone() }),
+        )
+        .separator()
+        .menu("Copy Path", Box::new(CopyPath { text: path }))
+        .menu("Copy Name", Box::new(CopyName { text: name }))
+}
+
 /// Connect to a running daemon, or start one from the index on disk.
 ///
 /// A UI that says "start the daemon first" is a UI that most people never get
@@ -771,4 +900,141 @@ fn connect_or_spawn(db: &Path) -> (Option<Conn>, Option<String>) {
         }
     }
     (None, Some("the daemon did not start in time".into()))
+}
+
+#[cfg(test)]
+mod menu {
+    use super::*;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{point, Modifiers, MouseButton};
+    use std::cell::RefCell;
+
+    /// A row, and a record of what its menu asked for.
+    ///
+    /// The three shell commands are one-liners around `Command::new`; the part
+    /// that can break silently is whether a right click opens the menu at all,
+    /// and whether the item that fires names the row it was opened on. So the
+    /// handlers here record instead of launching — a test that opens Finder
+    /// would be a worse bug than the one this is looking for.
+    struct Harness {
+        seen: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(row(0, &fixture(), false))
+                .on_action(cx.listener(|this, a: &RevealInFinder, _w, _cx| {
+                    this.seen.borrow_mut().push(format!("reveal {}", a.path));
+                }))
+                .on_action(cx.listener(|this, a: &OpenInTerminal, _w, _cx| {
+                    this.seen.borrow_mut().push(format!("terminal {}", a.path));
+                }))
+                .on_action(cx.listener(|this, a: &CopyPath, _w, _cx| {
+                    this.seen.borrow_mut().push(format!("path {}", a.text));
+                }))
+                .on_action(cx.listener(|this, a: &CopyName, _w, _cx| {
+                    this.seen.borrow_mut().push(format!("name {}", a.text));
+                }))
+        }
+    }
+
+    fn fixture() -> SearchResult {
+        SearchResult {
+            file_id: 1,
+            name: "report.md".into(),
+            path: "/Users/alice/Documents/report.md".into(),
+            score: 1.0,
+            matched: vec![MatchedField::Name],
+            snippet: None,
+            size: Some(2048),
+            modified_at: Some(0),
+            is_dir: false,
+        }
+    }
+
+    /// The harness draws one row at the top of a maximised window, so a point
+    /// inside it is a fixed offset rather than a lookup.
+    fn on_the_row() -> gpui_kit::Point<gpui_kit::Pixels> {
+        point(px(120.), px(13.))
+    }
+
+    /// Right-click through the native pointer path, the way a person does.
+    ///
+    /// Not `right_click(id)`: that needs the element to be observable, and
+    /// making production rows observable just for a test would be a change to
+    /// the thing under test.
+    fn right_click_the_row(vx: &mut gpui_kit::VisualTestContext) {
+        let at = on_the_row();
+        vx.simulate_mouse_move(at, None, Modifiers::default());
+        vx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        vx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        vx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_opens_the_row_menu(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_view, mut vx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |_, _| Harness { seen }
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+
+        // Nothing is open until it is asked for. Without this the assertions
+        // below would pass on a menu that was always on screen.
+        assert!(
+            vx.update(|window, _| window.try_find_by_label("Copy Path").is_none()),
+            "the menu was on screen before the row was right-clicked"
+        );
+
+        right_click_the_row(&mut vx);
+
+        for label in [
+            "Open",
+            "Reveal in Finder",
+            "Open in Terminal",
+            "Copy Path",
+            "Copy Name",
+        ] {
+            assert!(
+                vx.update(|window, _| window.try_find_by_label(label).is_some()),
+                "the row menu is missing {label:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_menu_item_carries_the_row_it_was_opened_on(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_view, mut vx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |_, _| Harness { seen }
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        right_click_the_row(&mut vx);
+
+        // Click the item, not the action: this is the chain a person takes —
+        // right click, menu, item — and it has to end at a handler holding the
+        // path the row was showing.
+        let item = vx
+            .update(|window, _| {
+                window
+                    .find_by_label("Reveal in Finder")
+                    .path()
+                    .last()
+                    .cloned()
+            })
+            .expect("the menu item has an element id");
+        vx.update(|window, cx| window.click(item, cx));
+        vx.update(|window, cx| window.render_frame(cx));
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            ["reveal /Users/alice/Documents/report.md"]
+        );
+    }
 }

@@ -29,6 +29,12 @@ global-hotkey = "0.11"
 # The hotkey listener runs on its own thread; this is how it hands an event
 # back to the UI thread without the UI thread polling.
 async-channel = "2"
+# `#[derive(Action)]` requires the action to round-trip through serde and to
+# expose a JSON schema — GPUI records actions for the inspector. These are the
+# same versions GPUI itself depends on, so cargo unifies them and the trait
+# impls match; adding them is cheaper than hand-rolling five action types.
+serde = { workspace = true }
+schemars = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI exposes no `Window::hide`, so the toggle goes through AppKit directly.
@@ -37,4 +43,15 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSRunningApplication",
+] }
+
+[dev-dependencies]
+# Headless windows with real pointer dispatch, so the row menu is tested by
+# right-clicking it rather than by looking at a screenshot. The rest of the
+# workspace needs no test support; this stays scoped to the UI.
+gpui-kit = { version = "0.12", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "test-support",
 ] }
