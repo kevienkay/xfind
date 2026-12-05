@@ -105,6 +105,7 @@ USAGE
   fastfind search <query>           query the index (via the daemon when one is up)
   fastfind catchup [path]           apply changes made while we were not running
   fastfind stats                    index statistics and memory footprint
+                                    (--postings: where the posting lists go)
   fastfind bench                    latency benchmark suite
   fastfind verify                   check index invariants
   fastfind watch [path]             keep the index live, query it interactively
@@ -1166,6 +1167,12 @@ fn cmd_stats(argv: &[String]) -> i32 {
     );
     println!("table       {}", human_bytes(s.table_bytes as u64));
     println!(
+        "  columns   {}  ({:.1} B/node)",
+        human_bytes(s.column_bytes as u64),
+        s.column_bytes as f64 / s.nodes.max(1) as f64
+    );
+    println!("  frn map   {}", human_bytes(s.frn_map_bytes as u64));
+    println!(
         "subtrees    {}  ({} dirs x 8 B)",
         human_bytes(s.subtree_bytes as u64),
         num(s.dirs as u64)
@@ -1179,7 +1186,97 @@ fn cmd_stats(argv: &[String]) -> i32 {
         "per node    {:.1} bytes (excluding name arena)",
         s.table_bytes as f64 / s.nodes.max(1) as f64
     );
+    if args.has("postings") {
+        postings_report(&snap);
+    }
     0
+}
+
+/// Where the posting lists actually go.
+///
+/// The index is 155 MB of `u32` name ids, and the only thing that matters about
+/// that number is its shape. A trigram in a third of all names cannot narrow
+/// anything — intersecting with it removes almost nothing while still costing a
+/// full scan of its list — so those lists are pure memory and pure latency.
+/// This prints the distribution and what each candidate cap would save, so
+/// "truncate the fat ones" is a measurement rather than an intuition.
+fn postings_report(snap: &fastfind_core::Snapshot) {
+    let lens: Vec<u32> = snap.index.posting_lengths().collect();
+    let names = snap.index.names_indexed();
+    let total: u64 = lens.iter().map(|&l| l as u64).sum();
+
+    println!();
+    println!("posting lists");
+    println!("  lists       {}", num(lens.len() as u64));
+    println!("  postings    {}", num(total));
+    println!("  names       {}", num(names as u64));
+    println!("  bytes       {}", human_bytes(total * 4));
+
+    // How concentrated is it? Sorted descending, the prefix that holds half the
+    // postings is the part worth arguing about.
+    let mut sorted = lens.clone();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let mut acc = 0u64;
+    let mut half = 0usize;
+    let mut ninety = 0usize;
+    for (i, &l) in sorted.iter().enumerate() {
+        acc += l as u64;
+        if half == 0 && acc * 2 >= total {
+            half = i + 1;
+        }
+        if ninety == 0 && acc * 10 >= total * 9 {
+            ninety = i + 1;
+            break;
+        }
+    }
+    println!(
+        "  top {:<7} hold 50%   top {:<7} hold 90%",
+        num(half as u64),
+        num(ninety as u64)
+    );
+    println!();
+
+    // What a cap would cost and save. A capped list is not deleted: the query
+    // treats it as "no filter", which is what it already effectively is.
+    println!("  cap      lists over cap   postings kept   bytes kept   saved");
+    for cap in [1_024u32, 4_096, 8_192, 16_384, 32_768] {
+        let over = lens.iter().filter(|&&l| l > cap).count();
+        let kept: u64 = lens.iter().map(|&l| (l.min(cap)) as u64).sum();
+        println!(
+            "  {:<8} {:<16} {:<15} {:<12} {}",
+            num(cap as u64),
+            num(over as u64),
+            num(kept),
+            human_bytes(kept * 4),
+            human_bytes((total - kept) * 4)
+        );
+    }
+
+    // The worst offenders by name, because a cap is only defensible if the
+    // lists it removes are the ones nobody could use.
+    println!();
+    println!("  longest lists");
+    let mut pairs: Vec<(u32, u32)> = snap
+        .index
+        .posting_lengths()
+        .enumerate()
+        .map(|(i, l)| (l, i as u32))
+        .collect();
+    pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (len, i) in pairs.into_iter().take(8) {
+        let key = snap.index.trigram_at(i as usize);
+        let text: String = [(key >> 16) as u8, (key >> 8) as u8, key as u8]
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+            .collect();
+        println!(
+            "    {:<8} {:>10} names  ({:.1}% of all)  {:>8}",
+            format!("{text:?}"),
+            num(len as u64),
+            len as f64 * 100.0 / names as f64,
+            human_bytes(len as u64 * 4)
+        );
+    }
 }
 
 fn cmd_bench(argv: &[String]) -> i32 {

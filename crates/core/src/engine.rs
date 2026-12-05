@@ -55,6 +55,9 @@ pub struct Stats {
     pub names: usize,
     pub name_arena_bytes: usize,
     pub table_bytes: usize,
+    /// The per-node columns, i.e. `table_bytes` minus the derived `frn_map`.
+    pub column_bytes: usize,
+    pub frn_map_bytes: usize,
     pub index_bytes: usize,
     pub trigrams: usize,
     pub postings: usize,
@@ -164,6 +167,8 @@ impl Snapshot {
             names: self.names.len(),
             name_arena_bytes: self.names.arena_bytes(),
             table_bytes: self.table.heap_bytes(),
+            column_bytes: self.table.column_bytes(),
+            frn_map_bytes: self.table.frn_map_bytes(),
             index_bytes: self.index.heap_bytes(),
             trigrams: self.index.trigram_count(),
             postings: self.index.postings_len(),

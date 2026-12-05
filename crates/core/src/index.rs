@@ -136,6 +136,21 @@ impl NameIndex {
         self.tri_ids.len()
     }
 
+    /// Every trigram's posting-list length, for diagnostics.
+    ///
+    /// The interesting question about this index is not how many postings it
+    /// has but how they are *distributed*: a trigram that appears in a third of
+    /// all names cannot narrow a query, so its list is 155 MB of memory earning
+    /// nothing. This is what makes that measurable instead of arguable.
+    pub fn posting_lengths(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tri_offsets.windows(2).map(|w| w[1] - w[0])
+    }
+
+    /// The trigram key at position `i`, for diagnostics.
+    pub fn trigram_at(&self, i: usize) -> u32 {
+        self.tri_keys[i]
+    }
+
     pub fn heap_bytes(&self) -> usize {
         (self.by_name_offsets.capacity()
             + self.by_name_ids.capacity()

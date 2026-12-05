@@ -258,6 +258,20 @@ impl FileTable {
             + self.frn_map.heap_bytes()
     }
 
+    /// The per-node columns alone, without the derived `frn_map`.
+    ///
+    /// Split out because the two have opposite characters: the columns are the
+    /// index, and `frn_map` is a maintenance aid that no query touches. A single
+    /// "table" number hides that a fifth of the resident set exists only so that
+    /// `apply` can find a node by FRN.
+    pub fn column_bytes(&self) -> usize {
+        self.heap_bytes() - self.frn_map.heap_bytes()
+    }
+
+    pub fn frn_map_bytes(&self) -> usize {
+        self.frn_map.heap_bytes()
+    }
+
     /// Release growth overshoot. `Vec` doubling leaves up to 2x slack, which at
     /// 10M files is hundreds of megabytes of resident memory doing nothing.
     pub fn shrink(&mut self) {
