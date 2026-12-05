@@ -730,6 +730,12 @@ fn best_path_pattern(e: &Expr) -> Option<&Pattern> {
 /// That is a superset of the true answer (needles spanning `a/b` are not
 /// covered, and those fall back to a scan), which is exactly what the candidate
 /// generator is allowed to be.
+///
+/// The candidates are a superset twice over: `substring_candidates` returns
+/// names that contain the needle *somewhere*, and it stops narrowing once the
+/// set is cheap to check. So the name test is repeated here — it is the step
+/// that makes the result exact, and `by_construction: true` downstream means
+/// nothing else will.
 fn seed_from_path(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
     let Pattern::Substring(needle) = p else {
         return None;
@@ -746,6 +752,11 @@ fn seed_from_path(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
     let mut ranges: Vec<(NodeId, NodeId)> = Vec::new();
     let mut singles: Vec<NodeId> = Vec::new();
     for &nid in &cands {
+        // One `contains` per *name*, not per node: 1,325k names on a full disk
+        // and 3.08M nodes, so this is the cheap place to be strict.
+        if !contains_fold(snap.names.get(nid), needle) {
+            continue;
+        }
         for &node in snap.index.nodes_with_name(nid) {
             if snap.table.is_deleted(node) {
                 continue;

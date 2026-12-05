@@ -1194,12 +1194,18 @@ fn cmd_stats(argv: &[String]) -> i32 {
 
 /// Where the posting lists actually go.
 ///
-/// The index is 155 MB of `u32` name ids, and the only thing that matters about
-/// that number is its shape. A trigram in a third of all names cannot narrow
-/// anything — intersecting with it removes almost nothing while still costing a
-/// full scan of its list — so those lists are pure memory and pure latency.
-/// This prints the distribution and what each candidate cap would save, so
-/// "truncate the fat ones" is a measurement rather than an intuition.
+/// The lists are 47.5 MB of delta-encoded name ids, and the only thing that
+/// matters about that number is its shape. A trigram in a third of all names
+/// cannot narrow anything — intersecting with it removes almost nothing while
+/// still costing a full scan of its list — so those lists are pure memory and
+/// pure latency. This prints the length distribution and what each alternative
+/// representation would cost, so "truncate the fat ones" and "store the short
+/// ones as raw u32" are measurements rather than intuitions.
+///
+/// Truncation is not actually available: `postings()` returning `None` is read as
+/// "this trigram is in no name, so nothing matches", so dropping a list turns a
+/// query into a false negative instead of a slow answer. Only a different
+/// *representation* keeps it exact, which is what the tables below compare.
 fn postings_report(snap: &fastfind_core::Snapshot) {
     let lens: Vec<u32> = snap.index.posting_lengths().collect();
     let names = snap.index.names_indexed();
@@ -1210,7 +1216,11 @@ fn postings_report(snap: &fastfind_core::Snapshot) {
     println!("  lists       {}", num(lens.len() as u64));
     println!("  postings    {}", num(total));
     println!("  names       {}", num(names as u64));
-    println!("  bytes       {}", human_bytes(total * 4));
+    println!(
+        "  bytes       {}   ({:.2} B/posting)",
+        human_bytes(snap.index.encoded_bytes() as u64),
+        snap.index.encoded_bytes() as f64 / total.max(1) as f64
+    );
 
     // How concentrated is it? Sorted descending, the prefix that holds half the
     // postings is the part worth arguing about.
@@ -1236,84 +1246,77 @@ fn postings_report(snap: &fastfind_core::Snapshot) {
     );
     println!();
 
-    // What a cap would cost and save. A capped list is not deleted: the query
-    // treats it as "no filter", which is what it already effectively is.
-    println!("  cap      lists over cap   postings kept   bytes kept   saved");
-    for cap in [1_024u32, 4_096, 8_192, 16_384, 32_768] {
-        let over = lens.iter().filter(|&&l| l > cap).count();
-        let kept: u64 = lens.iter().map(|&l| (l.min(cap)) as u64).sum();
+    // The lists are delta-encoded varints now. Two alternatives were measured
+    // and lost: a bitset over all name ids only wins for the 15 trigrams wider
+    // than 161.8 KB, saving 4.3 MB while costing a random-access scan of 161.8
+    // KB per list; and truncation is off the table for the reason above.
+    println!();
+    println!("  length histogram");
+    let mut buckets = [0usize; 33];
+    let mut bucket_postings = [0u64; 33];
+    let mut bucket_bytes = [0u64; 33];
+    for (i, &l) in lens.iter().enumerate() {
+        let b = if l == 0 {
+            0
+        } else {
+            (32 - l.leading_zeros()) as usize
+        };
+        buckets[b] += 1;
+        bucket_postings[b] += l as u64;
+        bucket_bytes[b] += snap.index.posting_bytes(i) as u64;
+    }
+    for b in 0..buckets.len() {
+        if buckets[b] == 0 {
+            continue;
+        }
+        let range = match b {
+            0 => "0".to_string(),
+            1 => "1".to_string(),
+            _ => format!("{}-{}", 1u32 << (b - 1), (1u32 << b) - 1),
+        };
         println!(
-            "  {:<8} {:<16} {:<15} {:<12} {}",
-            num(cap as u64),
-            num(over as u64),
-            num(kept),
-            human_bytes(kept * 4),
-            human_bytes((total - kept) * 4)
+            "    {:<12} {:>7} lists   {:>12} postings   {:>9}",
+            range,
+            num(buckets[b] as u64),
+            num(bucket_postings[b]),
+            human_bytes(bucket_bytes[b])
         );
     }
 
-    // A cap is not actually available: `postings()` returning `None` is read as
-    // "this trigram is in no name, so nothing matches", so truncating a list
-    // would turn queries into false negatives. Changing the *representation*
-    // keeps it exact, and that is the only option with a number worth having.
+    // Hybrid: raw `u32` for the short lists, varint for the long ones.
     //
-    // Break-even is where a bitset over all name ids costs the same as a list
-    // of `k` u32s: `names/8 == 4k`, so `k == names/32`.
-    let bitset_bytes = (names as u64).div_ceil(8);
-    let break_even = (bitset_bytes / 4) as u32;
-    let fat: Vec<u32> = lens.iter().copied().filter(|&l| l > break_even).collect();
-    let fat_postings: u64 = fat.iter().map(|&l| l as u64).sum();
+    // The query path materialises the *rarest* list of a needle and streams the
+    // rest, so its floor is one full decode. A raw slice is a memcpy, a varint
+    // stream is a branch per element — measurable only when the rarest list is
+    // thousands of entries wide, which is exactly what a needle like `chrome`
+    // hits. Storing the short lists as raw `u32` buys that back for the lists
+    // that can feel it; the table below is what that costs.
     println!();
-    println!("  bitset representation");
-    println!(
-        "  bitset      {} each ({} names)",
-        human_bytes(bitset_bytes),
-        num(names as u64)
-    );
-    println!(
-        "  break-even  {} names  ->  {} lists over it",
-        num(break_even as u64),
-        num(fat.len() as u64)
-    );
-    println!(
-        "  as lists    {}   as bitsets {}",
-        human_bytes(fat_postings * 4),
-        human_bytes(fat.len() as u64 * bitset_bytes)
-    );
-    println!(
-        "  would save  {}",
-        human_bytes((fat_postings * 4).saturating_sub(fat.len() as u64 * bitset_bytes))
-    );
-
-    // The other exact representation: name ids are sorted within a list, so the
-    // gaps are small and a varint-encoded delta stream is much narrower than one
-    // u32 per posting. Costs a decode on the query path, so the number has to be
-    // worth it before that trade is made.
-    let mut varint = 0u64;
-    let mut dense_lists = 0u64;
-    for i in 0..lens.len() {
-        let list = snap.index.posting_list(i);
-        let mut prev = 0u32;
-        for &v in list {
-            varint += varint_len(v.wrapping_sub(prev)) as u64;
-            prev = v;
+    println!("  hybrid (raw u32 at or below, varint above)");
+    for cap in [256u32, 1024, 4096, 16384] {
+        let mut raw = 0u64;
+        let mut varint = 0u64;
+        let mut converted = 0usize;
+        for (i, &l) in lens.iter().enumerate() {
+            let enc = snap.index.posting_bytes(i) as u64;
+            if l <= cap {
+                raw += l as u64 * 4;
+                converted += 1;
+            } else {
+                varint += enc;
+            }
         }
-        if !list.is_empty() && list[list.len() - 1] - list[0] < list.len() as u32 * 4 {
-            dense_lists += 1;
-        }
+        let sum = raw + varint;
+        println!(
+            "    cap {:<6} {:>5} lists raw  {:>9} + {:>9} = {:>9}  ({:+.1} MB)",
+            num(cap as u64),
+            num(converted as u64),
+            human_bytes(raw),
+            human_bytes(varint),
+            human_bytes(sum),
+            (sum as f64 - snap.index.encoded_bytes() as f64) / 1e6
+        );
     }
-    println!();
-    println!("  delta + varint");
-    println!(
-        "  as varints  {}   (vs {} as u32)",
-        human_bytes(varint),
-        human_bytes(total * 4)
-    );
-    println!(
-        "  would save  {}",
-        human_bytes((total * 4).saturating_sub(varint))
-    );
-    println!("  dense lists {}", num(dense_lists));
 
     // The worst offenders by name, because a cap is only defensible if the
     // lists it removes are the ones nobody could use.
@@ -1333,23 +1336,14 @@ fn postings_report(snap: &fastfind_core::Snapshot) {
             .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
             .collect();
         println!(
-            "    {:<8} {:>10} names  ({:.1}% of all)  {:>8}",
+            "    {:<8} {:>10} names  ({:.1}% of all)  {:>8}  {:.2} B/posting",
             format!("{text:?}"),
             num(len as u64),
             len as f64 * 100.0 / names as f64,
-            human_bytes(len as u64 * 4)
+            human_bytes(snap.index.posting_bytes(i as usize) as u64),
+            snap.index.posting_bytes(i as usize) as f64 / len.max(1) as f64
         );
     }
-}
-
-/// LEB128 length of a value, without encoding it.
-fn varint_len(mut v: u32) -> usize {
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
-    }
-    n
 }
 
 fn cmd_bench(argv: &[String]) -> i32 {
@@ -2148,6 +2142,38 @@ fn cmd_verify(argv: &[String]) -> i32 {
     }
     if posted != n {
         eprintln!("name postings cover {posted} nodes, table has {n}");
+        problems += 1;
+    }
+
+    // The trigram index is a delta-encoded byte stream now, so a decode that is
+    // off by one byte would still produce ascending ids and plausible counts —
+    // the only way to know is to check that every posted name actually contains
+    // the trigram it is filed under. This is linear in the postings and it is
+    // what makes "all postings consistent" true for both structures.
+    let mut bad_trigrams = 0usize;
+    for i in 0..snap.index.trigram_count() {
+        let key = snap.index.trigram_at(i);
+        let tri = [
+            ((key >> 16) & 0xff) as u8,
+            ((key >> 8) & 0xff) as u8,
+            (key & 0xff) as u8,
+        ];
+        let mut prev: Option<u32> = None;
+        for nid in snap.index.posting_list(i) {
+            if prev.is_some_and(|p| nid <= p) {
+                bad_trigrams += 1;
+                break;
+            }
+            prev = Some(nid);
+            let name = fastfind_core::model::fold_bytes(snap.names.get(nid));
+            if !name.windows(3).any(|w| w == tri) {
+                bad_trigrams += 1;
+                break;
+            }
+        }
+    }
+    if bad_trigrams > 0 {
+        eprintln!("{bad_trigrams} trigram posting list(s) do not match the names they list");
         problems += 1;
     }
 

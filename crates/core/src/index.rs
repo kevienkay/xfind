@@ -7,12 +7,21 @@
 //!    match on a name id still needs a full table scan to find the files.
 //! 2. `sorted` — all name ids ordered by their bytes. Turns `exact` and `prefix`
 //!    into two binary searches (`partition_point`), no hashing involved.
-//! 3. `trigram` — CSR `trigram -> [name_id]`, built over the first 48 bytes of
-//!    each name. A substring query intersects the postings of its rarest
-//!    trigram, so cost scales with the *match set*, not the corpus.
+//! 3. `tri` — CSR `trigram -> [name_id]`, built over the whole name. A substring
+//!    query intersects the postings of its rarest trigram, so cost scales with
+//!    the *match set*, not the corpus.
 //!
 //! Everything ships roughly the same shape. The difference between a 1 ms and a
 //! 200 ms substring search lives entirely in structure 3.
+//!
+//! # Why the postings are not `Vec<u32>`
+//!
+//! They were, and on a full disk that was 148 MB — a third of the resident set.
+//! Name ids within a trigram's list are sorted, so the *gaps* are small and the
+//! list is a delta stream: 38.7M postings become 47 MB of LEB128. The price is
+//! a decode on the query path, which is why `substring_candidates` still starts
+//! by materialising the rarest list once and then streams the rest into an
+//! intersection — the merge is linear either way, and the decode is sequential.
 
 use crate::model::{NameId, NodeId};
 use crate::namepool::NamePool;
@@ -39,16 +48,110 @@ fn trigram(b0: u8, b1: u8, b2: u8) -> u32 {
     ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32)
 }
 
+/// One trigram and where its postings are.
+///
+/// Three `u32`s in one row rather than three parallel arrays: they are read
+/// together on every lookup, and 12 bytes per trigram is 0.8 MB for a corpus
+/// this size either way.
+#[derive(Clone, Copy)]
+pub(crate) struct TriEntry {
+    pub key: u32,
+    /// Number of name ids in the list. Kept explicitly because the encoded list
+    /// has no length of its own, and `substring_candidates` sorts by it to pick
+    /// the rarest trigram before decoding anything.
+    pub count: u32,
+    /// Byte offset into `tri_bytes`. The list ends at the next entry's `at`, or
+    /// at the end of the arena.
+    ///
+    /// `u32` because the arena is 47 MB now and would need 4 GB of postings to
+    /// overflow — an index that large would have run out of `NodeId` first.
+    pub at: u32,
+}
+
+#[inline]
+fn write_varint(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Decode one LEB128 value. The input is a file this process wrote, so there is
+/// no malformed-data branch: a truncated stream would mean a corrupt snapshot,
+/// which `read_snapshot` has already rejected by checksum-of-structure (every
+/// section is length-prefixed).
+#[inline]
+fn read_varint(b: &[u8], mut p: usize) -> (u32, usize) {
+    let mut v = 0u32;
+    let mut shift = 0;
+    loop {
+        let x = b[p];
+        p += 1;
+        v |= ((x & 0x7f) as u32) << shift;
+        if x & 0x80 == 0 {
+            return (v, p);
+        }
+        shift += 7;
+    }
+}
+
+/// Materialise one delta-encoded list.
+fn decode_list(bytes: &[u8], count: u32) -> Vec<u32> {
+    let mut out = Vec::with_capacity(count as usize);
+    let mut prev = 0u32;
+    let mut p = 0;
+    while p < bytes.len() {
+        let (d, np) = read_varint(bytes, p);
+        p = np;
+        prev = prev.wrapping_add(d);
+        out.push(prev);
+    }
+    out
+}
+
+/// Intersect a sorted accumulator with a still-encoded list.
+///
+/// One pass over both, decoding as it goes. Returns the smaller of the two so
+/// the accumulator keeps shrinking as the query narrows.
+///
+/// This is where the whole 100 MB of savings is paid for: the merge costs ~1.3 ns
+/// per posting against ~0.5 ns when the list was a `&[u32]`, and that ~0.8 ns is
+/// the entire regression measured on `chrome` (9,227 postings, +7.7 µs). A
+/// single-byte fast path was tried and moved nothing — the branch predictor
+/// already handles the continuation bit — so the cost is the decode itself, not
+/// the branch around it.
+fn intersect_stream(acc: &[u32], bytes: &[u8]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(acc.len().min(bytes.len()));
+    let (mut i, mut p, mut prev) = (0usize, 0usize, 0u32);
+    while i < acc.len() && p < bytes.len() {
+        let (d, np) = read_varint(bytes, p);
+        p = np;
+        let v = prev.wrapping_add(d);
+        prev = v;
+        while i < acc.len() && acc[i] < v {
+            i += 1;
+        }
+        if i < acc.len() && acc[i] == v {
+            out.push(v);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub struct NameIndex {
     /// name_id -> node_ids, CSR.
     by_name_offsets: Vec<u32>,
     by_name_ids: Vec<NodeId>,
     /// name ids sorted by name bytes.
     sorted: Vec<NameId>,
-    /// trigram -> name_ids, CSR.
-    tri_keys: Vec<u32>,
-    tri_offsets: Vec<u32>,
-    tri_ids: Vec<u32>,
+    /// trigram -> (count, byte range), sorted by key.
+    tri: Vec<TriEntry>,
+    /// Delta-encoded name ids for every trigram, back to back.
+    tri_bytes: Vec<u8>,
+    /// Total postings. `tri_bytes.len()` cannot answer this any more.
+    postings: u32,
 }
 
 impl NameIndex {
@@ -78,31 +181,37 @@ impl NameIndex {
         pairs.sort_unstable();
         pairs.dedup();
 
-        let mut tri_keys = Vec::with_capacity(pairs.len() / 4);
-        let mut tri_offsets = Vec::with_capacity(pairs.len() / 4 + 1);
-        let mut tri_ids = Vec::with_capacity(pairs.len());
-        tri_offsets.push(0u32);
+        // Encoding is ~3x narrower than the sorted pairs it replaces, so the
+        // estimate does not need to be clever — and unlike the old table, the
+        // result is exact, so `shrink` is only a safety net here.
+        let mut tri: Vec<TriEntry> = Vec::with_capacity(4096);
+        let mut tri_bytes: Vec<u8> = Vec::with_capacity(pairs.len());
+        let mut postings = 0u32;
         let mut i = 0;
         while i < pairs.len() {
             let key = pairs[i].0;
-            tri_keys.push(key);
+            let at = tri_bytes.len() as u32;
+            let mut count = 0u32;
+            let mut prev = 0u32;
             while i < pairs.len() && pairs[i].0 == key {
-                tri_ids.push(pairs[i].1);
+                let v = pairs[i].1;
+                write_varint(&mut tri_bytes, v - prev);
+                prev = v;
+                count += 1;
                 i += 1;
             }
-            tri_offsets.push(tri_ids.len() as u32);
+            postings += count;
+            tri.push(TriEntry { key, count, at });
         }
 
         let mut me = Self {
             by_name_offsets,
             by_name_ids,
             sorted,
-            tri_keys,
-            tri_offsets,
-            tri_ids,
+            tri,
+            tri_bytes,
+            postings,
         };
-        // The trigram table was sized by a guess; make it exact before this
-        // becomes the index everyone lives with.
         me.shrink();
         me
     }
@@ -113,18 +222,18 @@ impl NameIndex {
         names: &NamePool,
         table: &FileTable,
         sorted: Vec<NameId>,
-        tri_keys: Vec<u32>,
-        tri_offsets: Vec<u32>,
-        tri_ids: Vec<u32>,
+        tri: Vec<TriEntry>,
+        tri_bytes: Vec<u8>,
+        postings: u32,
     ) -> Self {
         let (by_name_offsets, by_name_ids) = build_by_name(table, names.len());
         Self {
             by_name_offsets,
             by_name_ids,
             sorted,
-            tri_keys,
-            tri_offsets,
-            tri_ids,
+            tri,
+            tri_bytes,
+            postings,
         }
     }
 
@@ -133,74 +242,82 @@ impl NameIndex {
     }
 
     pub fn trigram_count(&self) -> usize {
-        self.tri_keys.len()
+        self.tri.len()
     }
 
     pub fn postings_len(&self) -> usize {
-        self.tri_ids.len()
+        self.postings as usize
     }
 
     /// Every trigram's posting-list length, for diagnostics.
     ///
     /// The interesting question about this index is not how many postings it
     /// has but how they are *distributed*: a trigram that appears in a third of
-    /// all names cannot narrow a query, so its list is 155 MB of memory earning
-    /// nothing. This is what makes that measurable instead of arguable.
+    /// all names cannot narrow a query, so its list is memory earning nothing.
+    /// This is what makes that measurable instead of arguable.
     pub fn posting_lengths(&self) -> impl Iterator<Item = u32> + '_ {
-        self.tri_offsets.windows(2).map(|w| w[1] - w[0])
+        self.tri.iter().map(|t| t.count)
     }
 
     /// The trigram key at position `i`, for diagnostics.
     pub fn trigram_at(&self, i: usize) -> u32 {
-        self.tri_keys[i]
+        self.tri[i].key
     }
 
-    /// The posting list at position `i`, for diagnostics.
-    pub fn posting_list(&self, i: usize) -> &[u32] {
-        let lo = self.tri_offsets[i] as usize;
-        let hi = self.tri_offsets[i + 1] as usize;
-        &self.tri_ids[lo..hi]
+    /// The decoded posting list at position `i`, for diagnostics.
+    pub fn posting_list(&self, i: usize) -> Vec<u32> {
+        let e = &self.tri[i];
+        decode_list(&self.tri_bytes[e.at as usize..self.end_of(i)], e.count)
     }
 
-    /// Release the trigram table's over-allocation.
-    ///
-    /// `build` sizes `tri_keys` at `pairs.len() / 4` before it knows how many
-    /// *distinct* trigrams there are, and that guess is 138x too big on a real
-    /// corpus: 38.7M postings over 70,138 trigrams. The difference is 77 MB of
-    /// capacity that holds nothing, which `Stats` faithfully reports as resident
-    /// memory until something shrinks it — so a freshly built index looked 73 MB
-    /// heavier than the same index loaded from disk, where every array is
-    /// allocated to its exact length.
+    /// Encoded size of the posting list at position `i`, for diagnostics.
+    pub fn posting_bytes(&self, i: usize) -> usize {
+        self.end_of(i) - self.tri[i].at as usize
+    }
+
+    /// Bytes actually spent on encoded postings.
+    pub fn encoded_bytes(&self) -> usize {
+        self.tri_bytes.len()
+    }
+
+    #[inline]
+    fn end_of(&self, i: usize) -> usize {
+        match self.tri.get(i + 1) {
+            Some(n) => n.at as usize,
+            None => self.tri_bytes.len(),
+        }
+    }
+
+    /// Release growth overshoot.
     pub fn shrink(&mut self) {
         self.by_name_offsets.shrink_to_fit();
         self.by_name_ids.shrink_to_fit();
         self.sorted.shrink_to_fit();
-        self.tri_keys.shrink_to_fit();
-        self.tri_offsets.shrink_to_fit();
-        self.tri_ids.shrink_to_fit();
+        self.tri.shrink_to_fit();
+        self.tri_bytes.shrink_to_fit();
     }
 
     pub fn heap_bytes(&self) -> usize {
         (self.by_name_offsets.capacity()
             + self.by_name_ids.capacity()
-            + self.sorted.capacity()
-            + self.tri_keys.capacity()
-            + self.tri_offsets.capacity()
-            + self.tri_ids.capacity())
+            + self.sorted.capacity())
             * 4
+            + self.tri.capacity() * std::mem::size_of::<TriEntry>()
+            + self.tri_bytes.capacity()
     }
 
     // ---- raw access (snapshot.rs) ----
 
-    pub(crate) fn raw(&self) -> (&[u32], &[NodeId], &[NameId], &[u32], &[u32], &[u32]) {
-        (
-            &self.by_name_offsets,
-            &self.by_name_ids,
-            &self.sorted,
-            &self.tri_keys,
-            &self.tri_offsets,
-            &self.tri_ids,
-        )
+    pub(crate) fn sorted_ids(&self) -> &[NameId] {
+        &self.sorted
+    }
+
+    pub(crate) fn tri_entries(&self) -> &[TriEntry] {
+        &self.tri
+    }
+
+    pub(crate) fn tri_bytes(&self) -> &[u8] {
+        &self.tri_bytes
     }
 
     /// Nodes carrying exactly this name id.
@@ -229,8 +346,7 @@ impl NameIndex {
             + self.sorted[start..].partition_point(|&nid| starts_with_fold(names.get(nid), prefix))
     }
 
-    /// Every name id, in folded order. Used as a cheaper scan domain than the
-    /// node table when a needle is too short for the trigram index.
+    /// Every name id, ordered by folded name bytes.
     pub fn all_names(&self) -> &[NameId] {
         &self.sorted
     }
@@ -240,8 +356,7 @@ impl NameIndex {
         &self.sorted[start..end]
     }
 
-    pub fn prefix_range(&self, names: &NamePool, prefix: &[u8]) -> (usize, usize) {
-        (
+    pub fn prefix_range(&self, names: &NamePool, prefix: &[u8]) -> (usize, usize) {        (
             self.lower_bound(names, prefix),
             self.prefix_end(names, prefix),
         )
@@ -255,14 +370,17 @@ impl NameIndex {
             .find(|&nid| eq_fold(names.get(nid), key))
     }
 
+    /// The encoded list for a trigram, or `None` when the trigram is absent.
+    ///
+    /// Absent means *absent from every name in the corpus*, which is a proof of
+    /// zero matches rather than a miss. That distinction is why the lists are
+    /// never truncated or dropped to save memory: doing so would turn a query
+    /// into a false negative, not a slow answer.
     #[inline]
-    fn postings(&self, key: u32) -> Option<&[u32]> {
-        match self.tri_keys.binary_search(&key) {
-            Ok(i) => {
-                Some(&self.tri_ids[self.tri_offsets[i] as usize..self.tri_offsets[i + 1] as usize])
-            }
-            Err(_) => None,
-        }
+    fn postings(&self, key: u32) -> Option<(u32, &[u8])> {
+        let i = self.tri.binary_search_by(|t| t.key.cmp(&key)).ok()?;
+        let e = &self.tri[i];
+        Some((e.count, &self.tri_bytes[e.at as usize..self.end_of(i)]))
     }
 
     /// Candidate name ids for a substring needle, sorted ascending.
@@ -272,12 +390,19 @@ impl NameIndex {
     /// superset of the names that actually contain the needle: at most
     /// `MAX_NEEDLE_TRIGRAMS` of the needle's trigrams are intersected, and using
     /// fewer lists can only make the set larger.
+    ///
+    /// Intersecting every list is worth it even though it is the expensive half
+    /// of this function. Measured on 3.08M nodes, `chrome` streams 9,227
+    /// postings to cut 1,308 candidates down to 1,031 names (3,176 nodes to
+    /// 1,031); skipping the later lists when they are larger than the
+    /// accumulator saves the 9 µs of streaming and adds 38 µs of verification,
+    /// because a candidate costs ~18 ns downstream and a posting ~1.3 ns here.
     pub fn substring_candidates(&self, needle: &[u8]) -> Option<Vec<NameId>> {
         if needle.len() < 3 {
             return None;
         }
         let limit = needle.len().min(MAX_NEEDLE_TRIGRAMS);
-        let mut lists: Vec<&[u32]> = Vec::with_capacity(limit - 2);
+        let mut lists: Vec<(u32, &[u8])> = Vec::with_capacity(limit - 2);
         for w in 0..=limit - 3 {
             let key = trigram(needle[w], needle[w + 1], needle[w + 2]);
             match self.postings(key) {
@@ -286,13 +411,16 @@ impl NameIndex {
                                                  // corpus proves zero matches
             }
         }
-        lists.sort_unstable_by_key(|l| l.len());
-        let mut acc: Vec<u32> = lists[0].to_vec();
-        for list in &lists[1..] {
+        // Rarest first: the accumulator starts as small as the corpus allows,
+        // and every later intersection can only shrink it. This is the one
+        // place `count` has to be exact, and it is.
+        lists.sort_unstable_by_key(|(count, _)| *count);
+        let mut acc = decode_list(lists[0].1, lists[0].0);
+        for (_, bytes) in &lists[1..] {
             if acc.is_empty() {
                 break;
             }
-            acc = intersect(&acc, list);
+            acc = intersect_stream(&acc, bytes);
         }
         Some(acc)
     }
@@ -314,7 +442,7 @@ impl NameIndex {
     }
 }
 
-/// CSR `name_id -> [node_id]` via a counting sort. O(n), no allocation churn.
+/// CSR `name_id -> [node_id]`: counting sort over the table's name column.
 fn build_by_name(table: &FileTable, n_names: usize) -> (Vec<u32>, Vec<NodeId>) {
     let n_nodes = table.len();
     let mut offsets = vec![0u32; n_names + 1];
@@ -338,24 +466,6 @@ fn build_by_name(table: &FileTable, n_names: usize) -> (Vec<u32>, Vec<NodeId>) {
         }
     }
     (offsets, ids)
-}
-
-/// Sorted-set intersection of two ascending slices.
-fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len().min(b.len()));
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -424,5 +534,50 @@ mod tests {
     fn short_needle_falls_back() {
         let (_names, _t, idx) = fixture();
         assert!(idx.substring_candidates(b"ch").is_none());
+    }
+
+    #[test]
+    fn varints_round_trip_at_every_width() {
+        // 1, 2, 3 and 4-byte LEB128 values, since a delta can be any of them.
+        for v in [
+            0u32,
+            1,
+            0x7f,
+            0x80,
+            0x3fff,
+            0x4000,
+            0x1f_ffff,
+            0x20_0000,
+            u32::MAX / 2,
+        ] {
+            let mut buf = Vec::new();
+            write_varint(&mut buf, v);
+            let (back, end) = read_varint(&buf, 0);
+            assert_eq!(back, v, "{v} did not round trip");
+            assert_eq!(end, buf.len());
+        }
+    }
+
+    #[test]
+    fn a_decoded_list_is_the_list_that_was_encoded() {
+        // Sparse and dense, because the deltas are what the encoding depends on.
+        let (names, t, idx) = fixture();
+        for i in 0..idx.trigram_count() {
+            let list = idx.posting_list(i);
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "not ascending");
+            // Every name id in the list must actually contain the trigram.
+            let key = idx.trigram_at(i);
+            let tri = [((key >> 16) & 0xff) as u8, ((key >> 8) & 0xff) as u8, (key & 0xff) as u8];
+            for nid in &list {
+                let name = crate::model::fold_bytes(names.get(*nid as NameId));
+                assert!(
+                    name.windows(3).any(|w| w == tri),
+                    "{:?} claims to contain {:?}",
+                    names.get_str(*nid as NameId),
+                    std::str::from_utf8(&tri).unwrap()
+                );
+            }
+        }
+        let _ = t;
     }
 }

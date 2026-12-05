@@ -33,7 +33,7 @@ use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
@@ -108,16 +108,28 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     }
     put_u32s(w, &pairs, &mut buf)?;
 
-    let (_by_off, _by_ids, sorted, tri_keys, tri_offs, tri_ids) = snap.index.raw();
     // by_name CSR is implied by the table, so it is not stored; `NameIndex`
     // rebuilds it on load with a single counting sort.
+    let sorted = snap.index.sorted_ids();
     put_u32(w, sorted.len() as u32)?;
     put_u32s(w, sorted, &mut buf)?;
-    put_u32(w, tri_keys.len() as u32)?;
-    put_u32s(w, tri_keys, &mut buf)?;
-    put_u32s(w, tri_offs, &mut buf)?;
-    put_u32(w, tri_ids.len() as u32)?;
-    put_u32s(w, tri_ids, &mut buf)?;
+
+    // Trigram table: one (key, count, offset) row each, then the delta-encoded
+    // postings as one byte arena. The rows are read together and are 12 bytes
+    // either way, so they are written as a flat array of u32 triples rather
+    // than three separate columns.
+    let tri = snap.index.tri_entries();
+    put_u32(w, tri.len() as u32)?;
+    let mut rows: Vec<u32> = Vec::with_capacity(tri.len() * 3);
+    for e in tri {
+        rows.push(e.key);
+        rows.push(e.count);
+        rows.push(e.at);
+    }
+    put_u32s(w, &rows, &mut buf)?;
+    let bytes = snap.index.tri_bytes();
+    put_u32(w, bytes.len() as u32)?;
+    w.write_all(bytes)?;
     Ok(())
 }
 
@@ -233,15 +245,26 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
 
     let sorted_count = r.u32()? as usize;
     let sorted = read_u32s(&mut r, sorted_count)?;
-    let key_count = r.u32()? as usize;
-    let tri_keys = read_u32s(&mut r, key_count)?;
-    let tri_offsets = read_u32s(&mut r, key_count + 1)?;
-    let id_count = r.u32()? as usize;
-    let tri_ids = read_u32s(&mut r, id_count)?;
+
+    let tri_count = r.u32()? as usize;
+    let rows = read_u32s(&mut r, tri_count * 3)?;
+    let mut tri = Vec::with_capacity(tri_count);
+    let mut postings = 0u32;
+    for i in 0..tri_count {
+        let e = crate::index::TriEntry {
+            key: rows[i * 3],
+            count: rows[i * 3 + 1],
+            at: rows[i * 3 + 2],
+        };
+        postings += e.count;
+        tri.push(e);
+    }
+    let bytes_len = r.u32()? as usize;
+    let tri_bytes = r.take(bytes_len)?.to_vec();
 
     // by_name CSR: rebuilt from the table, cheaper than a second 40 MB section.
     mark("sorted+trigram-read");
-    let index = NameIndex::rebuild(&names, &table, sorted, tri_keys, tri_offsets, tri_ids);
+    let index = NameIndex::rebuild(&names, &table, sorted, tri, tri_bytes, postings);
     mark("by-name-csr");
 
     Ok(Snapshot {
