@@ -12,6 +12,8 @@ fastfind-core = { path = "crates/core" }
 fastfind-platform = { path = "crates/platform" }
 fastfind-content = { path = "crates/content" }
 fastfind-app = { path = "crates/app" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,500 @@
+//! The daemon's wire protocol, and the two ends of it.
+//!
+//! # Why a daemon at all
+//!
+//! Loading a 500k-node snapshot costs ~17 ms; searching it costs ~0.06 ms. A
+//! one-shot CLI therefore spends 99.6% of its wall time on I/O, and the
+//! documented "P50 < 1 ms" target is unreachable no matter how fast the
+//! evaluator gets. One long-lived process pays the load once.
+//!
+//! # The protocol
+//!
+//! One JSON object per line, request then response, on a local socket. It is
+//! deliberately boring:
+//!
+//! ```text
+//! > {"query":"report","mode":"combined","limit":20,"offset":0,"filters":["ext:md"],"snippets":true}
+//! < {"ok":true,"error":null,"nodes":519518,"response":{"results":[...],...}}
+//! ```
+//!
+//! Three decisions worth defending:
+//!
+//! * **Line-delimited, not length-prefixed.** A human can test the daemon with
+//!   `nc -U /tmp/fastfind-xxxx.sock` and type a request by hand. Length prefixes
+//!   buy nothing here — queries are a few hundred bytes.
+//! * **`filters` are strings in CLI form** (`"ext:md"`, `"size:>1mb"`), not a
+//!   structured type. There is then exactly one filter syntax in the product,
+//!   parsed by exactly one function; a structured form would immediately drift
+//!   from the CLI's.
+//! * **Keep-alive.** A UI opens one connection and sends a request per
+//!   keystroke. Reconnecting per query would add a syscall round trip to a
+//!   60 µs search.
+//!
+//! # Where the socket lives
+//!
+//! Not in the index directory: Unix socket paths are capped at 104 bytes
+//! (`sun_path`), and a real index lives at
+//! `~/.fastfind/Users_alice_Library_CloudStorage_...`, which overflows. The
+//! endpoint is therefore `/tmp/fastfind-<hash>.sock`, where the hash is over the
+//! canonical index path. Windows uses the same hash for a named pipe.
+//!
+//! # What this module does not do
+//!
+//! It does not watch the filesystem and it does not load the index. Both need
+//! `fastfind-platform`, which the application layer does not depend on. The
+//! caller (the CLI) builds the `LiveIndex`, spawns the watcher, and hands the
+//! result here — so the layering stays `platform → core → content → app`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fastfind_content::ContentEngine;
+use fastfind_core::model::now_unix;
+use fastfind_core::LiveIndex;
+
+use crate::{Engine, SearchFilter, SearchMode, SearchRequest, SearchResponse};
+
+/// One request. Field names are the wire format.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Request {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default = "default_mode")]
+    pub mode: SearchMode,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+    /// Filters in CLI form: `ext:md`, `size:>1mb`, `path:src`, `modified:<7d`.
+    #[serde(default)]
+    pub filters: Vec<String>,
+    #[serde(default)]
+    pub snippets: bool,
+}
+
+fn default_mode() -> SearchMode {
+    SearchMode::Filename
+}
+fn default_limit() -> usize {
+    20
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            mode: SearchMode::Filename,
+            limit: default_limit(),
+            offset: 0,
+            filters: Vec::new(),
+            snippets: false,
+        }
+    }
+}
+
+impl Request {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// One response.
+///
+/// `ok == false` means the daemon understood the request and refused it (a bad
+/// filter, a content index that failed to open). A daemon that is not running
+/// produces no response at all — see [`ClientError::NotRunning`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    pub error: Option<String>,
+    /// Node count of the live index, so a UI can show "519,518 files indexed"
+    /// without a second call.
+    pub nodes: usize,
+    pub response: Option<SearchResponse>,
+}
+
+impl Reply {
+    fn ok(response: SearchResponse, nodes: usize) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            nodes,
+            response: Some(response),
+        }
+    }
+
+    fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(message.into()),
+            nodes: 0,
+            response: None,
+        }
+    }
+}
+
+// --------------------------------------------------------------- endpoint ---
+
+/// FNV-1a. Chosen over `DefaultHasher` because that one is explicitly allowed
+/// to change between Rust releases, and an endpoint that moves when the
+/// toolchain updates would leave stale sockets behind.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Where the daemon listens for one index directory.
+pub fn endpoint(db: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let tag = format!(
+        "{:016x}",
+        fnv1a(canonical.as_os_str().to_string_lossy().as_bytes())
+    );
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"\\.\pipe\fastfind-{tag}"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("/tmp/fastfind-{tag}.sock"))
+    }
+}
+
+// ---------------------------------------------------------------- serving ---
+
+/// How the daemon should behave.
+#[derive(Default)]
+pub struct ServeOptions {
+    /// Exit after this long with no requests. `None` means stay up.
+    ///
+    /// Off by default: the whole point is that the next query is free. Tests
+    /// and battery-conscious deployments turn it on.
+    pub idle_exit: Option<Duration>,
+    /// Called once before the process exits normally (SIGTERM is not caught —
+    /// see `serve`).
+    pub on_exit: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Everything a request handler needs. One per daemon, shared by connections.
+struct Ctx {
+    live: Arc<LiveIndex>,
+    engine: Engine,
+    /// `Mutex` because `ContentEngine` owns a Tantivy `IndexWriter`, which is
+    /// `Send` but not `Sync`. Contention is a non-issue: a content search holds
+    /// it for ~300 µs and this is a single-user desktop tool.
+    content: Option<Mutex<ContentEngine>>,
+    started: Instant,
+    last_request: AtomicU64,
+}
+
+impl Ctx {
+    fn answer(&self, req: &Request) -> Reply {
+        self.last_request
+            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+        let now = now_unix();
+        let mut filters = Vec::with_capacity(req.filters.len());
+        for f in &req.filters {
+            match SearchFilter::parse(f, now) {
+                Some(x) => filters.push(x),
+                None => return Reply::err(format!("bad filter {f:?}")),
+            }
+        }
+        let sreq = SearchRequest {
+            query: req.query.clone(),
+            mode: req.mode,
+            filters,
+            limit: req.limit.max(1),
+            offset: req.offset,
+            snippets: req.snippets,
+        };
+
+        // Search inside the read lock: a rebuild renumbers nodes, so resolving
+        // ids outside it can name a different file. See `LiveIndex::search_rows`.
+        let (response, nodes) = match &self.content {
+            Some(c) => {
+                let guard = c.lock().unwrap_or_else(|e| e.into_inner());
+                let r = self
+                    .live
+                    .read(|s| self.engine.search_with(s, Some(&guard), &sreq));
+                (r, self.live.node_count())
+            }
+            None => {
+                let r = self.live.read(|s| self.engine.search_with(s, None, &sreq));
+                (r, self.live.node_count())
+            }
+        };
+        Reply::ok(response, nodes)
+    }
+}
+
+/// Serve requests until the socket closes or the idle timeout fires.
+///
+/// # Shutdown and durability
+///
+/// There is no signal handler. A `SIGTERM` kills the process without writing the
+/// snapshot — and that is safe, because the snapshot is only a cache of the
+/// filesystem: the next start runs catch-up and reconciles whatever changed.
+/// Losing it costs a rescan of the delta, not data.
+pub fn serve(
+    live: Arc<LiveIndex>,
+    content: Option<ContentEngine>,
+    db: &Path,
+    opts: ServeOptions,
+) -> std::io::Result<()> {
+    let ep = endpoint(db);
+
+    // Single instance, and the ordering matters: probe *before* unlinking, or
+    // we would steal the socket of a healthy daemon and leave its clients
+    // talking to a corpse.
+    if probe(&ep).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "a daemon is already serving this index",
+        ));
+    }
+
+    let ctx = Arc::new(Ctx {
+        live,
+        engine: Engine::detached(),
+        content: content.map(Mutex::new),
+        started: Instant::now(),
+        last_request: AtomicU64::new(0),
+    });
+
+    let listener = bind(&ep)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    if let Some(idle) = opts.idle_exit {
+        let ctx = Arc::clone(&ctx);
+        let stop = Arc::clone(&stop);
+        let ep = ep.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let idle_ms =
+                ctx.started.elapsed().as_millis() as u64 - ctx.last_request.load(Ordering::Relaxed);
+            if Duration::from_millis(idle_ms) >= idle {
+                stop.store(true, Ordering::SeqCst);
+                // Wake the blocking `accept` with a real connection. Polling
+                // with a non-blocking listener would either busy-loop or add up
+                // to 50 ms of latency to the *next* query, which is exactly the
+                // number this daemon exists to protect.
+                let _ = connect(&ep);
+                return;
+            }
+        });
+    }
+
+    loop {
+        match accept(&listener) {
+            Ok(stream) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let ctx = Arc::clone(&ctx);
+                std::thread::spawn(move || handle(stream, ctx));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = unlink(&ep);
+    if let Some(f) = opts.on_exit {
+        f();
+    }
+    Ok(())
+}
+
+/// Read requests from one connection until the peer hangs up.
+fn handle(stream: Stream, ctx: Arc<Ctx>) {
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Request>(&line) {
+            Ok(req) => ctx.answer(&req),
+            Err(e) => Reply::err(format!("bad request: {e}")),
+        };
+        let mut out = match serde_json::to_string(&reply) {
+            Ok(s) => s,
+            Err(e) => format!(r#"{{"ok":false,"error":"encode: {e}","nodes":0,"response":null}}"#),
+        };
+        out.push('\n');
+        if writer.write_all(out.as_bytes()).is_err() {
+            break;
+        }
+        let _ = writer.flush();
+    }
+}
+
+// ---------------------------------------------------------------- client ---
+
+#[derive(Debug)]
+pub enum ClientError {
+    /// Nothing is listening: the caller should fall back to a one-shot search.
+    NotRunning,
+    Io(std::io::Error),
+    Protocol(String),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientError::NotRunning => write!(f, "no daemon is running for this index"),
+            ClientError::Io(e) => write!(f, "{e}"),
+            ClientError::Protocol(s) => write!(f, "protocol error: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// A kept-open connection to the daemon.
+///
+/// A UI sends one request per keystroke; opening a socket each time would add a
+/// connect round trip to a 60 µs search. The daemon reads line by line, so one
+/// connection carries any number of requests.
+pub struct Conn {
+    stream: Stream,
+    reader: BufReader<Stream>,
+}
+
+impl Conn {
+    pub fn open(db: &Path) -> Result<Self, ClientError> {
+        let stream = connect(&endpoint(db)).map_err(|e| {
+            if is_not_running(&e) {
+                ClientError::NotRunning
+            } else {
+                ClientError::Io(e)
+            }
+        })?;
+        let reader = BufReader::new(stream.try_clone().map_err(ClientError::Io)?);
+        Ok(Self { stream, reader })
+    }
+
+    pub fn send(&mut self, req: &Request) -> Result<Reply, ClientError> {
+        let mut line =
+            serde_json::to_string(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        line.push('\n');
+        self.stream
+            .write_all(line.as_bytes())
+            .map_err(ClientError::Io)?;
+        self.stream.flush().map_err(ClientError::Io)?;
+
+        let mut buf = String::new();
+        self.reader.read_line(&mut buf).map_err(|e| {
+            // A daemon that died mid-request looks like a closed socket; either
+            // way the caller falls back to a one-shot search.
+            if is_not_running(&e) {
+                ClientError::NotRunning
+            } else {
+                ClientError::Io(e)
+            }
+        })?;
+        if buf.is_empty() {
+            return Err(ClientError::NotRunning);
+        }
+        serde_json::from_str(&buf).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+}
+
+/// Ask the daemon one question and hang up.
+pub fn query(db: &Path, req: &Request) -> Result<Reply, ClientError> {
+    Conn::open(db)?.send(req)
+}
+
+/// Is the daemon up? Used by `serve` for single-instance and by tests.
+pub fn probe(ep: &Path) -> std::io::Result<()> {
+    connect(ep).map(|_| ())
+}
+
+fn is_not_running(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        NotFound | ConnectionRefused | ConnectionReset | BrokenPipe | AddrNotAvailable
+    )
+}
+
+// ------------------------------------------------------------- transport ---
+
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+
+#[cfg(unix)]
+fn bind(ep: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    // Stale socket from a crashed daemon: the probe above already proved nobody
+    // is listening, so removing it cannot steal a live endpoint.
+    let _ = std::fs::remove_file(ep);
+    let l = std::os::unix::net::UnixListener::bind(ep)?;
+    // 0600: a socket in /tmp is otherwise connectable by any local user, and a
+    // search daemon reveals filenames.
+    std::fs::set_permissions(ep, std::fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+
+#[cfg(unix)]
+fn connect(ep: &Path) -> std::io::Result<Stream> {
+    std::os::unix::net::UnixStream::connect(ep)
+}
+
+#[cfg(unix)]
+fn accept(l: &std::os::unix::net::UnixListener) -> std::io::Result<Stream> {
+    l.accept().map(|(s, _)| s)
+}
+
+#[cfg(unix)]
+fn unlink(ep: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(ep)
+}
+
+#[cfg(not(unix))]
+mod unsupported {
+    //! Windows named pipes need `Win32_System_Pipes`, which this crate does not
+    //! depend on. Rather than half-implement it, `serve` reports the gap and the
+    //! CLI falls back to a one-shot search — correct, just not fast. Tracked in
+    //! `docs/ROADMAP.md`.
+    use super::*;
+
+    pub type Stream = std::net::TcpStream;
+
+    fn err() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the daemon needs Windows named pipes, which this build does not include",
+        )
+    }
+
+    pub fn bind(_ep: &Path) -> std::io::Result<std::net::TcpListener> {
+        Err(err())
+    }
+    pub fn connect(_ep: &Path) -> std::io::Result<Stream> {
+        Err(err())
+    }
+    pub fn accept(_l: &std::net::TcpListener) -> std::io::Result<Stream> {
+        Err(err())
+    }
+    pub fn unlink(_ep: &Path) -> std::io::Result<()> {
+        Err(err())
+    }
+}
+
+#[cfg(not(unix))]
+use unsupported::{accept, bind, connect, unlink};

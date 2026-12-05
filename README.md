@@ -4,7 +4,7 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 5 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、CLI 可用，UI 未开始。
+**Phase 6 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、CLI 可用，UI 未开始。
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
@@ -12,7 +12,9 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE2.md`](docs/PHASE2.md) — 停机追赶（51.9 万节点 129 ms 确认）、`path:` 从 61 ms 到 102 µs
 - [`docs/PHASE3.md`](docs/PHASE3.md) — 纯过滤器：`size:>1MB` 1.86 ms → 409 µs，`ext:rs` 4.55 ms → 459 ns（并且推翻了"需要元数据倒排"这个判断）
 - [`docs/PHASE4.md`](docs/PHASE4.md) — 宽查询：`a` 11.8 ms → 3.8 ms，`path:node_modules` 1.71 ms → 405 µs（并且推翻了"需要上界剪枝"这个判断）
-- [`docs/PHASE5.md`](docs/PHASE5.md) — 全文：Tantivy + CJK bigram，3,000 文件 572 ms / 9 MB，查询 184 µs；三个静默 bug
+- [`docs/PHASE5.md`](docs/PHASE5.md) — 全文：Tantivy + CJK bigram，3,000 文件 445 ms / 9.1 MB，查询 ~300 µs；三个静默 bug
+- [`docs/PHASE6.md`](docs/PHASE6.md) — 常驻服务：`chrome` 17 ms → **22 µs**（加载 16.8 ms vs 搜索 0.06 ms），`a` 3.87 ms
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — 下一步：UI 的选型取舍与验收标准
 
 ```
 Windows  → NTFS MFT + USN Journal（Everything 级）
@@ -28,6 +30,10 @@ cargo build --release
 ./target/release/fastfind index   ~/Documents --db ~/.fastfind
 ./target/release/fastfind catchup ~/Documents --db ~/.fastfind   # 停机期间的变化
 ./target/release/fastfind search  chrome
+
+# 常驻：加载一次，之后每次查询 ~22 µs（search 自动走 daemon，连不上就回落）
+./target/release/fastfind serve   ~/Documents --db ~/.fastfind
+./target/release/fastfind search  chrome --db ~/.fastfind
 ./target/release/fastfind bench
 ./target/release/fastfind verify
 
@@ -86,7 +92,7 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test                                    # 115 tests
+cargo test                                    # 124 tests
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 

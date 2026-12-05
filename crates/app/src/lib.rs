@@ -31,6 +31,8 @@
 //! assert_eq!(resp.results.len(), 1);
 //! ```
 
+pub mod ipc;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,7 +51,8 @@ use fastfind_core::{
 /// without letting rank 1 swamp the agreement of ranks 2–10.
 pub const RRF_K: f32 = 60.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SearchMode {
     /// Names and paths only. Works with no content index at all.
     Filename,
@@ -209,13 +212,18 @@ impl SearchRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MatchedField {
     Name,
     Content,
 }
 
-#[derive(Debug, Clone)]
+/// The wire shape of one result row.
+///
+/// This is a public contract, not an internal type: `--json` prints it and the
+/// daemon sends it over a socket. Renaming a field is a breaking change.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SearchResult {
     /// Platform identity ([`fastfind_core::FileIdentity::key`]).
     pub file_id: u64,
@@ -230,7 +238,7 @@ pub struct SearchResult {
     pub is_dir: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub mode: SearchMode,
@@ -271,6 +279,35 @@ impl Engine {
     }
 
     pub fn search(&self, req: &SearchRequest) -> SearchResponse {
+        self.search_with(&self.snap, self.content.as_ref(), req)
+    }
+
+    /// An engine that owns nothing: every search supplies the snapshot and the
+    /// content index.
+    ///
+    /// This exists for the daemon. It holds a `LiveIndex`, whose snapshot is
+    /// behind a write lock and must not be cloned (40 MB at 500k nodes); a
+    /// search therefore runs *inside* a read lock, with the snapshot passed in.
+    pub fn detached() -> Self {
+        let mut b = fastfind_core::IndexBuilder::new(1, 0, b'/');
+        b.upsert(0, 0, "/", 0, 0, 0, fastfind_core::model::ATTR_DIRECTORY);
+        Self {
+            snap: Arc::new(b.finish()),
+            content: None,
+        }
+    }
+
+    /// Search a snapshot this engine does not own.
+    ///
+    /// `content` is a parameter rather than a field for the same reason: a
+    /// daemon keeps its `ContentEngine` behind a mutex (it owns a Tantivy
+    /// `IndexWriter`, which is not `Sync`), so it can only lend a reference.
+    pub fn search_with(
+        &self,
+        snap: &Snapshot,
+        content: Option<&ContentEngine>,
+        req: &SearchRequest,
+    ) -> SearchResponse {
         let started = Instant::now();
         let limit = req.limit.max(1);
         let mut warnings = Vec::new();
@@ -283,7 +320,7 @@ impl Engine {
 
         let native = if req.mode != SearchMode::FullText {
             let q = self.native_query(req);
-            let (hits, stats) = search_page(&self.snap, &q, keep, 0);
+            let (hits, stats) = search_page(snap, &q, keep, 0);
             (hits, stats.candidates)
         } else {
             (Vec::new(), 0)
@@ -291,7 +328,7 @@ impl Engine {
 
         let content = match req.mode {
             SearchMode::Filename => None,
-            SearchMode::FullText | SearchMode::Combined => match &self.content {
+            SearchMode::FullText | SearchMode::Combined => match content {
                 Some(engine) => match engine.search_page(&req.query, keep, 0) {
                     Ok(hits) => Some(hits),
                     Err(e) => {
@@ -318,11 +355,15 @@ impl Engine {
         let now = fastfind_core::model::now_unix();
         let filter = self.filter_expr(req);
         let results = match (req.mode, content) {
-            (SearchMode::Filename, _) => self.rows_from_native(&native.0, &filter, now),
-            (SearchMode::FullText, Some(hits)) => self.rows_from_content(hits, req, &filter, now),
+            (SearchMode::Filename, _) => self.rows_from_native(snap, &native.0, &filter, now),
+            (SearchMode::FullText, Some(hits)) => {
+                self.rows_from_content(snap, hits, req, &filter, now)
+            }
             (SearchMode::FullText, None) => Vec::new(),
-            (SearchMode::Combined, Some(hits)) => self.fuse(&native.0, &hits, req, &filter, now),
-            (SearchMode::Combined, None) => self.rows_from_native(&native.0, &filter, now),
+            (SearchMode::Combined, Some(hits)) => {
+                self.fuse(snap, &native.0, &hits, req, &filter, now)
+            }
+            (SearchMode::Combined, None) => self.rows_from_native(snap, &native.0, &filter, now),
         };
 
         let page: Vec<SearchResult> = results.into_iter().skip(req.offset).take(limit).collect();
@@ -345,10 +386,10 @@ impl Engine {
         }
     }
 
-    fn passes(&self, filter: &Option<Expr>, node: NodeId, now: i64) -> bool {
+    fn passes(&self, snap: &Snapshot, filter: &Option<Expr>, node: NodeId, now: i64) -> bool {
         match filter {
             None => true,
-            Some(e) => eval_node(&self.snap, e, node, now),
+            Some(e) => eval_node(snap, e, node, now),
         }
     }
 
@@ -376,15 +417,21 @@ impl Engine {
         }
     }
 
-    fn row(&self, node: NodeId, score: f32, matched: Vec<MatchedField>) -> SearchResult {
-        let t = &self.snap.table;
+    fn row(
+        &self,
+        snap: &Snapshot,
+        node: NodeId,
+        score: f32,
+        matched: Vec<MatchedField>,
+    ) -> SearchResult {
+        let t = &snap.table;
         let i = node as usize;
-        let name = String::from_utf8_lossy(self.snap.names.get(t.name[i])).into_owned();
+        let name = String::from_utf8_lossy(snap.names.get(t.name[i])).into_owned();
         let size = (t.size[i] != SIZE_UNKNOWN).then_some(t.size[i]);
         let modified_at = (t.mtime[i] != TIME_UNKNOWN).then_some(t.mtime[i]);
         SearchResult {
             file_id: t.frn[i],
-            path: self.snap.path_of(node),
+            path: snap.path_of(node),
             name,
             score,
             matched,
@@ -395,15 +442,22 @@ impl Engine {
         }
     }
 
-    fn rows_from_native(&self, hits: &[Hit], filter: &Option<Expr>, now: i64) -> Vec<SearchResult> {
+    fn rows_from_native(
+        &self,
+        snap: &Snapshot,
+        hits: &[Hit],
+        filter: &Option<Expr>,
+        now: i64,
+    ) -> Vec<SearchResult> {
         hits.iter()
-            .filter(|h| self.passes(filter, h.node, now))
-            .map(|h| self.row(h.node, h.score as f32, vec![MatchedField::Name]))
+            .filter(|h| self.passes(snap, filter, h.node, now))
+            .map(|h| self.row(snap, h.node, h.score as f32, vec![MatchedField::Name]))
             .collect()
     }
 
     fn rows_from_content(
         &self,
+        snap: &Snapshot,
         hits: Vec<fastfind_content::ContentHit>,
         req: &SearchRequest,
         filter: &Option<Expr>,
@@ -416,19 +470,18 @@ impl Engine {
         };
         let mut out = Vec::with_capacity(hits.len());
         for h in hits {
-            let Some(node) = self.snap.node_by_identity(fastfind_core::FileIdentity::new(
-                self.snap.volume_id,
-                h.file_id,
-            )) else {
+            let Some(node) =
+                snap.node_by_identity(fastfind_core::FileIdentity::new(snap.volume_id, h.file_id))
+            else {
                 // The content index still has a document for a file the native
                 // index no longer knows. Drop it: showing a ghost row with no
                 // path is worse than showing one fewer result.
                 continue;
             };
-            if !self.passes(filter, node, now) {
+            if !self.passes(snap, filter, node, now) {
                 continue;
             }
-            let mut row = self.row(node, h.score, vec![MatchedField::Content]);
+            let mut row = self.row(snap, node, h.score, vec![MatchedField::Content]);
             if req.snippets {
                 row.snippet = self.make_snippet(&row.path, &needles);
             }
@@ -446,24 +499,24 @@ impl Engine {
     /// different scales and have no calibration between them.
     fn fuse(
         &self,
+        snap: &Snapshot,
         native: &[Hit],
-        content: &[fastfind_content::ContentHit],
+        content_hits: &[fastfind_content::ContentHit],
         req: &SearchRequest,
         filter: &Option<Expr>,
         now: i64,
     ) -> Vec<SearchResult> {
         let mut fused: HashMap<u64, (f32, bool, bool, NodeId)> = HashMap::new();
         for (rank, h) in native.iter().enumerate() {
-            let frn = self.snap.table.frn[h.node as usize];
+            let frn = snap.table.frn[h.node as usize];
             let e = fused.entry(frn).or_insert((0.0, false, false, h.node));
             e.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
             e.1 = true;
         }
-        for (rank, h) in content.iter().enumerate() {
-            let Some(node) = self.snap.node_by_identity(fastfind_core::FileIdentity::new(
-                self.snap.volume_id,
-                h.file_id,
-            )) else {
+        for (rank, h) in content_hits.iter().enumerate() {
+            let Some(node) =
+                snap.node_by_identity(fastfind_core::FileIdentity::new(snap.volume_id, h.file_id))
+            else {
                 continue;
             };
             let e = fused.entry(h.file_id).or_insert((0.0, false, false, node));
@@ -478,7 +531,7 @@ impl Engine {
         };
         let mut rows: Vec<SearchResult> = fused
             .into_values()
-            .filter(|(_, _, _, node)| self.passes(filter, *node, now))
+            .filter(|(_, _, _, node)| self.passes(snap, filter, *node, now))
             .map(|(score, in_name, in_content, node)| {
                 let mut matched = Vec::new();
                 if in_name {
@@ -487,7 +540,7 @@ impl Engine {
                 if in_content {
                     matched.push(MatchedField::Content);
                 }
-                let mut row = self.row(node, score, matched);
+                let mut row = self.row(snap, node, score, matched);
                 if in_content && req.snippets {
                     row.snippet = self.make_snippet(&row.path, &needles);
                 }

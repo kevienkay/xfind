@@ -165,6 +165,64 @@ jobs:
           ./"$BIN" search fox --db "$DB" --mode fulltext --limit 1 --offset 1 > "$OUT" 2>&1
           if grep -q "notes.txt" "$OUT"; then cat "$OUT"; echo "offset ignored"; exit 1; fi
 
+      # The daemon is the difference between a 17 ms load and a 60 us search.
+      # Skipped on Windows: named pipes are not implemented yet, and the
+      # fallback path is what the other steps already exercise.
+      - name: Daemon serves the warm index
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/fastfind"
+          FIX="$RUNNER_TEMP/ff-serve"
+          DB="$RUNNER_TEMP/ff-serve-db"
+          OUT="$RUNNER_TEMP/serve.txt"
+          rm -rf "$FIX" "$DB" "$OUT"
+          mkdir -p "$FIX/docs"
+          printf 'the quick brown fox\n' > "$FIX/docs/fox-notes.txt"
+
+          ./"$BIN" index "$FIX" --db "$DB" > /dev/null
+          ./"$BIN" serve "$FIX" --db "$DB" --idle-exit 30 --save-interval 1 > "$OUT" 2>&1 &
+          SERVE_PID=$!
+          trap 'kill $SERVE_PID 2>/dev/null || true' EXIT
+
+          # Wait for the socket, not for a fixed sleep.
+          for _ in $(seq 1 100); do
+            if ./"$BIN" search fox --db "$DB" --json 2>/dev/null | grep -q '"load_us":null'; then
+              break
+            fi
+            sleep 0.05
+          done
+          ./"$BIN" search fox --db "$DB" --json > "$OUT" 2>&1
+          grep -q '"load_us":null' "$OUT" || { cat "$OUT"; echo "search did not use the daemon"; exit 1; }
+          grep -q 'fox-notes.txt' "$OUT" || { cat "$OUT"; echo "daemon returned nothing"; exit 1; }
+
+          # A change made while the daemon runs must be visible without a reindex.
+          printf 'brand new file\n' > "$FIX/docs/fresh.txt"
+          for _ in $(seq 1 100); do
+            if ./"$BIN" search fresh --db "$DB" 2>/dev/null | grep -q 'fresh.txt'; then
+              break
+            fi
+            sleep 0.05
+          done
+          ./"$BIN" search fresh --db "$DB" > "$OUT" 2>&1
+          grep -q 'fresh.txt' "$OUT" || { cat "$OUT"; echo "daemon missed a live change"; exit 1; }
+
+          # Kill it: search must fall back to loading the snapshot itself rather
+          # than failing or hanging.
+          kill $SERVE_PID
+          wait $SERVE_PID 2>/dev/null || true
+          trap - EXIT
+          for _ in $(seq 1 100); do
+            if ./"$BIN" search fox --db "$DB" --json 2>/dev/null | grep -q '"load_us":[0-9]'; then
+              break
+            fi
+            sleep 0.05
+          done
+          ./"$BIN" search fox --db "$DB" --json > "$OUT" 2>&1
+          grep -q '"load_us":[0-9]' "$OUT" || { cat "$OUT"; echo "fallback did not engage"; exit 1; }
+          grep -q 'fox-notes.txt' "$OUT" || { cat "$OUT"; echo "fallback lost the result"; exit 1; }
+
       # Downtime is the normal case: the process was not running while the
       # filesystem changed. Without catch-up, every start is a full scan.
       - name: Catch-up after downtime

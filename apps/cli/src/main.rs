@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! fastfind index  <path> [--db DIR]
+//! fastfind serve  <path> [--db DIR] [--idle-exit SECS]
 //! fastfind search <query> [--db DIR] [--limit N] [--stat] [--json]
 //! fastfind stats  [--db DIR]
 //! fastfind bench  [--db DIR] [-n ITER] [--limit N]
@@ -20,7 +21,8 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest};
+use fastfind_app::ipc;
+use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest, SearchResponse};
 use fastfind_content::extract::ExtractConfig;
 use fastfind_content::ContentEngine;
 use fastfind_core::checkpoint::Checkpoint;
@@ -44,6 +46,7 @@ fn main() {
         "bench" => cmd_bench(&argv[1..]),
         "verify" => cmd_verify(&argv[1..]),
         "watch" => cmd_watch(&argv[1..]),
+        "serve" => cmd_serve(&argv[1..]),
         "catchup" => cmd_catchup(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
@@ -90,7 +93,8 @@ fn usage() {
 USAGE
   fastfind index  <path>            build or rebuild the index for <path>
   fastfind content [path]           extract text and build the content index
-  fastfind search <query>           query the index
+  fastfind serve  <path>            keep the index warm; answer queries over a socket
+  fastfind search <query>           query the index (via the daemon when one is up)
   fastfind catchup [path]           apply changes made while we were not running
   fastfind stats                    index statistics and memory footprint
   fastfind bench                    latency benchmark suite
@@ -106,8 +110,14 @@ OPTIONS
                     path:src  modified:<7d  type:image  is:dir|file|hidden
   --max-bytes <n>   content: skip files larger than this (default 20MB)
   --max-text <n>    content: keep at most this much text per file (default 2MB)
+  --snippets        include a text snippet per content hit
+  --no-daemon       ignore a running daemon and load the snapshot here
   --stat            fill size/mtime by stat-ing the result files
   --json            machine-readable output
+
+serve options:
+  --idle-exit <s>   shut down after s seconds without a query (default: stay up)
+  --save-interval <s>  how often to write the snapshot (default 10)
   -n <iterations>   bench iterations (default 200)
   --once            watch: apply one batch, then exit (used by CI)
   --deep            catchup/watch: ignore the fast path and rescan everything
@@ -541,8 +551,49 @@ fn cmd_search(argv: &[String]) -> i32 {
     };
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
-    let snap_path = native_dir(&dir).join("snapshot.bin");
 
+    // Kept as strings as well as parsed: the daemon parses them itself, so the
+    // filter syntax has exactly one implementation and one meaning.
+    let raw_filters: Vec<String> = args
+        .flags
+        .iter()
+        .filter(|(k, _)| k == "filter")
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    // A warm index answers in ~60 us; loading one costs ~17 ms. Try the daemon
+    // first, and fall back to a one-shot load so the tool still works when
+    // nothing is serving.
+    if !args.has("no-daemon") {
+        let ireq = ipc::Request {
+            query: query.clone(),
+            mode,
+            limit,
+            offset,
+            filters: raw_filters.clone(),
+            snippets: args.has("snippets"),
+        };
+        match ipc::query(&dir, &ireq) {
+            Ok(reply) if reply.ok => {
+                if let Some(resp) = reply.response {
+                    render(&resp, None, &args);
+                    return 0;
+                }
+            }
+            Ok(reply) => {
+                eprintln!(
+                    "search: {}",
+                    reply.error.unwrap_or_else(|| "daemon error".into())
+                );
+                return 1;
+            }
+            // No daemon: the normal case for a cold CLI. Silent by design.
+            Err(ipc::ClientError::NotRunning) => {}
+            Err(e) => eprintln!("note: daemon unusable ({e}); searching from disk"),
+        }
+    }
+
+    let snap_path = native_dir(&dir).join("snapshot.bin");
     let load_started = Instant::now();
     let snap = match snapshot::load(&snap_path) {
         Ok(s) => s,
@@ -561,10 +612,7 @@ fn cmd_search(argv: &[String]) -> i32 {
         .mode(mode)
         .limit(limit)
         .offset(offset);
-    for (k, v) in &args.flags {
-        if k != "filter" {
-            continue;
-        }
+    for v in &raw_filters {
         match SearchFilter::parse(v, now) {
             Some(f) => req.filters.push(f),
             None => {
@@ -573,6 +621,7 @@ fn cmd_search(argv: &[String]) -> i32 {
             }
         }
     }
+    req.snippets = args.has("snippets");
 
     // Only open the content engine when it exists. Opening it creates the
     // directory and the volume marker, which a read-only search must not do.
@@ -590,57 +639,208 @@ fn cmd_search(argv: &[String]) -> i32 {
     };
 
     let resp = engine.search(&req);
-
-    if args.has("json") {
-        print_json(&resp, load_us);
-    } else {
-        for r in &resp.results {
-            let mut size = r.size.unwrap_or(SIZE_UNKNOWN);
-            let mut mtime = r.modified_at.unwrap_or(TIME_UNKNOWN);
-            // Phase 0 bridge for the metadata gap: stat only the rows we show.
-            if args.has("stat") && size == SIZE_UNKNOWN {
-                if let Ok(md) = std::fs::metadata(&r.path) {
-                    size = if md.is_dir() { SIZE_UNKNOWN } else { md.len() };
-                    mtime = md
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(TIME_UNKNOWN);
-                }
-            }
-            let tag = match (
-                r.matched.contains(&MatchedField::Name),
-                r.matched.contains(&MatchedField::Content),
-            ) {
-                (true, true) => "name+text",
-                (false, true) => "text",
-                _ => "name",
-            };
-            println!(
-                "{:>10}  {:>16}  {:>9}  {}",
-                size_label(size),
-                fmt_time(mtime),
-                tag,
-                r.path
-            );
-            if let Some(s) = &r.snippet {
-                println!("{:>40}{}", "", s);
-            }
-        }
-        for w in &resp.warnings {
-            eprintln!("note: {w}");
-        }
-        eprintln!(
-            "\n{} hit(s) · {} candidate(s) · mode {} · search {} · load {}",
-            resp.results.len(),
-            num(resp.candidates as u64),
-            resp.mode.as_str(),
-            us((resp.took_ms * 1000.0) as u128),
-            ms(std::time::Duration::from_micros(load_us as u64))
-        );
-    }
+    render(&resp, Some(load_us), &args);
     0
+}
+
+/// Print a response. `load` is `None` when the rows came from a daemon, which
+/// is a different story worth telling in the footer.
+fn render(resp: &SearchResponse, load_us: Option<u128>, args: &Args) {
+    if args.has("json") {
+        print_json(resp, load_us);
+        return;
+    }
+    for r in &resp.results {
+        let mut size = r.size.unwrap_or(SIZE_UNKNOWN);
+        let mut mtime = r.modified_at.unwrap_or(TIME_UNKNOWN);
+        // Phase 0 bridge for the metadata gap: stat only the rows we show.
+        if args.has("stat") && size == SIZE_UNKNOWN {
+            if let Ok(md) = std::fs::metadata(&r.path) {
+                size = if md.is_dir() { SIZE_UNKNOWN } else { md.len() };
+                mtime = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(TIME_UNKNOWN);
+            }
+        }
+        let tag = match (
+            r.matched.contains(&MatchedField::Name),
+            r.matched.contains(&MatchedField::Content),
+        ) {
+            (true, true) => "name+text",
+            (false, true) => "text",
+            _ => "name",
+        };
+        println!(
+            "{:>10}  {:>16}  {:>9}  {}",
+            size_label(size),
+            fmt_time(mtime),
+            tag,
+            r.path
+        );
+        if let Some(s) = &r.snippet {
+            println!("{:>40}{}", "", s);
+        }
+    }
+    for w in &resp.warnings {
+        eprintln!("note: {w}");
+    }
+    let load = match load_us {
+        Some(us) => ms(std::time::Duration::from_micros(us as u64)),
+        None => "daemon".to_string(),
+    };
+    eprintln!(
+        "\n{} hit(s) · {} candidate(s) · mode {} · search {} · load {}",
+        resp.results.len(),
+        num(resp.candidates as u64),
+        resp.mode.as_str(),
+        us((resp.took_ms * 1000.0) as u128),
+        load
+    );
+}
+
+/// Keep the index warm and answer queries over a socket.
+///
+/// This is `watch` minus the REPL: the same reconciliation loop feeds a
+/// `LiveIndex`, and instead of reading queries from stdin it serves them over
+/// IPC. The two are deliberately separate commands rather than flags on one,
+/// because their lifecycles differ — `watch` is a debugging tool that exits,
+/// `serve` is a component that stays up.
+fn cmd_serve(argv: &[String]) -> i32 {
+    let args = Args::parse(argv);
+    let target = args.pos.first().cloned().unwrap_or_else(|| ".".to_string());
+    let root = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
+    let db = args.db_dir();
+    let save_every: u64 = args
+        .flag("save-interval")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let idle_exit = args
+        .flag("idle-exit")
+        .and_then(|s| s.parse().ok())
+        .filter(|n| *n > 0)
+        .map(std::time::Duration::from_secs);
+
+    let dir = volume_dir(&db, &root);
+    let snap_path = native_dir(&dir).join("snapshot.bin");
+
+    let resumed = match resume_index(&root, &db, args.has("deep")) {
+        Some(r) => r,
+        None => return 1,
+    };
+    let live = resumed.live;
+    let nodes = live.node_count();
+
+    // The content index is optional: a daemon without one still answers
+    // filename queries, and says so when asked for fulltext.
+    let content = if content_dir(&dir).join("tantivy").join("meta.json").exists() {
+        let volume = live.read(|s| s.volume_id);
+        match ContentEngine::open(content_dir(&dir), volume, 64 << 20) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("note: content index unusable ({e}); filename search only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let live = live.clone();
+        let root = root.clone();
+        let snap_path = snap_path.clone();
+        let shutdown = shutdown.clone();
+        match fastfind_platform::watch::watch(&root) {
+            Ok(watcher) => Some(std::thread::spawn(move || {
+                let mut last_save = Instant::now();
+                // Writing an unchanged 40 MB snapshot every 10 s is 4 MB/s of
+                // pointless SSD traffic for a daemon that sits idle most of the
+                // day. Save only when a batch actually changed something.
+                let mut dirty = false;
+                loop {
+                    let batch = watcher.recv_batch(
+                        Some(Duration::from_millis(200)),
+                        Duration::from_millis(120),
+                        Duration::from_millis(400),
+                    );
+                    if let Some(paths) = batch {
+                        let changes = reconcile_batch(&live, &root, &paths);
+                        if !changes.is_empty() {
+                            live.apply(&changes);
+                            dirty = true;
+                        }
+                    }
+                    if shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if dirty && last_save.elapsed() >= Duration::from_secs(save_every.max(1)) {
+                        if let Err(e) = live.save(&snap_path) {
+                            eprintln!("save failed: {e}");
+                        }
+                        last_save = Instant::now();
+                        dirty = false;
+                    }
+                }
+                // Durability is best-effort on purpose: the snapshot is a cache
+                // of the filesystem, so a missed save costs a catch-up scan on
+                // the next start, not data.
+                if dirty {
+                    if let Err(e) = live.save(&snap_path) {
+                        eprintln!("save failed: {e}");
+                    }
+                }
+            })),
+            Err(e) => {
+                eprintln!(
+                    "note: cannot watch {} ({e}); the index will not follow changes",
+                    root.display()
+                );
+                None
+            }
+        }
+    };
+
+    let ep = ipc::endpoint(&dir);
+    println!(
+        "serving {}  ({} nodes{})",
+        root.display(),
+        num(nodes as u64),
+        if content.is_some() { ", fulltext" } else { "" }
+    );
+    println!("socket  {}", ep.display());
+    let _ = std::io::stdout().flush();
+
+    let result = ipc::serve(
+        live.clone(),
+        content,
+        &dir,
+        ipc::ServeOptions {
+            idle_exit,
+            on_exit: None,
+        },
+    );
+    shutdown.store(true, Ordering::Relaxed);
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!(
+                "a daemon is already serving {} — nothing to do",
+                root.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("serve: {e}");
+            1
+        }
+    }
 }
 
 /// Build the content index for a subtree, using the native index to enumerate
@@ -1680,7 +1880,7 @@ fn cmd_verify(argv: &[String]) -> i32 {
 
 // -------------------------------------------------------------- helpers ----
 
-fn print_json(resp: &fastfind_app::SearchResponse, load_us: u128) {
+fn print_json(resp: &SearchResponse, load_us: Option<u128>) {
     let mut out = String::from("{\"results\":[");
     for (i, r) in resp.results.iter().enumerate() {
         if i > 0 {
@@ -1724,7 +1924,10 @@ fn print_json(resp: &fastfind_app::SearchResponse, load_us: u128) {
         resp.mode.as_str(),
         resp.candidates,
         resp.took_ms,
-        load_us,
+        match load_us {
+            Some(v) => v.to_string(),
+            None => "null".to_string(),
+        },
         warnings.join(",")
     ));
     println!("{out}");
