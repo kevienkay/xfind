@@ -2,6 +2,12 @@
 //!
 //! Every test starts a real server on a real socket: the value of this layer is
 //! the transport, so a mock would test nothing.
+//!
+//! Unix only. The Windows transport (named pipes) is not implemented, so
+//! `serve` returns `Unsupported` there — these tests would fail for a reason
+//! that has nothing to do with what they check. Compiling them out is honest;
+//! making them pass by stubbing the transport would not be.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
