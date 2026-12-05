@@ -11,6 +11,12 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # `rust-toolchain.toml` pins a nightly, because `fastfind-ui` builds on a
+  # GPUI snapshot that uses unstable library features (see docs/PHASE9.md).
+  # CI does not build the UI, and the engine is supposed to keep compiling on
+  # stable for everyone else — so CI overrides the file on purpose. If this
+  # ever has to be removed, the engine has quietly become nightly-only.
+  RUSTUP_TOOLCHAIN: stable
 
 # Linux and Windows run on every push. macOS runs nightly and on demand.
 #

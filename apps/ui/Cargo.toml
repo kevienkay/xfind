@@ -6,11 +6,22 @@ license.workspace = true
 description = "FastFind desktop window: a search box over the daemon"
 
 [dependencies]
-gpui = "0.2"
+# GPUI and a component library on top of it: a text field that handles IME and
+# selection, and a list that renders only the rows on screen.
+#
+# `default-features = false` drops the X11 and web-threads backends, which are
+# on by default and cannot build on macOS.
+#
+# This pulls `gpui-pre`, a snapshot of GPUI published under the name `gpui`,
+# rather than the crates.io release. It uses nightly-only library features, so
+# the whole workspace is pinned to a nightly toolchain in `rust-toolchain.toml`.
+gpui-kit = { version = "0.12", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+] }
 fastfind-app = { workspace = true }
 fastfind-core = { workspace = true }
-# `input.rs` is vendored from gpui's own example, which segments by grapheme.
-unicode-segmentation = "1"
 # System-wide hotkey: Carbon on macOS, RegisterHotKey on Windows, X11 on Linux.
 # Carbon's registration does not require Accessibility permission, which is why
 # this is not a CGEventTap.
@@ -20,7 +31,7 @@ global-hotkey = "0.11"
 async-channel = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# GPUI 0.2 has no `Window::hide`, so the toggle goes through AppKit directly.
+# GPUI exposes no `Window::hide`, so the toggle goes through AppKit directly.
 # Same versions GPUI itself already links, so this adds no new build units.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [

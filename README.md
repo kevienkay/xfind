@@ -4,7 +4,7 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 8 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口、全局热键唤出，全链路可用。
+**Phase 9 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口、全局热键唤出、组件库与虚拟列表，全链路可用。
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
@@ -16,6 +16,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE6.md`](docs/PHASE6.md) — 常驻服务：`chrome` 17 ms → **22 µs**（加载 16.8 ms vs 搜索 0.06 ms），`a` 3.87 ms
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
+- [`docs/PHASE9.md`](docs/PHASE9.md) — 迁移到 gpui-kit：nightly 工具链、虚拟列表的四个布局坑、按键绑定先于事件监听
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — 方向与取舍
 
 ```
@@ -48,6 +49,7 @@ cargo build --release
 ./target/release/fastfind watch ~/Documents
 
 # 窗口（GPUI）：自动连上 daemon，连不上就自己起一个
+# 注意：UI 需要 nightly（rust-toolchain.toml 已钉好），引擎本身仍是 stable
 cargo build -p fastfind-ui --release
 ./target/release/fastfind-ui --db ~/.fastfind --query 报告
 
@@ -97,12 +99,12 @@ a b   a | b   !a   (a|b) c
 | `crates/content` | Tantivy 全文索引、CJK bigram 分词、文本提取与过滤、内容状态表 |
 | `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析 |
 | `apps/cli` | `fastfind index\|content\|search\|serve\|catchup\|stats\|bench\|verify\|watch` |
-| `apps/ui` | GPUI 窗口：搜索框、结果列表、键盘导航（`input.rs` 从 gpui 示例 vendored） |
+| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航（`gpui-kit` 组件，见 PHASE9） |
 
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui  # 123 tests（UI 需 Metal 工具链，见 PHASE7）
+cargo test --workspace --exclude fastfind-ui  # 124 tests（UI 需 Metal 工具链 + nightly，见 PHASE9）
 cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 

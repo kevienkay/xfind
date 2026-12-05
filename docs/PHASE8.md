@@ -27,6 +27,8 @@ error[E0658]: use of unstable library feature `trim_prefix_suffix`
 
 结论：**这一阶段不迁移**。等上游把那一行换掉再评估；迁移成本（重写 UI + 重踩 Phase 7 的五个坑）本来也需要一个能编译的起点。记在 `ROADMAP.md` §3。
 
+> **Phase 9 更正**：这不是「一行手滑」。patch 掉 `trim_prefix_suffix` 之后还有四处 `std::mem::DropGuard`，`gpui-pre` 整个就是按 nightly 写的。换 nightly 后**一行都不用改**，迁移已完成 —— 见 [`PHASE9.md`](PHASE9.md)。
+
 ## 3. 三个坑
 
 ### 3.1 `NSApplication::hide:` 是排队的，在这里等于不生效

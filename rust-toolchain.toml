@@ -1,0 +1,12 @@
+# The UI crate builds on GPUI, and the GPUI snapshot it needs (`gpui-pre`) uses
+# library features that have not been stabilised: `std::mem::DropGuard` in the
+# runtime, `str::trim_prefix_suffix` in its macros. On stable it does not
+# compile at all — the errors are E0658, not warnings — and there is no feature
+# flag to turn them off.
+#
+# The date is pinned rather than tracking `nightly` so the toolchain cannot
+# change under a green build. Bump it deliberately, and re-run the workspace
+# tests when you do.
+[toolchain]
+channel = "nightly-2026-12-04"
+components = ["rustfmt", "clippy"]

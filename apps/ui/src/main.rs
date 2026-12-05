@@ -5,6 +5,17 @@
 //! file search window that needs a toolbar has lost the argument with
 //! Everything before it starts.
 //!
+//! # Why gpui-kit
+//!
+//! Two things in this window are hard to hand-roll and easy to get wrong: a
+//! text field that behaves like the platform's (IME, undo, selection, dead
+//! keys) and a list that stays at 60 fps with half a million rows. The GPUI
+//! release ships neither — `input.rs` used to be 653 vendored lines from GPUI's
+//! own example, and the list rendered every row it was given. `gpui-kit`
+//! supplies both, at the price of a nightly toolchain (see
+//! `rust-toolchain.toml`) and a snapshot of GPUI that is not the crates.io
+//! release.
+//!
 //! # Why the search runs on the UI thread
 //!
 //! An IPC round trip is 22 µs and the worst query (`a` on 500k nodes) is
@@ -14,12 +25,6 @@
 //! a new one. When a query can exceed a frame budget, that trade flips — see
 //! the note in `docs/ROADMAP.md` about cancellation.
 //!
-//! # Why the input is polled rather than observed
-//!
-//! `TextInput` is vendored (see `input.rs`) and has no change event. Comparing
-//! the string once per frame is one memcmp of a few dozen bytes, and it cannot
-//! miss an edit the way a missed callback can.
-//!
 //! # Why the window is summoned rather than launched
 //!
 //! A file search is a reflex, not a task: the window should appear where the
@@ -28,16 +33,19 @@
 //! `summon.rs`). Esc dismisses; ⌘Q quits.
 
 mod hotkey;
-mod input;
 mod summon;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
-use gpui::prelude::*;
-use gpui::{
-    div, px, rgb, size, App, Application, Bounds, Context, Entity, Focusable, KeyBinding,
-    SharedString, Window, WindowBounds, WindowOptions,
+use gpui_kit::assets::Assets;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Icon, IconName, Theme, ThemeMode};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    div, px, rgb, size, uniform_list, App, Bounds, Context, Entity, KeyBinding, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 
 use fastfind_app::ipc::{Conn, Request};
@@ -45,101 +53,114 @@ use fastfind_app::paths::{default_db, find_index_dir, has_native};
 use fastfind_app::{MatchedField, SearchMode, SearchResult};
 
 use hotkey::Hotkey;
-use input::TextInput;
-use input::{
-    Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
-    SelectRight, ShowCharacterPalette,
-};
 
 const ROW: f32 = 26.0;
 
+/// How many rows one query returns.
+///
+/// The list virtualizes rendering but not the request: every row here is
+/// decoded from one JSON reply on every keystroke. 1000 rows is ~250 KB and
+/// about 2 ms, which is invisible next to the 3.9 ms worst-case query. Paging
+/// on scroll is the next step, not this one.
+const LIMIT: usize = 1000;
+
+gpui_kit::actions!(
+    fastfind,
+    [MoveUp, MoveDown, OpenSelected, Dismiss, ToggleMode]
+);
+
 fn main() {
-    Application::new().run(|cx: &mut App| {
-        // Same bindings as GPUI's own example: the platform's editing
-        // conventions are not ours to redesign.
-        cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, None),
-            KeyBinding::new("delete", Delete, None),
-            KeyBinding::new("left", Left, None),
-            KeyBinding::new("right", Right, None),
-            KeyBinding::new("shift-left", SelectLeft, None),
-            KeyBinding::new("shift-right", SelectRight, None),
-            KeyBinding::new("cmd-a", SelectAll, None),
-            KeyBinding::new("cmd-v", Paste, None),
-            KeyBinding::new("cmd-c", Copy, None),
-            KeyBinding::new("cmd-x", Cut, None),
-            KeyBinding::new("home", Home, None),
-            KeyBinding::new("end", End, None),
-            KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
-        ]);
+    gpui_kit::platform::application()
+        .with_assets(Assets)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            // Components read colours from the theme; without this the input
+            // renders in the light palette on our dark background.
+            Theme::change(ThemeMode::Dark, None, cx);
 
-        let (db, query, hotkey_spec) = parse_args();
+            // The input binds up/down/escape/tab in its own `Input` context,
+            // and GPUI resolves key bindings *before* dispatching the key to
+            // any listener — so a capture-phase handler on the root would
+            // never see them. At equal context depth the later registration
+            // wins, so binding after `init` takes these keys back. That
+            // ordering is load-bearing.
+            cx.bind_keys([
+                KeyBinding::new("up", MoveUp, Some("Input")),
+                KeyBinding::new("down", MoveDown, Some("Input")),
+                KeyBinding::new("enter", OpenSelected, Some("Input")),
+                KeyBinding::new("escape", Dismiss, Some("Input")),
+                KeyBinding::new("tab", ToggleMode, Some("Input")),
+            ]);
 
-        // Registered before the window exists: if the key is taken (another
-        // instance, another launcher) the window still opens, and the status
-        // bar carries the reason instead of the app failing to start.
-        let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
-            Ok(h) => (Some(h), None),
-            Err(e) => (None, Some(e)),
-        };
-        let hotkey_label = hotkey.as_ref().map(|h| h.label());
+            let (db, query, hotkey_spec) = parse_args();
 
-        // gpui 0.2.2 interprets `window_bounds` as device pixels on macOS:
-        // 760 gave a 380-point window on a 2x display. These are the physical
-        // dimensions for a 760x520 point window.
-        let bounds = Bounds::centered(None, size(px(1520.), px(1040.)), cx);
-        let window = cx
-            .open_window(
+            // Registered before the window exists: if the key is taken
+            // (another instance, another launcher) the window still opens, and
+            // the status bar carries the reason instead of the app failing to
+            // start.
+            let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(e)),
+            };
+            let hotkey_label = hotkey.as_ref().map(|h| h.label());
+
+            let bounds = Bounds::centered(None, size(px(760.), px(520.)), cx);
+            let (handle, view) = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1120.), px(640.))),
+                    window_min_size: Some(size(px(560.), px(320.))),
                     ..Default::default()
                 },
-                move |_, cx| {
-                    cx.new(|cx| FastFind::new(db, query.clone(), hotkey_label, hotkey_error, cx))
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        FastFind::new(window, db, query.clone(), hotkey_label, hotkey_error, cx)
+                    })
                 },
             )
             .expect("open window");
 
-        // The search field is the reason the window exists; typing must work
-        // before the first click. The title is not decoration: `summon.rs` uses
-        // it to find the window in AppKit.
-        window
-            .update(cx, |view, window, cx| {
-                window.set_window_title(summon::TITLE);
-                // The close button dismisses, it does not end the app. A
-                // launcher whose red button kills the process behind the
-                // hotkey is a launcher you have to restart to use again.
-                window.on_window_should_close(cx, |window, _cx| {
-                    summon::hide(window);
-                    false
-                });
-                view.focus_input(window, cx);
-            })
-            .ok();
+            // The search field is the reason the window exists; typing must
+            // work before the first click. The title is not decoration:
+            // `summon.rs` uses it to find the window in AppKit.
+            handle
+                .update(cx, |_, window, cx| {
+                    window.set_window_title(summon::TITLE);
+                    // The close button dismisses, it does not end the app. A
+                    // launcher whose red button kills the process behind the
+                    // hotkey is a launcher you have to restart to use again.
+                    window.on_window_should_close(cx, |window, _cx| {
+                        summon::hide(window);
+                        false
+                    });
+                    view.update(cx, |view, cx| view.focus_input(window, cx));
+                })
+                .ok();
 
-        // One foreground task owns the hotkey for the life of the app. It
-        // awaits a channel the listener thread feeds, so it costs nothing
-        // while the window is hidden.
-        if let Some(hotkey) = hotkey {
-            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-                loop {
-                    hotkey.next_press().await;
-                    // A closed window ends the loop; `Err` means the app is
-                    // going away, not that this press was lost.
-                    if window
-                        .update(cx, |view, window, cx| view.toggle(window, cx))
-                        .is_err()
-                    {
-                        break;
+            // One foreground task owns the hotkey for the life of the app. It
+            // awaits a channel the listener thread feeds, so it costs nothing
+            // while the window is hidden.
+            if let Some(hotkey) = hotkey {
+                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+                    loop {
+                        hotkey.next_press().await;
+                        // A closed window ends the loop; `Err` means the app is
+                        // going away, not that this press was lost.
+                        let toggled = handle
+                            .update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.toggle(window, cx))
+                            })
+                            .is_ok();
+                        if !toggled {
+                            break;
+                        }
                     }
-                }
-            })
-            .detach();
-        }
+                })
+                .detach();
+            }
 
-        cx.activate(true);
-    });
+            cx.activate(true);
+        });
 }
 
 fn parse_args() -> (PathBuf, String, String) {
@@ -180,41 +201,62 @@ fn parse_args() -> (PathBuf, String, String) {
 
 struct FastFind {
     conn: Option<Conn>,
-    input: Entity<TextInput>,
-    results: Vec<SearchResult>,
+    input: Entity<InputState>,
+    /// Shared with the list's render closure, which outlives the frame.
+    results: Rc<Vec<SearchResult>>,
+    list: UniformListScrollHandle,
     selected: usize,
+    /// Set when the selection moves; the list scrolls on the next frame and
+    /// then clears it, so user scrolling is not fought every frame.
+    scroll_to: Option<usize>,
     nodes: usize,
     took_ms: f64,
     mode: SearchMode,
     /// One line shown when something is wrong, or a hint when nothing is.
     notice: Option<String>,
-    last_query: String,
     /// The summoning key as the user reads it, when it registered.
     hotkey: Option<String>,
 }
 
 impl FastFind {
     fn new(
+        window: &mut Window,
         db: PathBuf,
         query: String,
         hotkey: Option<String>,
         startup_notice: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| TextInput::new(cx).with_content(query.clone()));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        if !query.is_empty() {
+            // `set_value` suppresses the change event, so this does not fire a
+            // search before the connection exists.
+            input.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
+        }
         let (conn, notice) = connect_or_spawn(&db);
         let mut this = Self {
             conn,
             input,
-            results: Vec::new(),
+            results: Rc::new(Vec::new()),
+            list: UniformListScrollHandle::new(),
             selected: 0,
+            scroll_to: None,
             nodes: 0,
             took_ms: 0.0,
             mode: SearchMode::Filename,
             notice: startup_notice.or(notice),
-            last_query: String::new(),
             hotkey,
         };
+
+        // Typing is the only input event that matters, and it is the one event
+        // the component does emit — no per-frame string comparison.
+        cx.subscribe(&this.input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search(cx);
+            }
+        })
+        .detach();
+
         this.search(cx);
         this
     }
@@ -230,7 +272,8 @@ impl FastFind {
             summon::show(window);
             window.activate_window();
             self.focus_input(window, cx);
-            self.input.update(cx, |input, cx| input.select_all_text(cx));
+            self.input
+                .update(cx, |input, cx| input.select_all(window, cx));
             cx.notify();
         } else {
             summon::hide(window);
@@ -238,20 +281,21 @@ impl FastFind {
     }
 
     fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = self.input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).content().to_string();
+        let query = self.input.read(cx).value().to_string();
         // `Query::parse("")` produces an expression that matches nothing, so an
         // empty box would clear the list anyway — just say so without the round
-        // trip. Everything shows every file here; we show a prompt, because 200
+        // trip. Everything shows every file here; we show a prompt, because
         // arbitrary rows are not information.
         if query.trim().is_empty() {
-            self.results.clear();
+            self.results = Rc::new(Vec::new());
             self.selected = 0;
+            self.scroll_to = None;
             self.took_ms = 0.0;
+            cx.notify();
             return;
         }
         let Some(conn) = self.conn.as_mut() else {
@@ -260,7 +304,7 @@ impl FastFind {
         let req = Request {
             query,
             mode: self.mode,
-            limit: 200,
+            limit: LIMIT,
             offset: 0,
             filters: Vec::new(),
             snippets: false,
@@ -271,8 +315,9 @@ impl FastFind {
                 self.notice = None;
                 if let Some(resp) = reply.response {
                     self.took_ms = resp.took_ms;
-                    self.results = resp.results;
+                    self.results = Rc::new(resp.results);
                     self.selected = 0;
+                    self.scroll_to = Some(0);
                     if let Some(w) = resp.warnings.first() {
                         self.notice = Some(w.clone());
                     }
@@ -286,6 +331,7 @@ impl FastFind {
                 self.notice = Some(format!("daemon lost: {e}"));
             }
         }
+        cx.notify();
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -293,8 +339,12 @@ impl FastFind {
             return;
         }
         let last = self.results.len() - 1;
-        let next = (self.selected as isize + delta).clamp(0, last as isize);
-        self.selected = next as usize;
+        let next = (self.selected as isize + delta).clamp(0, last as isize) as usize;
+        if next == self.selected {
+            return;
+        }
+        self.selected = next;
+        self.scroll_to = Some(next);
         cx.notify();
     }
 
@@ -304,23 +354,17 @@ impl FastFind {
         }
     }
 
-    fn set_mode(&mut self, mode: SearchMode, cx: &mut Context<Self>) {
-        self.mode = mode;
+    fn toggle_mode(&mut self, cx: &mut Context<Self>) {
+        self.mode = match self.mode {
+            SearchMode::Filename => SearchMode::Combined,
+            _ => SearchMode::Filename,
+        };
         self.search(cx);
-        cx.notify();
     }
 }
 
 impl Render for FastFind {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Poll for edits. See the module note for why this is not an event.
-        let now_query = self.input.read(cx).content().to_string();
-        if now_query != self.last_query {
-            self.last_query = now_query;
-            self.search(cx);
-        }
-
-        let can_fulltext = self.mode != SearchMode::Filename || self.notice.is_none();
         let nodes = self.nodes;
         let took = self.took_ms;
         let mode = self.mode;
@@ -328,33 +372,43 @@ impl Render for FastFind {
         let selected = self.selected;
         let notice = self.notice.clone();
         let hotkey = self.hotkey.clone();
-        let results = std::mem::take(&mut self.results);
+        let empty_query = self.input.read(cx).value().trim().is_empty();
+        let results = Rc::clone(&self.results);
+        let scroll_to = self.scroll_to.take();
 
-        let rows: Vec<_> = results
-            .iter()
-            .enumerate()
-            .map(|(i, r)| row(i, r, i == selected))
-            .collect();
+        // The list has to be a direct child of the window's flex column.
+        // Nested one level deeper — inside a `flex_1` wrapper — its measured
+        // height comes out as zero and it paints nothing, because the
+        // wrapper's `flex-basis: 0` is what the inner layout is measured
+        // against.
+        let list = uniform_list("results", count, move |range, _window, _cx| {
+            range
+                .map(|i| row(i, &results[i], i == selected))
+                .collect::<Vec<_>>()
+        })
+        .flex_1()
+        .track_scroll(&self.list);
+        if let Some(target) = scroll_to {
+            self.list.scroll_to_item(target, ScrollStrategy::Nearest);
+        }
 
-        let body = div()
-            .id("results")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .children(rows)
-            .when(results.is_empty(), |d| {
-                d.child(div().p_4().text_sm().text_color(rgb(0x6b7280)).child(
-                    if self.last_query.is_empty() {
-                        "Type to search."
-                    } else {
-                        "No matches."
-                    },
-                ))
-            });
-
-        self.results = results;
+        // An empty list would take the space and say nothing, so the hint
+        // replaces it rather than sitting above it.
+        let body = if count == 0 {
+            div()
+                .flex_1()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(0x6b7280))
+                .child(if empty_query {
+                    "Type to search."
+                } else {
+                    "No matches."
+                })
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
 
         div()
             .flex()
@@ -363,40 +417,27 @@ impl Render for FastFind {
             .overflow_hidden()
             .bg(rgb(0x111318))
             .text_color(rgb(0xe6e8ec))
-            .font_family("PingFang SC")
-            .track_focus(&cx.focus_handle())
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "down" => this.move_selection(1, cx),
-                    "up" => this.move_selection(-1, cx),
-                    "enter" => this.open_selected(),
-                    // Esc dismisses the window, it does not end the app.
-                    // ⌘Q is still there for that, and the daemon outlives
-                    // both.
-                    "escape" => summon::hide(window),
-                    "tab" => this.set_mode(
-                        match this.mode {
-                            SearchMode::Filename => SearchMode::Combined,
-                            _ => SearchMode::Filename,
-                        },
-                        cx,
-                    ),
-                    _ => {}
-                }
-            }))
             .child(
                 // Search bar.
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
                     .px_4()
-                    .py_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(rgb(0x232733))
-                    .child(div().text_color(rgb(0x6b7280)).child("⌕"))
-                    .child(div().flex_1().child(self.input.clone())),
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size_4()
+                            .text_color(rgb(0x6b7280)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .ml_2()
+                            .child(Input::new(&self.input).appearance(false).bordered(false)),
+                    ),
             )
             .child(body)
             .child(
@@ -418,9 +459,9 @@ impl Render for FastFind {
                             .flex_row()
                             .flex_shrink_0()
                             .gap_3()
-                            .child(format!("{} of {}", count, num(nodes as u64)))
+                            .child(format!("{} of {}", num(count as u64), num(nodes as u64)))
                             .child(format!("{:.1} ms", took))
-                            .child(mode_label(mode, can_fulltext)),
+                            .child(mode_label(mode)),
                     )
                     .child(
                         div()
@@ -444,35 +485,54 @@ impl Render for FastFind {
                             .child("↑↓ ⏎ · tab · esc"),
                     ),
             )
+            .on_action(cx.listener(|this, _: &MoveDown, _window, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &MoveUp, _window, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &OpenSelected, _window, _cx| this.open_selected()))
+            .on_action(cx.listener(|_this, _: &Dismiss, window, _cx| summon::hide(window)))
+            .on_action(cx.listener(|this, _: &ToggleMode, _window, cx| this.toggle_mode(cx)))
     }
 }
 
 fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
     let content_hit = r.matched.contains(&MatchedField::Content);
+    let path = SharedString::from(r.path.clone());
     div()
         .id(("row", index))
         .flex()
         .flex_row()
         .items_center()
+        // `w_full` is what makes `flex_1` mean anything here: the list lays
+        // each row out at its *content* size, so without a width the path
+        // column takes its natural width and pushes the size column off the
+        // right edge.
+        .w_full()
         .gap_3()
         .h(px(ROW))
         .px_4()
         .text_sm()
         .when(selected, |d| d.bg(rgb(0x1f2937)))
         .hover(|d| d.bg(rgb(0x181d26)))
+        .on_click(move |_, _window, _cx| open_path(&path))
         .child(
+            // `min_w_0` is what makes the fixed width hold: a flex item's
+            // default `min-width: auto` is the min-content width of its text,
+            // so a long file name widens the column and shoves the path right.
             div()
                 .w(px(200.0))
+                .min_w_0()
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .child(SharedString::from(r.name.clone())),
         )
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(rgb(0x8b93a7))
                 .child(SharedString::from(r.path.clone())),
         )
@@ -492,11 +552,11 @@ fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
         )
 }
 
-fn mode_label(mode: SearchMode, _fulltext_possible: bool) -> String {
+fn mode_label(mode: SearchMode) -> &'static str {
     match mode {
-        SearchMode::Filename => "filename".into(),
-        SearchMode::FullText => "fulltext".into(),
-        SearchMode::Combined => "combined".into(),
+        SearchMode::Filename => "filename",
+        SearchMode::FullText => "fulltext",
+        SearchMode::Combined => "combined",
     }
 }
 

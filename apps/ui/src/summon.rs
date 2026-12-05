@@ -15,10 +15,11 @@
 //!
 //! # Why the title
 //!
-//! GPUI 0.2 exposes no native window handle, so the window is found by title
-//! in `NSApp.windows`. That means the title is load-bearing: [`TITLE`] is set
-//! once at startup and must not be changed. The window draws no titlebar, so
-//! the string is never seen.
+//! GPUI exposes no native window handle (neither the 0.2 release nor the
+//! `gpui-pre` snapshot the UI now builds against), so the window is found by
+//! title in `NSApp.windows`. That means the title is load-bearing: [`TITLE`] is
+//! set once at startup and must not be changed. The window draws no titlebar,
+//! so the string is never seen.
 
 /// The window's title, used as its identity in AppKit. Set once in `main`.
 pub const TITLE: &str = "fastFind";
@@ -30,12 +31,12 @@ pub fn is_hidden() -> bool {
 
 /// Take the window off screen. The process, the daemon connection, the query
 /// and the selection all survive.
-pub fn hide(window: &mut gpui::Window) {
+pub fn hide(window: &mut gpui_kit::Window) {
     imp::hide(window)
 }
 
 /// Put the window back and give it focus.
-pub fn show(window: &mut gpui::Window) {
+pub fn show(window: &mut gpui_kit::Window) {
     imp::show(window)
 }
 
@@ -71,12 +72,12 @@ mod imp {
         !with_window(|w| w.isVisible()).unwrap_or(false)
     }
 
-    pub fn hide(_window: &mut gpui::Window) {
+    pub fn hide(_window: &mut gpui_kit::Window) {
         with_window(|w| w.orderOut(None));
     }
 
     #[allow(deprecated)]
-    pub fn show(_window: &mut gpui::Window) {
+    pub fn show(_window: &mut gpui_kit::Window) {
         with_window(|w| w.makeKeyAndOrderFront(None));
         // `makeKeyAndOrderFront:` orders the window but does not activate the
         // app; without this the window appears behind whatever had focus.
@@ -86,7 +87,7 @@ mod imp {
 
 /// Windows and X11 fallback.
 ///
-/// GPUI 0.2 exposes no way to hide a window on these platforms, and `activate`
+/// GPUI exposes no way to hide a window on these platforms, and `activate`
 /// does not undo a minimize, so the toggle degrades to minimize-and-activate.
 /// The state is kept locally because there is nothing to ask. `docs/ROADMAP.md`
 /// tracks the real implementation.
@@ -100,12 +101,12 @@ mod imp {
         HIDDEN.load(Ordering::Relaxed)
     }
 
-    pub fn hide(window: &mut gpui::Window) {
+    pub fn hide(window: &mut gpui_kit::Window) {
         HIDDEN.store(true, Ordering::Relaxed);
         window.minimize_window();
     }
 
-    pub fn show(window: &mut gpui::Window) {
+    pub fn show(window: &mut gpui_kit::Window) {
         HIDDEN.store(false, Ordering::Relaxed);
         window.activate_window();
     }

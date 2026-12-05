@@ -38,11 +38,11 @@ load = 16.8 ms      search = 0.06 ms
 
 **验收**：`search` 走 socket 时 P50 < 1 ms（含 IPC 往返）；kill -9 daemon 后下一次 `search` 仍能返回正确结果（回落生效）；daemon 启动时 catchup 完成前不接受查询（返回 `warming up` 而不是空结果）。
 
-### B. 桌面 UI — **已完成（GPUI），见 [`PHASE7.md`](PHASE7.md) / [`PHASE8.md`](PHASE8.md)**
+### B. 桌面 UI — **已完成（GPUI + gpui-kit），见 [`PHASE7.md`](PHASE7.md) / [`PHASE8.md`](PHASE8.md) / [`PHASE9.md`](PHASE9.md)**
 
 **证据**：没有 UI 就没有用户。这是唯一一条不来自测量的结论，也是最贵的一条。
 
-**结果**：GPUI 窗口，搜索框 + 结果列表 + 键盘导航，自动连接/拉起 daemon。代价：Metal 工具链 838 MB、vendored 653 行文本输入。全局热键已完成（Phase 8，⌘⇧Space，Carbon，无需辅助功能权限）；未做虚拟化、多卷、CI 覆盖。
+**结果**：GPUI 窗口，搜索框 + 结果列表 + 键盘导航，自动连接/拉起 daemon。全局热键已完成（Phase 8，⌘⇧Space，Carbon，无需辅助功能权限）。Phase 9 迁移到 `gpui-kit`：输入框换成组件库的（删掉 vendored 653 行），列表换成 `uniform_list` 虚拟列表（1000 行只画视口内十几行），代价是整个工作区钉到 nightly 一个具体日期。仍未做：滚动分页、多卷、CI 构建 UI、Windows/Linux 真隐藏。
 
 **技术选型的真实取舍**（方案文档写的是 Tauri 2 + Svelte，值得重新评估）：
 
@@ -104,7 +104,8 @@ A (daemon) ✓  ──→  B (UI, GPUI) ✓  ──→  D (热键) ✓  ──�
 | Windows `size`/`modified` | 有人在 Windows 上抱怨排序不准 | 中（要裸读 `$MFT`） |
 | 10M 落盘改追加日志 | 真的有人索引 1000 万文件 | 大 |
 | P1 提取器（PDF/Office） | 用户问"为什么搜不到 PDF 里的字" | 中（每格式一个 crate） |
-| gpui-kit / 组件库 | 上游修掉 `trim_prefix_suffix` | 大（要迁移到 `gpui-pre 0.3`，等于重写 UI） |
+| 结果分页（滚动到底继续取） | 有人抱怨 1000 行不够用 | 小（`offset` 已经在协议里） |
+| CI 构建 UI | 想在 CI 上拦住 UI 的编译错误 | 中（macOS runner + Metal 工具链） |
 | Windows/Linux 真隐藏窗口 | 有人在这两个平台上用热键 | 中（GPUI 0.2 无 API，要么等上游要么直接动 `ShowWindow`/X11） |
 
 ## 4. 明确不做
