@@ -50,6 +50,7 @@ use gpui_kit::{
 
 use fastfind_app::ipc::{Conn, Request};
 use fastfind_app::paths::{default_db, find_index_dir, has_native};
+use fastfind_app::single;
 use fastfind_app::{MatchedField, SearchMode, SearchResult};
 
 use hotkey::Hotkey;
@@ -70,9 +71,25 @@ gpui_kit::actions!(
 );
 
 fn main() {
+    let (db, query, hotkey_spec) = parse_args();
+
+    // Before GPUI is even initialised: a second launch must not build a window
+    // it cannot make reachable. `crates/app/src/single.rs` explains why this is
+    // a file lock rather than an "is there a socket file" check.
+    let owner = match single::claim(&db, &query) {
+        single::Role::Primary(p) => p,
+        // The other window has been told to show itself. Nothing left to do,
+        // and a success, because the user's intent — see the window — happened.
+        single::Role::HandedOff => return,
+        single::Role::Refused(why) => {
+            eprintln!("fastfind-ui: {why}");
+            std::process::exit(1);
+        }
+    };
+
     gpui_kit::platform::application()
         .with_assets(Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             // Components read colours from the theme; without this the input
             // renders in the light palette on our dark background.
@@ -92,10 +109,8 @@ fn main() {
                 KeyBinding::new("tab", ToggleMode, Some("Input")),
             ]);
 
-            let (db, query, hotkey_spec) = parse_args();
-
             // Registered before the window exists: if the key is taken
-            // (another instance, another launcher) the window still opens, and
+            // (another launcher, another index) the window still opens, and
             // the status bar carries the reason instead of the app failing to
             // start.
             let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
@@ -136,6 +151,31 @@ fn main() {
                     view.update(cx, |view, cx| view.focus_input(window, cx));
                 })
                 .ok();
+
+            // The claim token lives here rather than in a local: `run` returns
+            // as soon as setup finishes, and a dropped token would release the
+            // lock while the window is still on screen — so the next launch
+            // would open a second one. This task never completes.
+            cx.spawn({
+                // `handle` is `Copy`; only the entity needs cloning.
+                let view = view.clone();
+                async move |cx: &mut gpui_kit::AsyncApp| {
+                    // `owner` is captured by the `move`, which is the point:
+                    // it is alive for as long as this task is, and this task
+                    // outlives the window.
+                    while let Ok(request) = owner.requests.recv().await {
+                        let reached = handle
+                            .update(cx, |_, window, cx| {
+                                view.update(cx, |view, cx| view.handoff(request.query, window, cx))
+                            })
+                            .is_ok();
+                        if !reached {
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
 
             // One foreground task owns the hotkey for the life of the app. It
             // awaits a channel the listener thread feeds, so it costs nothing
@@ -212,8 +252,18 @@ struct FastFind {
     nodes: usize,
     took_ms: f64,
     mode: SearchMode,
-    /// One line shown when something is wrong, or a hint when nothing is.
-    notice: Option<String>,
+    /// Set once, at startup, and never cleared: the hotkey did not register,
+    /// the index is missing, the daemon would not start. All of these stay true
+    /// for the life of the process, so a later success must not erase them.
+    ///
+    /// This used to share one slot with the query warning below, and
+    /// `search()` cleared that slot on success — so the first keystroke deleted
+    /// the only evidence of why the hotkey was dead, and the window went quiet.
+    startup: Option<String>,
+    /// The last thing that went wrong with a *query*: a warning from the
+    /// engine, a filter it could not parse, a daemon that went away. Replaced
+    /// on every search, because the next search answers this one.
+    query_notice: Option<String>,
     /// The summoning key as the user reads it, when it registered.
     hotkey: Option<String>,
 }
@@ -244,7 +294,8 @@ impl FastFind {
             nodes: 0,
             took_ms: 0.0,
             mode: SearchMode::Filename,
-            notice: startup_notice.or(notice),
+            startup: startup_notice.or(notice),
+            query_notice: None,
             hotkey,
         };
 
@@ -269,15 +320,36 @@ impl FastFind {
     /// is the behaviour of every other launcher.
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if summon::is_hidden() {
-            summon::show(window);
-            window.activate_window();
-            self.focus_input(window, cx);
-            self.input
-                .update(cx, |input, cx| input.select_all(window, cx));
-            cx.notify();
+            self.reveal(window, cx);
         } else {
             summon::hide(window);
         }
+    }
+
+    /// Put the window in front of the eyes that asked for it.
+    fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        summon::show(window);
+        window.activate_window();
+        self.focus_input(window, cx);
+        self.input
+            .update(cx, |input, cx| input.select_all(window, cx));
+        cx.notify();
+    }
+
+    /// A second launch asked for the window — see `single.rs`.
+    ///
+    /// This is the hotkey with a payload: a launch that carries `--query` puts
+    /// its text in the box, which is what makes `fastfind-ui -q report`
+    /// mean something when the app is already running.
+    fn handoff(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !query.is_empty() && query != self.input.read(cx).value() {
+            self.input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+            // `set_value` suppresses the change event, so the search a human
+            // typing would have triggered has to be asked for explicitly.
+            self.search(cx);
+        }
+        self.reveal(window, cx);
     }
 
     fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -312,23 +384,27 @@ impl FastFind {
         match conn.send(&req) {
             Ok(reply) if reply.ok => {
                 self.nodes = reply.nodes;
-                self.notice = None;
+                // Only the query slot: a startup problem is not answered by a
+                // query succeeding.
+                self.query_notice = None;
                 if let Some(resp) = reply.response {
                     self.took_ms = resp.took_ms;
                     self.results = Rc::new(resp.results);
                     self.selected = 0;
                     self.scroll_to = Some(0);
                     if let Some(w) = resp.warnings.first() {
-                        self.notice = Some(w.clone());
+                        self.query_notice = Some(w.clone());
                     }
                 }
             }
-            Ok(reply) => self.notice = reply.error,
+            Ok(reply) => {
+                self.query_notice = Some(reply.error.unwrap_or_else(|| "the query failed".into()));
+            }
             Err(e) => {
                 // The daemon went away: say so once, keep the last results on
                 // screen rather than blanking the window.
                 self.conn = None;
-                self.notice = Some(format!("daemon lost: {e}"));
+                self.query_notice = Some(format!("daemon lost: {e}"));
             }
         }
         cx.notify();
@@ -370,7 +446,8 @@ impl Render for FastFind {
         let mode = self.mode;
         let count = self.results.len();
         let selected = self.selected;
-        let notice = self.notice.clone();
+        let notice = self.query_notice.clone();
+        let startup = self.startup.clone();
         let hotkey = self.hotkey.clone();
         let empty_query = self.input.read(cx).value().trim().is_empty();
         let results = Rc::clone(&self.results);
@@ -410,7 +487,7 @@ impl Render for FastFind {
             list.into_any_element()
         };
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -439,57 +516,79 @@ impl Render for FastFind {
                             .child(Input::new(&self.input).appearance(false).bordered(false)),
                     ),
             )
-            .child(body)
-            .child(
-                // Status bar.
+            .child(body);
+
+        // A startup problem is not a status line. It is true for the life of
+        // the process, it is the answer to "why does the hotkey do nothing",
+        // and it gets its own row so that neither the status bar's overflow nor
+        // a later query warning can take it off screen.
+        if let Some(problem) = startup {
+            root = root.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .px_4()
                     .py_1()
                     .border_t_1()
-                    .border_color(rgb(0x232733))
+                    .border_color(rgb(0x3a2226))
+                    .bg(rgb(0x1c1417))
                     .text_xs()
-                    .text_color(rgb(0x8b93a7))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_shrink_0()
-                            .gap_3()
-                            .child(format!("{} of {}", num(count as u64), num(nodes as u64)))
-                            .child(format!("{:.1} ms", took))
-                            .child(mode_label(mode)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_1()
-                            .justify_end()
-                            .gap_3()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .children(
-                                notice.map(|n| {
-                                    div().text_color(rgb(0xd97757)).child(truncate(&n, 48))
-                                }),
-                            )
-                            .children(hotkey.map(|k| {
-                                div()
-                                    .text_color(rgb(0x5f6a7d))
-                                    .child(format!("{k} to summon"))
-                            }))
-                            .child("↑↓ ⏎ · tab · esc"),
-                    ),
-            )
-            .on_action(cx.listener(|this, _: &MoveDown, _window, cx| this.move_selection(1, cx)))
-            .on_action(cx.listener(|this, _: &MoveUp, _window, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, _window, _cx| this.open_selected()))
-            .on_action(cx.listener(|_this, _: &Dismiss, window, _cx| summon::hide(window)))
-            .on_action(cx.listener(|this, _: &ToggleMode, _window, cx| this.toggle_mode(cx)))
+                    .text_color(rgb(0xf87171))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(truncate(&problem, 140)),
+            );
+        }
+
+        root.child(
+            // Status bar.
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_1()
+                .border_t_1()
+                .border_color(rgb(0x232733))
+                .text_xs()
+                .text_color(rgb(0x8b93a7))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .gap_3()
+                        .child(format!("{} of {}", num(count as u64), num(nodes as u64)))
+                        .child(format!("{:.1} ms", took))
+                        .child(mode_label(mode)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .justify_end()
+                        .gap_3()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .children(
+                            notice.map(|n| div().text_color(rgb(0xd97757)).child(truncate(&n, 48))),
+                        )
+                        .children(hotkey.map(|k| {
+                            div()
+                                .text_color(rgb(0x5f6a7d))
+                                .child(format!("{k} to summon"))
+                        }))
+                        .child("↑↓ ⏎ · tab · esc"),
+                ),
+        )
+        .on_action(cx.listener(|this, _: &MoveDown, _window, cx| this.move_selection(1, cx)))
+        .on_action(cx.listener(|this, _: &MoveUp, _window, cx| this.move_selection(-1, cx)))
+        .on_action(cx.listener(|this, _: &OpenSelected, _window, _cx| this.open_selected()))
+        .on_action(cx.listener(|_this, _: &Dismiss, window, _cx| summon::hide(window)))
+        .on_action(cx.listener(|this, _: &ToggleMode, _window, cx| this.toggle_mode(cx)))
     }
 }
 

@@ -4,7 +4,7 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 9 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口、全局热键唤出、组件库与虚拟列表，全链路可用。
+**Phase 10 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口、全局热键唤出、组件库与虚拟列表、单实例与请求交接，全链路可用。
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
@@ -17,6 +17,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
 - [`docs/PHASE9.md`](docs/PHASE9.md) — 迁移到 gpui-kit：nightly 工具链、虚拟列表的四个布局坑、按键绑定先于事件监听
+- [`docs/PHASE10.md`](docs/PHASE10.md) — 单实例：`flock` 为什么比「socket 文件在不在」可靠、交接协议、错误被成功路径擦掉
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — 方向与取舍
 
 ```
@@ -97,16 +98,19 @@ a b   a | b   !a   (a|b) c
 | `crates/core` | 平台无关：FileTable / NamePool / trigram 索引 / 查询引擎 / 快照 / 恢复判定 / 增量更新（`live.rs`）/ 停机差异（`catchup.rs`）/ 文件身份（`identity.rs`） |
 | `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历与 mtime 探测、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW）、统一的 `FilesystemIndexer` 接口 |
 | `crates/content` | Tantivy 全文索引、CJK bigram 分词、文本提取与过滤、内容状态表 |
-| `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析 |
+| `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析；单实例锁与请求交接（`single`） |
 | `apps/cli` | `fastfind index\|content\|search\|serve\|catchup\|stats\|bench\|verify\|watch` |
-| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航（`gpui-kit` 组件，见 PHASE9） |
+| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航、启动错误常驻条（`gpui-kit` 组件，见 PHASE9/10） |
 
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui  # 124 tests（UI 需 Metal 工具链 + nightly，见 PHASE9）
-cargo check --target x86_64-pc-windows-msvc   # Windows FFI 类型检查（可在 macOS 上跑）
+cargo test --workspace                        # 132 tests
+cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
+                                              # Windows FFI 类型检查（可在 macOS 上跑）
 ```
+
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），且不含测试 —— 单实例与交接逻辑在 `crates/app`，CI 会跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

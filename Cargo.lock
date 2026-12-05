@@ -1611,6 +1611,7 @@ dependencies = [
 name = "fastfind-app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "fastfind-content",
  "fastfind-core",
  "serde",

@@ -10,3 +10,7 @@ fastfind-core = { workspace = true }
 fastfind-content = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `single` hands a second launch's request to the first one across a thread
+# boundary; the UI awaits the receiving end from a GPUI task. Already in the
+# dependency graph via `apps/ui`, so this adds no build units.
+async-channel = "2"

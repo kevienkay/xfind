@@ -153,13 +153,23 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Where the daemon listens for one index directory.
-pub fn endpoint(db: &Path) -> PathBuf {
+/// A stable, path-safe name for one database.
+///
+/// Exposed because a second endpoint needs to agree with this one: the UI's
+/// single-instance lock is keyed by the same tag (see `apps/ui/src/single.rs`),
+/// and two hash functions that must agree are two hash functions that will
+/// eventually disagree.
+pub fn endpoint_tag(db: &Path) -> String {
     let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
-    let tag = format!(
+    format!(
         "{:016x}",
         fnv1a(canonical.as_os_str().to_string_lossy().as_bytes())
-    );
+    )
+}
+
+/// Where the daemon listens for one index directory.
+pub fn endpoint(db: &Path) -> PathBuf {
+    let tag = endpoint_tag(db);
     #[cfg(windows)]
     {
         PathBuf::from(format!(r"\\.\pipe\fastfind-{tag}"))
