@@ -115,11 +115,11 @@ fn rename_keeps_node_identity() {
     b.upsert(1, 1, "/", 0, 0, 0, DIR);
     b.upsert(2, 1, "a", 0, 0, 0, DIR);
     b.upsert(3, 2, "old.txt", 10, 0, 0, 0);
-    let node_before = b.table.frn_map.get(3).unwrap();
+    let node_before = b.table.node_for_frn(3).unwrap();
 
     // Move + rename in one operation: FRN is unchanged, so it is an in-place edit.
     b.rename(3, 1, "new.txt");
-    let node_after = b.table.frn_map.get(3).unwrap();
+    let node_after = b.table.node_for_frn(3).unwrap();
     assert_eq!(node_before, node_after);
 
     let snap = b.finish();
@@ -746,8 +746,8 @@ fn a_live_update_keeps_the_stored_depth_correct() {
     b.upsert(4, 3, "c.txt", 10, now, now, 0);
     let live = LiveIndex::new(b.finish());
 
-    let depth = |frn: u64| live.read(|s| s.depth_of(s.table.frn_map.get(frn).unwrap()));
-    let path = |frn: u64| live.read(|s| s.path_of(s.table.frn_map.get(frn).unwrap()));
+    let depth = |frn: u64| live.read(|s| s.depth_of(s.table.node_for_frn(frn).unwrap()));
+    let path = |frn: u64| live.read(|s| s.path_of(s.table.node_for_frn(frn).unwrap()));
     assert_eq!(depth(1), 0);
     assert_eq!(depth(4), 3);
 

@@ -1252,6 +1252,69 @@ fn postings_report(snap: &fastfind_core::Snapshot) {
         );
     }
 
+    // A cap is not actually available: `postings()` returning `None` is read as
+    // "this trigram is in no name, so nothing matches", so truncating a list
+    // would turn queries into false negatives. Changing the *representation*
+    // keeps it exact, and that is the only option with a number worth having.
+    //
+    // Break-even is where a bitset over all name ids costs the same as a list
+    // of `k` u32s: `names/8 == 4k`, so `k == names/32`.
+    let bitset_bytes = (names as u64).div_ceil(8);
+    let break_even = (bitset_bytes / 4) as u32;
+    let fat: Vec<u32> = lens.iter().copied().filter(|&l| l > break_even).collect();
+    let fat_postings: u64 = fat.iter().map(|&l| l as u64).sum();
+    println!();
+    println!("  bitset representation");
+    println!(
+        "  bitset      {} each ({} names)",
+        human_bytes(bitset_bytes),
+        num(names as u64)
+    );
+    println!(
+        "  break-even  {} names  ->  {} lists over it",
+        num(break_even as u64),
+        num(fat.len() as u64)
+    );
+    println!(
+        "  as lists    {}   as bitsets {}",
+        human_bytes(fat_postings * 4),
+        human_bytes(fat.len() as u64 * bitset_bytes)
+    );
+    println!(
+        "  would save  {}",
+        human_bytes((fat_postings * 4).saturating_sub(fat.len() as u64 * bitset_bytes))
+    );
+
+    // The other exact representation: name ids are sorted within a list, so the
+    // gaps are small and a varint-encoded delta stream is much narrower than one
+    // u32 per posting. Costs a decode on the query path, so the number has to be
+    // worth it before that trade is made.
+    let mut varint = 0u64;
+    let mut dense_lists = 0u64;
+    for i in 0..lens.len() {
+        let list = snap.index.posting_list(i);
+        let mut prev = 0u32;
+        for &v in list {
+            varint += varint_len(v.wrapping_sub(prev)) as u64;
+            prev = v;
+        }
+        if !list.is_empty() && list[list.len() - 1] - list[0] < list.len() as u32 * 4 {
+            dense_lists += 1;
+        }
+    }
+    println!();
+    println!("  delta + varint");
+    println!(
+        "  as varints  {}   (vs {} as u32)",
+        human_bytes(varint),
+        human_bytes(total * 4)
+    );
+    println!(
+        "  would save  {}",
+        human_bytes((total * 4).saturating_sub(varint))
+    );
+    println!("  dense lists {}", num(dense_lists));
+
     // The worst offenders by name, because a cap is only defensible if the
     // lists it removes are the ones nobody could use.
     println!();
@@ -1277,6 +1340,16 @@ fn postings_report(snap: &fastfind_core::Snapshot) {
             human_bytes(len as u64 * 4)
         );
     }
+}
+
+/// LEB128 length of a value, without encoding it.
+fn varint_len(mut v: u32) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
 }
 
 fn cmd_bench(argv: &[String]) -> i32 {

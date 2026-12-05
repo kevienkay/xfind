@@ -103,7 +103,7 @@ impl Snapshot {
         if id.volume != self.volume_id {
             return None;
         }
-        let node = self.table.frn_map.get(id.platform)?;
+        let node = self.table.node_for_frn(id.platform)?;
         // `frn_map` is derived from the table, but a tombstoned node can still
         // be present in it; never hand out a node the evaluator would reject.
         if self.table.is_deleted(node) {
@@ -135,7 +135,7 @@ mod tests {
     /// `finish()` renumbers nodes into DFS order, so a test must never assume
     /// `NodeId == frn`. This is the point of the identity layer.
     fn node(snap: &Snapshot, frn: PlatformId) -> NodeId {
-        snap.table.frn_map.get(frn).unwrap()
+        snap.table.node_for_frn(frn).unwrap()
     }
 
     #[test]

@@ -126,10 +126,10 @@ impl<'a> Mutator<'a> {
         let parent = if parent_frn == frn {
             NODE_NONE
         } else {
-            self.snap.table.frn_map.get(parent_frn).unwrap_or(NODE_NONE)
+            self.snap.table.node_for_frn(parent_frn).unwrap_or(NODE_NONE)
         };
 
-        if let Some(node) = self.snap.table.frn_map.get(frn) {
+        if let Some(node) = self.snap.table.node_for_frn(frn) {
             let i = node as usize;
             let was_deleted = self.snap.table.flags[i] & FLAG_DELETED != 0;
             let renamed = self.snap.table.name[i] != nid;
@@ -194,7 +194,7 @@ impl<'a> Mutator<'a> {
 
     /// Tombstone one node. Descendants of a directory are handled in `finish`.
     pub fn remove(&mut self, frn: u64) {
-        let Some(node) = self.snap.table.frn_map.get(frn) else {
+        let Some(node) = self.snap.table.node_for_frn(frn) else {
             return;
         };
         if self.snap.table.is_deleted(node) {
@@ -214,14 +214,14 @@ impl<'a> Mutator<'a> {
     /// Rewrite name and/or location, keeping the node id. Returns `false` when
     /// the FRN is unknown (the caller should fall back to `upsert`).
     pub fn rename(&mut self, frn: u64, new_parent_frn: u64, new_name: &str) -> bool {
-        let Some(node) = self.snap.table.frn_map.get(frn) else {
+        let Some(node) = self.snap.table.node_for_frn(frn) else {
             return false;
         };
         let nid = self.snap.names.intern(new_name.as_bytes());
         let i = node as usize;
         self.snap.table.name[i] = nid;
         if new_parent_frn != frn {
-            if let Some(p) = self.snap.table.frn_map.get(new_parent_frn) {
+            if let Some(p) = self.snap.table.node_for_frn(new_parent_frn) {
                 if self.snap.table.parent[i] != p && is_dir(self.snap.table.attrs[i]) {
                     self.structure_dirty = true;
                 }
@@ -244,7 +244,7 @@ impl<'a> Mutator<'a> {
     /// did not change, so the index still finds this node, and search reads
     /// size/time straight from the table.
     pub fn touch(&mut self, frn: u64, size: u64, mtime: i64, attrs: Option<u32>) -> bool {
-        let Some(node) = self.snap.table.frn_map.get(frn) else {
+        let Some(node) = self.snap.table.node_for_frn(frn) else {
             return false;
         };
         let i = node as usize;
@@ -263,7 +263,7 @@ impl<'a> Mutator<'a> {
         if !self.pending.is_empty() {
             let mut still = Vec::new();
             for (node, pfrn) in std::mem::take(&mut self.pending) {
-                match self.snap.table.frn_map.get(pfrn) {
+                match self.snap.table.node_for_frn(pfrn) {
                     Some(p) if p != node => {
                         let i = node as usize;
                         self.snap.table.parent[i] = p;

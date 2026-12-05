@@ -14,15 +14,42 @@ use crate::model::*;
 /// Open-addressed `u64 FRN -> NodeId` map.
 ///
 /// `std::collections::HashMap` costs ~48 bytes/entry including control bytes and
-/// SipHash. With 10M files that is 500 MB we cannot afford; this is 12 bytes per
-/// slot at 0.7 load factor.
+/// SipHash. With 10M files that is 500 MB we cannot afford.
+///
+/// # Where the 96 MB went
+///
+/// The first version stored the FRN next to the NodeId — 12 bytes per slot —
+/// and sized itself at `1.5n` rounded up to a power of two. For 3.08M nodes
+/// that is 4.6M slots rounded to 8.39M, i.e. 2.7 slots per entry, i.e. 96 MB.
+///
+/// Two changes, and neither costs anything at query time because no query
+/// touches this structure:
+///
+/// 1. **The FRN is not stored.** A slot holds only the NodeId, and a probe
+///    confirms the hit by reading `frn[node]` out of the table's own column.
+///    That column exists and is already paid for; the map was keeping a second
+///    copy of 3M u64s.
+/// 2. **Capacity is not a power of two.** Rounding 4.6M up to 8.4M was most of
+///    the waste. Slot selection uses Lemire's multiply-shift instead of a mask,
+///    so any capacity works.
+///
+/// 96 MB becomes ~15 MB. The cost is one extra cache line per probe, and the
+/// probe and the node are usually created together so it is warm.
 #[derive(Clone, Default)]
 pub struct FrnMap {
-    keys: Vec<u64>,
-    vals: Vec<u32>,
-    mask: usize,
+    /// NodeId per slot, or `NO_SLOT`.
+    ///
+    /// The FRN lives in `FileTable::frn`, which is why every method here takes
+    /// that column as an argument.
+    slots: Vec<NodeId>,
+    /// Slot count as `u64` for the multiply-shift. Zero means "not allocated".
+    cap: u64,
     len: usize,
 }
+
+/// An empty slot. A real NodeId can only reach this after 4 billion nodes, and
+/// the table would have run out of address space first.
+const NO_SLOT: NodeId = u32::MAX;
 
 /// splitmix64 finalizer.
 ///
@@ -39,90 +66,98 @@ fn mix(z: u64) -> u64 {
 }
 
 impl FrnMap {
+    /// Lemire's fastrange: `hash % cap` without the division, and without
+    /// requiring `cap` to be a power of two.
     #[inline]
-    fn slot(key: u64, mask: usize) -> usize {
-        (mix(key) as usize) & mask
+    fn slot(key: u64, cap: u64) -> u64 {
+        ((mix(key) as u128 * cap as u128) >> 64) as u64
     }
 
     pub fn with_capacity(n: usize) -> Self {
-        // 1.5x, not 2x: `insert` grows at a 70% load factor, so 1.5n is already
-        // enough to never grow, and the next power of two rounds it up anyway.
-        // At 519k nodes the difference between 1.5x and 2x is 12 MB of resident
-        // memory doing nothing; at 10M it is 200 MB.
-        let cap = (n.max(16) * 3 / 2).next_power_of_two();
+        // 0.75 load, not 0.8: `insert` grows as soon as the table passes 0.8,
+        // and a table sized for exactly `n` entries sits *at* 0.8 when the nth
+        // one lands — so the last insert of a 3M-node rebuild doubled the whole
+        // map and then threw the old one away. A third more slots than entries
+        // leaves the headroom that costs 1 MB instead of 15.
+        let cap = (n.max(16) as u64 * 4 / 3).max(16);
         Self {
-            keys: vec![0; cap],
-            vals: vec![0; cap],
-            mask: cap - 1,
+            slots: vec![NO_SLOT; cap as usize],
+            cap,
             len: 0,
         }
     }
 
     #[inline]
-    pub fn get(&self, frn: u64) -> Option<NodeId> {
-        if self.keys.is_empty() || frn == 0 {
+    pub fn get(&self, frn_col: &[u64], frn: u64) -> Option<NodeId> {
+        if self.cap == 0 || frn == 0 {
             return None;
         }
-        let mut idx = Self::slot(frn, self.mask);
+        let mut idx = Self::slot(frn, self.cap);
         loop {
-            let k = self.keys[idx];
-            if k == 0 {
+            let node = self.slots[idx as usize];
+            if node == NO_SLOT {
                 return None;
             }
-            if k == frn {
-                return Some(self.vals[idx]);
+            if frn_col[node as usize] == frn {
+                return Some(node);
             }
-            idx = (idx + 1) & self.mask;
+            idx += 1;
+            if idx == self.cap {
+                idx = 0;
+            }
         }
     }
 
-    pub fn insert(&mut self, frn: u64, node: NodeId) {
+    pub fn insert(&mut self, frn_col: &[u64], frn: u64, node: NodeId) {
         if frn == 0 {
             return;
         }
-        if self.keys.is_empty() {
+        if self.cap == 0 {
             *self = Self::with_capacity(1024);
         }
-        let mut idx = Self::slot(frn, self.mask);
+        let mut idx = Self::slot(frn, self.cap);
         loop {
-            let k = self.keys[idx];
-            if k == 0 {
-                self.keys[idx] = frn;
-                self.vals[idx] = node;
+            let at = self.slots[idx as usize];
+            if at == NO_SLOT {
+                self.slots[idx as usize] = node;
                 self.len += 1;
-                if self.len * 10 > self.keys.len() * 7 {
-                    self.grow();
+                if self.len * 10 > self.slots.len() * 8 {
+                    self.grow(frn_col);
                 }
                 return;
             }
-            if k == frn {
-                self.vals[idx] = node;
+            if frn_col[at as usize] == frn {
+                self.slots[idx as usize] = node;
                 return;
             }
-            idx = (idx + 1) & self.mask;
+            idx += 1;
+            if idx == self.cap {
+                idx = 0;
+            }
         }
     }
 
-    fn grow(&mut self) {
-        let cap = (self.len * 2).next_power_of_two();
-        let mut keys = vec![0u64; cap];
-        let mut vals = vec![0u32; cap];
-        let mask = cap - 1;
-        for i in 0..self.keys.len() {
-            let k = self.keys[i];
-            if k == 0 {
+    fn grow(&mut self, frn_col: &[u64]) {
+        // Doubling leaves the new table at 0.4 load, so a steady drip of
+        // inserts does not rehash on every batch.
+        let cap = (self.len as u64 * 2 * 5 / 4).max(16);
+        let mut slots = vec![NO_SLOT; cap as usize];
+        for i in 0..self.slots.len() {
+            let node = self.slots[i];
+            if node == NO_SLOT {
                 continue;
             }
-            let mut idx = Self::slot(k, mask);
-            while keys[idx] != 0 {
-                idx = (idx + 1) & mask;
+            let mut idx = Self::slot(frn_col[node as usize], cap);
+            while slots[idx as usize] != NO_SLOT {
+                idx += 1;
+                if idx == cap {
+                    idx = 0;
+                }
             }
-            keys[idx] = k;
-            vals[idx] = self.vals[i];
+            slots[idx as usize] = node;
         }
-        self.keys = keys;
-        self.vals = vals;
-        self.mask = mask;
+        self.slots = slots;
+        self.cap = cap;
     }
 
     pub fn len(&self) -> usize {
@@ -130,8 +165,7 @@ impl FrnMap {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        // keys are u64, vals are u32 — the two columns are not the same width.
-        self.keys.capacity() * 8 + self.vals.capacity() * 4
+        self.slots.capacity() * 4
     }
 }
 
@@ -237,7 +271,7 @@ impl FileTable {
         // Callers that know the parent fix this up (`Mutator::upsert`); the DFS
         // layout recomputes the whole column.
         self.depth.push(0);
-        self.frn_map.insert(frn, node);
+        self.frn_map.insert(&self.frn, frn, node);
         node
     }
 
@@ -309,13 +343,25 @@ impl FileTable {
         self.depth.reserve_exact(extra);
     }
 
+    /// The node carrying this filesystem id, if it is in the table.
+    ///
+    /// This is the only way in: the map stores NodeIds and reads the FRN back
+    /// out of the `frn` column to confirm a hit, so it cannot be queried on its
+    /// own. A tombstoned node is still returned — callers check `is_deleted`,
+    /// because "the FRN is known but the file is gone" and "the FRN is unknown"
+    /// are different answers.
+    #[inline]
+    pub fn node_for_frn(&self, frn: u64) -> Option<NodeId> {
+        self.frn_map.get(&self.frn, frn)
+    }
+
     /// Rebuild the FRN map from the `frn` column (after deserialization).
     pub fn rebuild_frn_map(&mut self) {
         let mut map = FrnMap::with_capacity(self.len());
         for n in 0..self.len() {
             let frn = self.frn[n];
             if frn != 0 {
-                map.insert(frn, n as NodeId);
+                map.insert(&self.frn, frn, n as NodeId);
             }
         }
         self.frn_map = map;
@@ -535,7 +581,7 @@ pub fn link_parents(table: &mut FileTable, parent_frn: &[u64], roots: &mut Vec<N
     roots.clear();
     for node in 0..table.len() {
         let pfrn = parent_frn[node];
-        let parent = table.frn_map.get(pfrn);
+        let parent = table.node_for_frn(pfrn);
         match parent {
             Some(p) if p != node as NodeId => {
                 table.parent[node] = p;
@@ -618,14 +664,33 @@ mod tests {
 
     #[test]
     fn frn_map_roundtrip() {
+        // The map stores NodeIds and reads the FRN back out of this column, so
+        // the column has to exist alongside it. NodeId `i` carries FRN `i*7`.
+        let frn_col: Vec<u64> = (0..5000u64).map(|i| i * 7).collect();
         let mut m = FrnMap::with_capacity(8);
         for i in 1..5000u64 {
-            m.insert(i * 7, i as NodeId);
+            m.insert(&frn_col, i * 7, i as NodeId);
         }
         for i in 1..5000u64 {
-            assert_eq!(m.get(i * 7), Some(i as NodeId));
+            assert_eq!(m.get(&frn_col, i * 7), Some(i as NodeId));
         }
-        assert_eq!(m.get(3), None);
+        assert_eq!(m.get(&frn_col, 3), None);
+        // FRN 0 is "unknown" on every backend and must never be stored.
+        assert_eq!(m.get(&frn_col, 0), None);
+    }
+
+    #[test]
+    fn the_frn_map_stays_small() {
+        // The whole point of the rewrite: 4 bytes per slot at 0.75 load, not
+        // 12 bytes per slot at 2.7 slots per entry. 3M nodes used to cost
+        // 96 MB; the budget here is 17.
+        let n = 3_000_000usize;
+        let m = FrnMap::with_capacity(n);
+        assert!(
+            m.heap_bytes() <= 17 << 20,
+            "{} bytes for {n} nodes",
+            m.heap_bytes()
+        );
     }
 
     #[test]
@@ -655,7 +720,7 @@ mod tests {
         assert_eq!(t.parent[2], 1, "b.txt now points at a's new id");
         assert_eq!(t.frn[2], 3, "identity follows the node, not the position");
         assert!(t.is_root(0));
-        assert_eq!(t.frn_map.get(4), Some(3));
+        assert_eq!(t.node_for_frn(4), Some(3));
     }
 
     #[test]

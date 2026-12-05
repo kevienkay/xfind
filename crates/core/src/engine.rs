@@ -374,7 +374,7 @@ impl IndexBuilder {
         attrs: u32,
     ) -> NodeId {
         let nid = self.names.intern(name.as_bytes());
-        if let Some(node) = self.table.frn_map.get(frn) {
+        if let Some(node) = self.table.node_for_frn(frn) {
             let i = node as usize;
             self.table.name[i] = nid;
             self.table.size[i] = size;
@@ -393,14 +393,14 @@ impl IndexBuilder {
     }
 
     pub fn remove(&mut self, frn: u64) {
-        if let Some(node) = self.table.frn_map.get(frn) {
+        if let Some(node) = self.table.node_for_frn(frn) {
             self.table.mark_deleted(node);
         }
     }
 
     /// Rename in place; `new_parent_frn == parent_frn` keeps the location.
     pub fn rename(&mut self, frn: u64, new_parent_frn: u64, new_name: &str) -> bool {
-        match self.table.frn_map.get(frn) {
+        match self.table.node_for_frn(frn) {
             Some(node) => {
                 let i = node as usize;
                 self.table.name[i] = self.names.intern(new_name.as_bytes());

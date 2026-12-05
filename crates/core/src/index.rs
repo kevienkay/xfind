@@ -155,6 +155,13 @@ impl NameIndex {
         self.tri_keys[i]
     }
 
+    /// The posting list at position `i`, for diagnostics.
+    pub fn posting_list(&self, i: usize) -> &[u32] {
+        let lo = self.tri_offsets[i] as usize;
+        let hi = self.tri_offsets[i + 1] as usize;
+        &self.tri_ids[lo..hi]
+    }
+
     /// Release the trigram table's over-allocation.
     ///
     /// `build` sizes `tri_keys` at `pairs.len() / 4` before it knows how many
