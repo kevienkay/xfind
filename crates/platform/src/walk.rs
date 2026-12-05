@@ -640,7 +640,10 @@ mod tests {
         })
         .unwrap();
 
-        assert!(report.mounts > 0, "nothing under /System/Volumes was skipped");
+        assert!(
+            report.mounts > 0,
+            "nothing under /System/Volumes was skipped"
+        );
         // Descending into `Data` would be millions. A handful of top-level
         // entries is the only way this number stays small.
         assert!(
@@ -758,6 +761,40 @@ mod tests {
         let root = by_name(&base.to_string_lossy());
         assert_eq!(d1.1, root.0);
         assert_eq!(root.0, root.1, "root is self-parented");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Linux filenames are `&[u8]`, not UTF-8. A name like `caf\xe9.txt` is a
+    /// perfectly legal file and cannot be represented as a `str`, so `Entry`
+    /// carries it lossily — and the walk has to survive that rather than
+    /// skipping the file or panicking halfway through a disk.
+    ///
+    /// The replacement character is a limitation, not a design choice: such a
+    /// file is indexed and findable by its ASCII parts, but not by the byte that
+    /// was lost. Pinned here because the alternative (silently dropping the
+    /// entry) is indistinguishable from the file not existing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_name_is_indexed_lossily_instead_of_dropped() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = std::env::temp_dir().join(format!("ff-walk-nu-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let raw = OsStr::from_bytes(b"caf\xe9.txt");
+        fs::write(base.join(raw), b"x").unwrap();
+
+        let mut names: Vec<String> = Vec::new();
+        let report = scan(&base, &mut |e| names.push(e.name.to_string())).unwrap();
+
+        assert_eq!(report.files, 1, "the file was dropped: {names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("caf") && n.ends_with(".txt")),
+            "{names:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

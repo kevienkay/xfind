@@ -298,10 +298,7 @@ impl NameIndex {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        (self.by_name_offsets.capacity()
-            + self.by_name_ids.capacity()
-            + self.sorted.capacity())
-            * 4
+        (self.by_name_offsets.capacity() + self.by_name_ids.capacity() + self.sorted.capacity()) * 4
             + self.tri.capacity() * std::mem::size_of::<TriEntry>()
             + self.tri_bytes.capacity()
     }
@@ -356,7 +353,8 @@ impl NameIndex {
         &self.sorted[start..end]
     }
 
-    pub fn prefix_range(&self, names: &NamePool, prefix: &[u8]) -> (usize, usize) {        (
+    pub fn prefix_range(&self, names: &NamePool, prefix: &[u8]) -> (usize, usize) {
+        (
             self.lower_bound(names, prefix),
             self.prefix_end(names, prefix),
         )
@@ -567,7 +565,11 @@ mod tests {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "not ascending");
             // Every name id in the list must actually contain the trigram.
             let key = idx.trigram_at(i);
-            let tri = [((key >> 16) & 0xff) as u8, ((key >> 8) & 0xff) as u8, (key & 0xff) as u8];
+            let tri = [
+                ((key >> 16) & 0xff) as u8,
+                ((key >> 8) & 0xff) as u8,
+                (key & 0xff) as u8,
+            ];
             for nid in &list {
                 let name = crate::model::fold_bytes(names.get(*nid as NameId));
                 assert!(

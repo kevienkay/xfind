@@ -21,6 +21,11 @@ pub mod walk;
 
 pub mod watch;
 
+/// Windows-format parsing with no Win32 calls behind it: `USN_RECORD` layout and
+/// drive-letter paths. Compiled on every platform so the offsets are exercised
+/// by `cargo test` on macOS and Linux, not only on a Windows runner.
+pub mod ntfs;
+
 #[cfg(windows)]
 pub mod windows;
 

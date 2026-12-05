@@ -126,7 +126,10 @@ impl<'a> Mutator<'a> {
         let parent = if parent_frn == frn {
             NODE_NONE
         } else {
-            self.snap.table.node_for_frn(parent_frn).unwrap_or(NODE_NONE)
+            self.snap
+                .table
+                .node_for_frn(parent_frn)
+                .unwrap_or(NODE_NONE)
         };
 
         if let Some(node) = self.snap.table.node_for_frn(frn) {
@@ -594,7 +597,7 @@ mod tests {
     #[test]
     fn metadata_only_update_skips_the_delta() {
         let live = LiveIndex::new(base());
-        let mut m = live.write(|s| {
+        let m = live.write(|s| {
             let mut m = Mutator::new(s);
             m.touch(4, 999, 12, None);
             m.finish()

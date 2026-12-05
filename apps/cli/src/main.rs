@@ -543,7 +543,7 @@ fn usn_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Option<Vec<Change>>
     let mut out: Vec<Change> = Vec::new();
     let next = usn::read_changes(&vol, from_usn, info.journal_id, &mut |c| {
         let known = c.parent_frn == root_frn
-            || snap.table.frn_map.get(c.parent_frn).is_some()
+            || snap.table.node_for_frn(c.parent_frn).is_some()
             || in_scope.contains(&c.parent_frn)
             || c.frn == root_frn;
         if !known {
@@ -926,7 +926,10 @@ fn cmd_serve(argv: &[String]) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            eprintln!("a daemon is already serving {} — nothing to do", db.display());
+            eprintln!(
+                "a daemon is already serving {} — nothing to do",
+                db.display()
+            );
             0
         }
         Err(e) => {

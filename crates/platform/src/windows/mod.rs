@@ -10,9 +10,15 @@
 //! open cannot leave a half-built index behind.
 
 pub mod mft;
-pub mod record;
 pub mod usn;
 pub mod volume;
+
+/// The record parser and the drive-letter test are pure decoding, so they are
+/// compiled on every platform (see `crate::ntfs`). Re-exported under the old
+/// name so `super::record::...` keeps working and Windows-only code reads the
+/// same as it always did.
+pub use crate::ntfs as record;
+pub use crate::ntfs::drive_letter;
 
 use std::io;
 use std::path::Path;
@@ -33,17 +39,4 @@ pub fn scan_path(path: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<Scan
         }
     }
     crate::walk::scan(path, cb)
-}
-
-/// `C`, `C:`, `C:\`, `C:/` all identify drive C.
-pub fn drive_letter(path: &Path) -> Option<char> {
-    let s = path.as_os_str().to_string_lossy();
-    let b = s.as_bytes();
-    if b.len() >= 2 && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/') {
-        let c = b[0];
-        if c.is_ascii_alphabetic() {
-            return Some(c.to_ascii_uppercase() as char);
-        }
-    }
-    None
 }

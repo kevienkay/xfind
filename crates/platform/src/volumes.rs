@@ -72,9 +72,33 @@ impl Volume {
 
 /// Filesystem types that are not files a person searches.
 const SKIP_FS: &[&str] = &[
-    "devfs", "autofs", "nfs", "smbfs", "afpfs", "webdav", "fuse", "fusefs", "proc", "sysfs",
-    "devpts", "tmpfs", "cgroup", "cgroup2", "overlay", "squashfs", "ramfs", "debugfs", "tracefs",
-    "securityfs", "pstore", "bpf", "mqueue", "hugetlbfs", "configfs", "efivarfs", "binfmt_misc",
+    "devfs",
+    "autofs",
+    "nfs",
+    "smbfs",
+    "afpfs",
+    "webdav",
+    "fuse",
+    "fusefs",
+    "proc",
+    "sysfs",
+    "devpts",
+    "tmpfs",
+    "cgroup",
+    "cgroup2",
+    "overlay",
+    "squashfs",
+    "ramfs",
+    "debugfs",
+    "tracefs",
+    "securityfs",
+    "pstore",
+    "bpf",
+    "mqueue",
+    "hugetlbfs",
+    "configfs",
+    "efivarfs",
+    "binfmt_misc",
 ];
 
 fn worth_indexing(fs: &str) -> bool {
@@ -84,18 +108,21 @@ fn worth_indexing(fs: &str) -> bool {
 
 /// Mount points that are the OS's own plumbing rather than the user's data.
 fn is_system_internal(mount: &str) -> bool {
+    // `starts_with("/proc")` would also swallow `/process-data`; a prefix test on
+    // a path has to end at a separator to mean "under".
+    let under = |p: &str| mount == p || mount.starts_with(&format!("{p}/"));
     // macOS: the data volume is already visible through `/` via firmlinks, and
     // the others hold the OS image, the VM swapfile and update staging.
-    mount.starts_with("/System/Volumes/")
+    under("/System/Volumes")
         // macOS: `/private` is where the OS mounts transient images — an
         // installer `.dmg`, the Metal toolchain cryptex. Real disks never land
         // there; `/tmp` and `/var` are symlinks into it, not mount points.
-        || mount.starts_with("/private/")
+        || under("/private")
         // Linux: kernel and container plumbing.
-        || mount.starts_with("/proc")
-        || mount.starts_with("/sys")
-        || mount.starts_with("/dev")
-        || mount.starts_with("/run/")
+        || under("/proc")
+        || under("/sys")
+        || under("/dev")
+        || under("/run")
 }
 
 /// Every mounted filesystem on this machine that could be indexed.
@@ -120,6 +147,61 @@ fn is_symlink(p: &std::path::Path) -> bool {
     std::fs::symlink_metadata(p)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+/// `/proc/self/mounts` is the kernel's own table: one line per mount, whitespace
+/// separated, with octal escapes for the characters that would break the format.
+///
+/// Kept out of the Linux `imp` module so it can be tested anywhere. This is the
+/// one piece of Linux volume enumeration that has decisions in it — everything
+/// else is `read_to_string` — and a wrong answer here silently offers `/proc` as
+/// a disk to index, which is millions of files that are not files.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mount_line(line: &str) -> Option<(String, String, bool)> {
+    let mut f = line.split_whitespace();
+    let (Some(_dev), Some(mount), Some(fs)) = (f.next(), f.next(), f.next()) else {
+        return None;
+    };
+    let read_only = f.next().unwrap_or("").split(',').any(|x| x == "ro");
+    Some((unescape_mount(mount), unescape_mount(fs), read_only))
+}
+
+/// `\040` for space, `\011` for tab, `\134` for backslash.
+///
+/// `/proc/self/mounts` cannot contain a literal space or tab in a field, so the
+/// kernel escapes them. A mount point like `/Volumes/My Passport` arrives as
+/// `/Volumes/My\040Passport`; not unescaping it produces a path that does not
+/// exist, and the volume is silently dropped.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mount(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let digits: String = chars.by_ref().take(3).collect();
+        match u8::from_str_radix(&digits, 8) {
+            // Push the *byte* into the output as a char. For the escapes the
+            // kernel actually emits (space, tab, backslash) that is exact;
+            // a non-ASCII byte would need UTF-8 reassembly, which the kernel
+            // does not escape in the first place.
+            Ok(b) => out.push(b as char),
+            // Not an escape. Put back everything that was consumed for the
+            // attempt: dropping it would silently shorten the mount point, and
+            // a path that is merely truncated can still *exist*, which is worse
+            // than one that does not.
+            Err(_) => {
+                out.push('\\');
+                out.push_str(&digits);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
@@ -185,39 +267,18 @@ mod imp {
         };
         let mut out = Vec::new();
         for line in text.lines() {
-            let mut f = line.split_whitespace();
-            let (Some(_dev), Some(mount), Some(fs)) = (f.next(), f.next(), f.next()) else {
+            let Some((mount, fs, read_only)) = super::parse_mount_line(line) else {
                 continue;
             };
-            let mut flags = f.next().unwrap_or("").split(',');
-            let read_only = flags.any(|x| x == "ro");
             out.push(Volume {
-                root: PathBuf::from(unescape(mount)),
-                fs: unescape(fs),
+                root: PathBuf::from(mount),
+                fs,
                 // Sizes need `statvfs`; the caller can ask if it cares.
                 total_bytes: None,
                 free_bytes: None,
                 read_only,
                 external: false,
             });
-        }
-        out
-    }
-
-    /// `\040` for space, `\011` for tab, `\134` for backslash.
-    fn unescape(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                out.push(c);
-                continue;
-            }
-            let digits: String = chars.by_ref().take(3).collect();
-            match u8::from_str_radix(&digits, 8) {
-                Ok(b) => out.push(b as char),
-                Err(_) => out.push('\\'),
-            }
         }
         out
     }
@@ -258,25 +319,14 @@ mod imp {
 
 #[cfg(windows)]
 #[allow(non_snake_case)]
-fn windows_info(
-    root: &std::path::Path,
-) -> Option<(String, Option<u64>, Option<u64>)> {
+fn windows_info(root: &std::path::Path) -> Option<(String, Option<u64>, Option<u64>)> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
     };
     let wide = HSTRING::from(root.as_os_str());
     let mut fs_name = [0u16; 32];
-    let ok = unsafe {
-        GetVolumeInformationW(
-            &wide,
-            None,
-            None,
-            None,
-            None,
-            Some(&mut fs_name),
-        )
-    };
+    let ok = unsafe { GetVolumeInformationW(&wide, None, None, None, None, Some(&mut fs_name)) };
     if ok.is_err() {
         return None;
     }
@@ -301,12 +351,26 @@ mod tests {
     fn the_root_volume_is_always_indexable() {
         let vs = volumes();
         assert!(
-            vs.iter().any(|v| v.root.to_string_lossy() == "/"),
-            "no root volume in {:?}",
-            vs.iter().map(|v| &v.root).collect::<Vec<_>>()
+            !vs.is_empty(),
+            "no indexable volume found at all on this machine"
         );
-        // The root sorts first: callers treat "the main disk" as entry zero.
-        assert_eq!(vs[0].root.to_string_lossy(), "/");
+
+        // "The main disk" is entry zero: every caller that does not name a
+        // volume takes this one. Its spelling is platform-defined — `/` on
+        // POSIX, `C:\` on Windows — so the assertion is about being the root,
+        // not about the character.
+        let first = vs[0].root.to_string_lossy();
+        #[cfg(windows)]
+        {
+            assert!(
+                first.len() == 3
+                    && first.ends_with(":\\")
+                    && first.starts_with(|c: char| c.is_ascii_uppercase()),
+                "the first volume is not a drive root: {first}"
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(first, "/");
     }
 
     #[test]
@@ -339,10 +403,111 @@ mod tests {
         assert!(worth_indexing("apfs"));
         assert!(worth_indexing("hfs"));
         assert!(worth_indexing("ntfs"));
+        assert!(worth_indexing("ext4"));
+        assert!(worth_indexing("btrfs"));
+        assert!(worth_indexing("xfs"));
         assert!(!worth_indexing("devfs"));
         assert!(!worth_indexing("autofs"));
         assert!(!worth_indexing("nfs"));
+        assert!(!worth_indexing("tmpfs"));
+        assert!(!worth_indexing("overlay"));
+        assert!(!worth_indexing("squashfs"));
         // Prefix matching, because Linux reports `fuse.sshfs` and friends.
         assert!(!worth_indexing("fuse.sshfs"));
+    }
+
+    /// A prefix test on a path means "under this directory", and it has to stop
+    /// at a separator. `starts_with("/proc")` also matches `/process-data`,
+    /// which would drop a real disk from the list with no error anywhere.
+    #[test]
+    fn a_prefix_only_matches_at_a_separator() {
+        assert!(is_system_internal("/proc"));
+        assert!(is_system_internal("/proc/sys/fs"));
+        assert!(is_system_internal("/run/user/1000"));
+        assert!(is_system_internal("/System/Volumes/Data"));
+        assert!(is_system_internal("/private/var/vm"));
+
+        assert!(!is_system_internal("/process-data"));
+        assert!(!is_system_internal("/sysadmin"));
+        assert!(!is_system_internal("/devices"));
+        assert!(!is_system_internal("/runs"));
+        assert!(!is_system_internal("/privateer"));
+        assert!(!is_system_internal("/"));
+        assert!(!is_system_internal("/Volumes/Backup"));
+        assert!(!is_system_internal("/home/kevin"));
+    }
+
+    /// The kernel escapes the three characters that would break the
+    /// space-separated format. A mount point with a space is the common case
+    /// (`/Volumes/My Passport`), and not unescaping it produces a path that does
+    /// not exist — the volume vanishes from the list instead of failing loudly.
+    #[test]
+    fn mount_points_are_unescaped() {
+        assert_eq!(
+            unescape_mount("/Volumes/My\\040Passport"),
+            "/Volumes/My Passport"
+        );
+        assert_eq!(unescape_mount("/mnt/a\\011b"), "/mnt/a\tb");
+        assert_eq!(unescape_mount("/mnt/a\\134b"), "/mnt/a\\b");
+        // No escape at all: the fast path, and it must not touch the string.
+        assert_eq!(unescape_mount("/home/kevin"), "/home/kevin");
+        // A lone backslash is not an escape; keep it rather than dropping it.
+        assert_eq!(unescape_mount("/mnt/\\x"), "/mnt/\\x");
+    }
+
+    /// A real `/proc/self/mounts` excerpt, as the kernel writes it.
+    #[test]
+    fn a_mounts_line_yields_mount_fs_and_read_only() {
+        let (mount, fs, ro) =
+            parse_mount_line("/dev/nvme0n1p2 / ext4 rw,relatime,discard 0 0").unwrap();
+        assert_eq!(mount, "/");
+        assert_eq!(fs, "ext4");
+        assert!(!ro);
+
+        // The root of a read-only container image.
+        let (mount, fs, ro) =
+            parse_mount_line("overlay /etc/hosts overlay ro,relatime 0 0").unwrap();
+        assert_eq!(mount, "/etc/hosts");
+        assert_eq!(fs, "overlay");
+        assert!(ro);
+
+        // Escaped space, and the size fields are absent in some kernels.
+        let (mount, _, _) =
+            parse_mount_line("/dev/sdb1 /Volumes/My\\040Passport exfat rw,nosuid,nodev 0 0")
+                .unwrap();
+        assert_eq!(mount, "/Volumes/My Passport");
+
+        // Malformed: a blank line, and a line with fewer than three fields.
+        assert!(parse_mount_line("").is_none());
+        assert!(parse_mount_line("/dev/sda1").is_none());
+        assert!(parse_mount_line("/dev/sda1 /mnt").is_none());
+    }
+
+    /// The end-to-end consequence: a full mount table in, a sane disk list out.
+    #[test]
+    fn a_linux_mount_table_becomes_the_disks_a_person_can_search() {
+        let table = "\
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+devtmpfs /dev devtmpfs rw,nosuid,size=8192k 0 0
+tmpfs /run tmpfs rw,nosuid,nodev 0 0
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw,relatime 0 0
+/dev/sdb1 /Volumes/My\\040Passport exfat rw,nosuid,nodev 0 0
+server:/export /mnt/nfs nfs4 rw,relatime 0 0
+/dev/loop0 /snap/core22/1380 squashfs ro,nodev 0 0
+";
+
+        let mut kept: Vec<(String, String, bool)> = table
+            .lines()
+            .filter_map(parse_mount_line)
+            .filter(|(mount, fs, _)| worth_indexing(fs) && !is_system_internal(mount))
+            .collect();
+
+        // What is left is exactly the storage a person put there.
+        assert_eq!(
+            kept.drain(..).map(|(m, _, _)| m).collect::<Vec<_>>(),
+            ["/", "/boot/efi", "/Volumes/My Passport"]
+        );
     }
 }

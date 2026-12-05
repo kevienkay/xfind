@@ -1,9 +1,16 @@
-//! `USN_RECORD` parsing — pure byte decoding, no Win32 calls.
+//! Windows-format parsing that needs no Win32 calls.
 //!
-//! Deliberately platform-independent so it can be unit-tested anywhere. The
-//! buffer returned by both `FSCTL_ENUM_USN_DATA` and `FSCTL_READ_USN_JOURNAL`
-//! starts with one `u64` (next start FRN, or next USN), followed by
-//! back-to-back variable-length records:
+//! Two things live here because they are the two pieces of the Windows backend
+//! that are *pure decoding* rather than syscalls: the `USN_RECORD` layout, and
+//! drive-letter paths. Everything else in `windows/` needs `DeviceIoControl` and
+//! a real NTFS volume, so it can only run on Windows — but these can be tested
+//! on macOS and Linux too, which is the point. The riskiest Windows code (byte
+//! offsets into a kernel-owned buffer) is not the code that needs a Windows
+//! machine to verify.
+//!
+//! The buffer returned by both `FSCTL_ENUM_USN_DATA` and
+//! `FSCTL_READ_USN_JOURNAL` starts with one `u64` (next start FRN, or next USN),
+//! followed by back-to-back variable-length records:
 //!
 //! ```text
 //! USN_RECORD_V2  (NTFS)
@@ -182,12 +189,40 @@ impl<'a> Iterator for RecordIter<'a> {
     }
 }
 
+/// `C:`, `C:\`, `C:/` all identify drive C.
+///
+/// A bare `C` does not: on Windows that is a *relative* path (a file named `C`),
+/// and treating it as a drive would send `fastfind index C` down the MFT path
+/// for a volume the user never named. `C:` with no separator does count — it is
+/// how you spell "the current directory on C".
+///
+/// Pure string work, so it lives here rather than behind `#[cfg(windows)]`: the
+/// CLI decides between the MFT path and the directory walk from this answer, and
+/// getting it wrong on `C:` (no slash) silently sends a whole NTFS volume down
+/// the slow path.
+pub fn drive_letter(path: &std::path::Path) -> Option<char> {
+    let s = path.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/') {
+        let c = b[0];
+        if c.is_ascii_alphabetic() {
+            return Some(c.to_ascii_uppercase() as char);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastfind_core::model::is_dir;
 
     /// Build a synthetic USN_RECORD_V2, exactly as the kernel lays it out.
     fn v2(frn: u64, parent: u64, reason: u32, name: &str) -> Vec<u8> {
+        v2_attrs(frn, parent, reason, name, 0x20) // FILE_ATTRIBUTE_ARCHIVE
+    }
+
+    fn v2_attrs(frn: u64, parent: u64, reason: u32, name: &str, attrs: u32) -> Vec<u8> {
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let name_bytes = utf16.len() * 2;
         let len = RECORD_V2_HEADER + name_bytes;
@@ -198,11 +233,34 @@ mod tests {
         b[16..24].copy_from_slice(&parent.to_le_bytes());
         b[24..32].copy_from_slice(&1234i64.to_le_bytes());
         b[40..44].copy_from_slice(&reason.to_le_bytes());
-        b[52..56].copy_from_slice(&0x20u32.to_le_bytes()); // FILE_ATTRIBUTE_ARCHIVE
+        b[52..56].copy_from_slice(&attrs.to_le_bytes());
         b[56..58].copy_from_slice(&(name_bytes as u16).to_le_bytes());
         b[58..60].copy_from_slice(&(RECORD_V2_HEADER as u16).to_le_bytes());
         for (i, u) in utf16.iter().enumerate() {
             b[RECORD_V2_HEADER + i * 2..RECORD_V2_HEADER + i * 2 + 2]
+                .copy_from_slice(&u.to_le_bytes());
+        }
+        b
+    }
+
+    /// USN_RECORD_V3 (ReFS): 128-bit ids, header 76 bytes, name offset/len at
+    /// 74/72 — note the fields are in the opposite order from V2.
+    fn v3(frn: u64, parent: u64, name: &str) -> Vec<u8> {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = utf16.len() * 2;
+        let len = RECORD_V3_HEADER + name_bytes;
+        let mut b = vec![0u8; len];
+        b[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        b[4..6].copy_from_slice(&3u16.to_le_bytes());
+        b[8..16].copy_from_slice(&frn.to_le_bytes());
+        b[24..32].copy_from_slice(&parent.to_le_bytes());
+        b[40..48].copy_from_slice(&77i64.to_le_bytes());
+        b[56..60].copy_from_slice(&REASON_FILE_CREATE.to_le_bytes());
+        b[68..72].copy_from_slice(&0x10u32.to_le_bytes()); // FILE_ATTRIBUTE_DIRECTORY
+        b[72..74].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+        b[74..76].copy_from_slice(&(RECORD_V3_HEADER as u16).to_le_bytes());
+        for (i, u) in utf16.iter().enumerate() {
+            b[RECORD_V3_HEADER + i * 2..RECORD_V3_HEADER + i * 2 + 2]
                 .copy_from_slice(&u.to_le_bytes());
         }
         b
@@ -221,6 +279,39 @@ mod tests {
         let mut s = String::new();
         rec.decode_name(&mut s);
         assert_eq!(s, "test.txt");
+    }
+
+    /// V3 is ReFS, and the field offsets are not a superset of V2's: name length
+    /// and name offset swap places, and every field after the parent moves by 8.
+    /// A parser that "handles both" by widening one branch gets this wrong and
+    /// silently returns names shifted by one character.
+    #[test]
+    fn parses_v3_with_its_own_field_offsets() {
+        let raw = v3(0xABCD, 5, "Documents");
+        let (rec, len) = parse_one(&raw).unwrap();
+        assert_eq!(len, raw.len());
+        assert_eq!(rec.major_version, 3);
+        assert_eq!(rec.frn, 0xABCD);
+        assert_eq!(rec.parent_frn, 5);
+        assert_eq!(rec.usn, 77);
+        assert_eq!(rec.attrs, 0x10);
+        let mut s = String::new();
+        rec.decode_name(&mut s);
+        assert_eq!(s, "Documents");
+    }
+
+    /// The directory bit is what makes `path:` a subtree range instead of a
+    /// single node. Losing it turns every directory into a file that matches
+    /// itself and covers nothing underneath.
+    #[test]
+    fn the_directory_attribute_survives_the_parse() {
+        let dir = v2_attrs(9, 5, REASON_FILE_CREATE, "Users", 0x10);
+        let (rec, _) = parse_one(&dir).unwrap();
+        assert!(is_dir(rec.attrs));
+
+        let file = v2(10, 9, REASON_FILE_CREATE, "notes.txt");
+        let (rec, _) = parse_one(&file).unwrap();
+        assert!(!is_dir(rec.attrs));
     }
 
     #[test]
@@ -244,6 +335,38 @@ mod tests {
         assert!(parse_one(&[]).is_none());
     }
 
+    /// `RecordLength` is kernel-supplied and the only thing standing between a
+    /// short read and an infinite loop: `RecordIter` advances by exactly `len`,
+    /// so a zero or undersized length would spin forever. Both are rejected.
+    #[test]
+    fn a_length_that_would_stall_the_iterator_is_rejected() {
+        let mut raw = v2(1, 5, 0, "a.txt");
+        raw[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_one(&raw).is_none());
+
+        let mut raw = v2(1, 5, 0, "a.txt");
+        raw[0..4].copy_from_slice(&(RECORD_V2_HEADER as u32 - 1).to_le_bytes());
+        assert!(parse_one(&raw).is_none());
+
+        // A length past the end of the buffer is a partial read, not a record.
+        let mut raw = v2(1, 5, 0, "a.txt");
+        let past_end = raw.len() as u32 + 64;
+        raw[0..4].copy_from_slice(&past_end.to_le_bytes());
+        assert!(parse_one(&raw).is_none());
+    }
+
+    /// The name lives at an offset the kernel chooses, not at a fixed one. If
+    /// `name_off + name_len` runs past the record, slicing would panic — this is
+    /// the only unchecked arithmetic in the parser.
+    #[test]
+    fn a_name_that_runs_past_the_record_is_rejected() {
+        let mut raw = v2(1, 5, 0, "a.txt");
+        let len = raw.len() as u16;
+        // Move the name 4 bytes further out than the record allows.
+        raw[58..60].copy_from_slice(&(len - 2).to_le_bytes());
+        assert!(parse_one(&raw).is_none());
+    }
+
     #[test]
     fn non_bmp_names_decode() {
         // "😀.txt" exercises surrogate pairs.
@@ -252,5 +375,50 @@ mod tests {
         let mut s = String::new();
         rec.decode_name(&mut s);
         assert_eq!(s, "😀.txt");
+    }
+
+    /// NTFS will not produce an odd name length, but a truncated read can, and
+    /// `decode_name` runs on every record of a full-disk scan. It must not
+    /// panic, and it must not lose the rest of the name.
+    #[test]
+    fn an_odd_name_length_does_not_panic() {
+        let mut raw = v2(8, 5, 0, "ab");
+        // Claim one extra byte of name, and shrink the record to match so the
+        // length check still passes.
+        raw.push(0);
+        let len = raw.len() as u32;
+        raw[0..4].copy_from_slice(&len.to_le_bytes());
+        raw[56..58].copy_from_slice(&5u16.to_le_bytes());
+
+        let (rec, _) = parse_one(&raw).unwrap();
+        let mut s = String::new();
+        rec.decode_name(&mut s);
+        assert_eq!(s, "ab", "the dangling byte was not dropped");
+    }
+
+    #[test]
+    fn drive_letters() {
+        for (input, want) in [
+            ("C:", Some('C')),
+            ("C:\\", Some('C')),
+            ("C:/", Some('C')),
+            ("c:\\Users", Some('C')),
+            ("Z:\\", Some('Z')),
+        ] {
+            assert_eq!(drive_letter(std::path::Path::new(input)), want, "{input}");
+        }
+        // A bare letter is a relative path on Windows, not a drive.
+        for input in [
+            "",
+            "C",
+            "\\",
+            "/",
+            "AB:\\",
+            "C:foo",
+            "1:\\",
+            "\\\\server\\share",
+        ] {
+            assert_eq!(drive_letter(std::path::Path::new(input)), None, "{input}");
+        }
     }
 }

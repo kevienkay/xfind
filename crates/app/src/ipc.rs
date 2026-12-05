@@ -264,9 +264,10 @@ impl Ctx {
             // Search inside the read lock: a rebuild renumbers nodes, so
             // resolving ids outside it can name a different file. See
             // `LiveIndex::search_rows`.
-            let r = vol
-                .live
-                .read(|s| self.engine.search_with(s, vol.content.as_ref(), &per_volume));
+            let r = vol.live.read(|s| {
+                self.engine
+                    .search_with(s, vol.content.as_ref(), &per_volume)
+            });
             candidates += r.candidates;
             warnings.extend(r.warnings);
             merged.extend(r.results);
@@ -336,11 +337,7 @@ pub fn serve(
 /// reachable at one endpoint and one connection answers for all of them. That
 /// is the whole point: the client asks "where is report.pdf" and does not know
 /// or care which disk it is on.
-pub fn serve_volumes(
-    volumes: Vec<Volume>,
-    db: &Path,
-    opts: ServeOptions,
-) -> std::io::Result<()> {
+pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std::io::Result<()> {
     let ep = endpoint(db);
 
     // Single instance, and the ordering matters: probe *before* unlinking, or
@@ -475,7 +472,6 @@ impl Conn {
         let reader = BufReader::new(stream.try_clone().map_err(ClientError::Io)?);
         Ok(Self { stream, reader })
     }
-
     pub fn send(&mut self, req: &Request) -> Result<Reply, ClientError> {
         let mut line =
             serde_json::to_string(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
@@ -516,7 +512,18 @@ fn is_not_running(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         e.kind(),
-        NotFound | ConnectionRefused | ConnectionReset | BrokenPipe | AddrNotAvailable
+        // `Unsupported` is the Windows transport saying "this build has no named
+        // pipes" (see `unsupported` below). That is a fact about the build, not
+        // a condition to report: every search on Windows would otherwise print
+        // "daemon unusable" before answering correctly from disk. `serve` still
+        // returns the error, so the one command that actually needs a transport
+        // is the one that says so.
+        NotFound
+            | ConnectionRefused
+            | ConnectionReset
+            | BrokenPipe
+            | AddrNotAvailable
+            | Unsupported
     )
 }
 

@@ -865,3 +865,63 @@ fn a_page_is_the_middle_slice_of_the_full_ranking() {
     let (past, _) = search_page(&snap, &q, 5, 10_000);
     assert!(past.is_empty());
 }
+
+// ------------------------------------------------------- windows paths ---
+
+/// The same tree, spelled the way NTFS spells it.
+///
+/// `sep` is a byte in the snapshot, not a compile-time constant, so the Windows
+/// path layout is testable on macOS and Linux — which matters because CI's macOS
+/// and Linux jobs are the only ones that run on every push, and a path rebuilt
+/// with the wrong separator is the kind of bug that shows up as "the row opens
+/// the wrong file", not as a failure.
+fn windows_tree() -> Snapshot {
+    let mut b = IndexBuilder::new(64, 7, b'\\');
+    let now = now_unix();
+    b.upsert(5, 5, "C:", 0, now, now, DIR);
+    b.upsert(6, 5, "Users", 0, now, now, DIR);
+    b.upsert(7, 6, "Kevin", 0, now, now, DIR);
+    b.upsert(8, 7, "Documents", 0, now, now, DIR);
+    b.upsert(9, 8, "notes.md", 4_000, now - 90 * 86_400, now, 0);
+    b.upsert(10, 7, "Downloads", 0, now, now, DIR);
+    b.upsert(11, 10, "chrome_setup.exe", 90_000_000, now - 3600, now, 0);
+    b.finish()
+}
+
+#[test]
+fn paths_use_the_windows_separator_and_do_not_double_the_root() {
+    let snap = windows_tree();
+    let hits = names(&snap, "name:=notes.md");
+    // The MFT root record is named `C:`, and `path_into` must not append a
+    // separator after it — `C:\\Users` is a different (and unopenable) path.
+    assert_eq!(hits, vec![r"C:\Users\Kevin\Documents\notes.md"]);
+    assert_eq!(
+        names(&snap, "name:=chrome_setup.exe"),
+        vec![r"C:\Users\Kevin\Downloads\chrome_setup.exe"]
+    );
+}
+
+#[test]
+fn a_windows_path_is_searchable_by_its_backslash_components() {
+    let snap = windows_tree();
+    // `path:` splits on the snapshot's own separator, so the same query text
+    // means "under a directory named Downloads" on both platforms. The directory
+    // itself is a hit too: its own path contains the needle.
+    assert_eq!(
+        names(&snap, r"path:Downloads"),
+        vec![
+            r"C:\Users\Kevin\Downloads",
+            r"C:\Users\Kevin\Downloads\chrome_setup.exe"
+        ]
+    );
+    assert_eq!(names(&snap, r"path:Documents").len(), 2);
+}
+
+#[test]
+fn a_drive_letter_root_reports_itself_as_the_root() {
+    let snap = windows_tree();
+    assert_eq!(snap.root_path(), Some(&b"C:"[..]));
+    assert!(snap.describes(b"C:"));
+    // The volume id is what keeps two drives' snapshots apart.
+    assert_eq!(snap.volume_id, 7);
+}
