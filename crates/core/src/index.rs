@@ -93,14 +93,18 @@ impl NameIndex {
             tri_offsets.push(tri_ids.len() as u32);
         }
 
-        Self {
+        let mut me = Self {
             by_name_offsets,
             by_name_ids,
             sorted,
             tri_keys,
             tri_offsets,
             tri_ids,
-        }
+        };
+        // The trigram table was sized by a guess; make it exact before this
+        // becomes the index everyone lives with.
+        me.shrink();
+        me
     }
 
     /// Rebuild from persisted parts. Only the `name_id -> nodes` CSR is
@@ -149,6 +153,24 @@ impl NameIndex {
     /// The trigram key at position `i`, for diagnostics.
     pub fn trigram_at(&self, i: usize) -> u32 {
         self.tri_keys[i]
+    }
+
+    /// Release the trigram table's over-allocation.
+    ///
+    /// `build` sizes `tri_keys` at `pairs.len() / 4` before it knows how many
+    /// *distinct* trigrams there are, and that guess is 138x too big on a real
+    /// corpus: 38.7M postings over 70,138 trigrams. The difference is 77 MB of
+    /// capacity that holds nothing, which `Stats` faithfully reports as resident
+    /// memory until something shrinks it — so a freshly built index looked 73 MB
+    /// heavier than the same index loaded from disk, where every array is
+    /// allocated to its exact length.
+    pub fn shrink(&mut self) {
+        self.by_name_offsets.shrink_to_fit();
+        self.by_name_ids.shrink_to_fit();
+        self.sorted.shrink_to_fit();
+        self.tri_keys.shrink_to_fit();
+        self.tri_offsets.shrink_to_fit();
+        self.tri_ids.shrink_to_fit();
     }
 
     pub fn heap_bytes(&self) -> usize {
