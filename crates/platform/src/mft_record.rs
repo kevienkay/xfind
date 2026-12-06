@@ -792,6 +792,54 @@ mod tests {
         resident(ATTR_FILE_NAME, &v)
     }
 
+    /// What one record costs to decode, in nanoseconds.
+    ///
+    /// Not a benchmark with a threshold — a number that had to be known before
+    /// anyone could argue about making the walk faster. The walk on a
+    /// `windows-latest` runner spends 2.7 to 4.1 microseconds per record, and
+    /// that is either a disk being read at 240-380 MB/s or a parser that is
+    /// eight times slower than it should be. Those two have opposite fixes, so
+    /// guessing was not an option: this runs the decode alone, on a record
+    /// already in memory, and the number it prints is the part a faster parser
+    /// could shorten.
+    ///
+    /// Measured: **105 ns** in release on an M-series Mac, 1963 ns in debug.
+    /// So the decode is under 4% of the walk, the rest is the volume, and
+    /// parsing records on several threads would buy at most that 4% while
+    /// making the walk's one ordering guarantee someone's problem.
+    ///
+    /// The assertion is only that it stays in the same order of magnitude. A
+    /// record is a thousand bytes of offsets; if this ever takes 10 us, the
+    /// walk would be spending more time parsing than the disk spends reading,
+    /// and the comment above every `parse` call would be wrong.
+    #[test]
+    fn a_record_decodes_in_nanoseconds_not_microseconds() {
+        let template = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "some-reasonably-long-file-name.txt", 1, 5000),
+                resident(ATTR_DATA, &[0u8; 100]),
+            ],
+        );
+
+        const ROUNDS: u32 = 200_000;
+        let mut rec = template.clone();
+        let mut name = String::new();
+        let start = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            rec.copy_from_slice(&template);
+            assert!(parse_full(&mut rec, &mut name).is_some());
+        }
+        let per = start.elapsed().as_nanos() / ROUNDS as u128;
+        // In a debug build this is dominated by bounds checks that the real
+        // binary does not emit, so the print is the measurement and the bound
+        // only catches a collapse.
+        println!("{per} ns per record");
+        assert!(per < 20_000, "{per} ns per record is not a parser");
+    }
+
     /// The name and the parent come out of the record itself. That is the whole
     /// point of reading `$MFT` for names: `USN_RECORD` used to be the only
     /// source for both, and that is why the volume was read twice.
