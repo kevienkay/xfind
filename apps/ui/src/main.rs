@@ -18,12 +18,21 @@
 //!
 //! # Why the search runs on the UI thread
 //!
-//! An IPC round trip is 22 µs and the worst query (`a` on 500k nodes) is
-//! 3.9 ms. Blocking the frame for 3.9 ms costs one dropped frame; routing it
-//! through the background executor would cost a state machine, a generation
-//! counter to discard stale replies, and the bug where an old reply overwrites
-//! a new one. When a query can exceed a frame budget, that trade flips — see
-//! the note in `docs/ROADMAP.md` about cancellation.
+//! An IPC round trip is 22 µs and a three-letter query is 1.3 ms. Blocking the
+//! frame for that costs nothing; routing it through the background executor
+//! would cost a state machine, a generation counter to discard stale replies,
+//! and the bug where an old reply overwrites a new one.
+//!
+//! The exception is the first two keystrokes, and it is measured: on a 3.1M
+//! node index, `a` ranks 2.03M candidates in 95 ms, `ab` has no trigram to
+//! look up and scans 1.36M names in 68 ms, and `rep` is 1.3 ms. So the two
+//! frames after the first letter are dropped, and everything after is not.
+//! Paging pays the same cost once per page, for the same reason: `offset` is
+//! applied after ranking, so a page is priced like a query.
+//!
+//! When that stops being acceptable the fix is on the engine side — a bigram
+//! index for two-letter queries, and a cheaper ranking pass — not a thread
+//! here. See the note in `docs/ROADMAP.md` about cancellation.
 //!
 //! # Why the window is summoned rather than launched
 //!
@@ -35,6 +44,7 @@
 mod hotkey;
 mod summon;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -58,13 +68,24 @@ use hotkey::Hotkey;
 
 const ROW: f32 = 26.0;
 
-/// How many rows one query returns.
+/// How many rows one request returns.
 ///
 /// The list virtualizes rendering but not the request: every row here is
-/// decoded from one JSON reply on every keystroke. 1000 rows is ~250 KB and
-/// about 2 ms, which is invisible next to the 3.9 ms worst-case query. Paging
-/// on scroll is the next step, not this one.
-const LIMIT: usize = 1000;
+/// decoded from one JSON reply on every keystroke. This used to be 1000 — "250
+/// KB, 2 ms, invisible next to the query" — which was true and also the whole
+/// of what a search could ever show. A query matching thirty thousand files
+/// stopped at a thousand with nothing on screen to say so.
+///
+/// So the page is small and the list asks for the next one when the viewport
+/// reaches the end (`maybe_page`). 200 rows is ~50 KB and ~0.4 ms, and it is
+/// the same top-200 of the same ranking, so nothing is lost by asking for less.
+const PAGE: usize = 200;
+
+/// Fetch the next page when the viewport is this many rows from the end.
+///
+/// One screen is ~25 rows, so this is about two screens of slack: the reply
+/// arrives before the user can scroll into the part that does not exist yet.
+const PREFETCH: usize = 40;
 
 gpui_kit::actions!(
     fastfind,
@@ -352,6 +373,17 @@ struct FastFind {
     /// then appear. The constructor now only takes the cheap path and hands
     /// the slow one to a thread; `run` collects the result and searches.
     pending: Option<Pending>,
+    /// The last page came back shorter than `PAGE`: there is nothing after
+    /// `results`, and asking again would return an empty page forever.
+    exhausted: bool,
+    /// The last row the list actually painted, written by the render closure.
+    ///
+    /// This is how "the viewport has reached the end" gets from the element
+    /// back to the view. The alternative — reading the scroll handle — means
+    /// reproducing uniform_list's arithmetic on `last_item_size` and the
+    /// viewport height, which is the element's business, not ours. The value
+    /// is one frame behind; with `PREFETCH` rows of slack that cannot be seen.
+    visible_end: Rc<Cell<usize>>,
 }
 
 impl FastFind {
@@ -384,6 +416,8 @@ impl FastFind {
             startup: startup_notice.or(notice),
             query_notice: None,
             hotkey,
+            exhausted: false,
+            visible_end: Rc::new(Cell::new(0)),
         };
 
         // Typing is the only input event that matters, and it is the one event
@@ -454,6 +488,8 @@ impl FastFind {
             self.selected = 0;
             self.scroll_to = None;
             self.took_ms = 0.0;
+            self.exhausted = false;
+            self.visible_end.set(0);
             cx.notify();
             return;
         }
@@ -463,7 +499,7 @@ impl FastFind {
         let req = Request {
             query,
             mode: self.mode,
-            limit: LIMIT,
+            limit: PAGE,
             offset: 0,
             filters: Vec::new(),
             snippets: false,
@@ -476,9 +512,13 @@ impl FastFind {
                 self.query_notice = None;
                 if let Some(resp) = reply.response {
                     self.took_ms = resp.took_ms;
+                    // A short first page means the whole answer fit, and no
+                    // amount of scrolling will find more.
+                    self.exhausted = resp.results.len() < PAGE;
                     self.results = Rc::new(resp.results);
                     self.selected = 0;
                     self.scroll_to = Some(0);
+                    self.visible_end.set(0);
                     if let Some(w) = resp.warnings.first() {
                         self.query_notice = Some(w.clone());
                     }
@@ -510,6 +550,74 @@ impl FastFind {
         self.search(cx);
     }
 
+    /// Ask for the page after the rows we hold, if the user has got that far.
+    ///
+    /// `at` is the last row the user can reach right now: the bottom of the
+    /// viewport when scrolling, the selection when walking down with the arrow
+    /// keys. Both callers pass their own answer rather than this function
+    /// guessing, because on a scrolled-up list the selection can be off screen
+    /// and the viewport is the truth, while keyboard navigation moves the
+    /// selection *and* the viewport together.
+    ///
+    /// The offset is `results.len()`, which is only correct if every page is
+    /// disjoint from the last. It is: the daemon pages a ranking that does not
+    /// change unless the index is rebuilt underneath us, and if that happens a
+    /// row can be repeated — one duplicated row is a smaller lie than a set of
+    /// deduplication rules that cannot tell "same file" from "same path".
+    fn maybe_page(&mut self, at: usize, cx: &mut Context<Self>) {
+        if !wants_more(self.results.len(), self.exhausted, at) {
+            return;
+        }
+        let query = self.input.read(cx).value().to_string();
+        if query.trim().is_empty() {
+            return;
+        }
+        let offset = self.results.len();
+        let mode = self.mode;
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let req = Request {
+            query,
+            mode,
+            limit: PAGE,
+            offset,
+            filters: Vec::new(),
+            snippets: false,
+        };
+        let sent = conn.send(&req);
+        match sent {
+            Ok(reply) if reply.ok => {
+                let Some(resp) = reply.response else {
+                    return;
+                };
+                // Short page: this was the last one. Empty page also lands
+                // here, which is how a stale `exhausted` would have been
+                // caught — except there is no way to ask twice.
+                if resp.results.len() < PAGE {
+                    self.exhausted = true;
+                }
+                if resp.results.is_empty() {
+                    return;
+                }
+                self.nodes = reply.nodes;
+                self.took_ms = resp.took_ms;
+                // `make_mut` extends in place while the render closure's clone
+                // is gone (the usual case, since this runs between frames) and
+                // copies only when a frame is still holding the list.
+                Rc::make_mut(&mut self.results).extend(resp.results);
+            }
+            Ok(reply) => {
+                self.query_notice = Some(reply.error.unwrap_or_else(|| "the query failed".into()));
+            }
+            Err(e) => {
+                self.conn = None;
+                self.query_notice = Some(format!("daemon lost: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.results.is_empty() {
             return;
@@ -522,6 +630,10 @@ impl FastFind {
         self.selected = next;
         self.scroll_to = Some(next);
         cx.notify();
+        // Walking down with the arrow keys reaches the end of the page the
+        // same way scrolling does, and it reaches it one row at a time — so
+        // this is the path where an empty gap at the bottom is most visible.
+        self.maybe_page(next, cx);
     }
 
     fn open_selected(&mut self) {
@@ -545,6 +657,7 @@ impl Render for FastFind {
         let took = self.took_ms;
         let mode = self.mode;
         let count = self.results.len();
+        let more = !self.exhausted && count > 0;
         let selected = self.selected;
         let notice = self.query_notice.clone();
         let startup = self.startup.clone();
@@ -558,13 +671,26 @@ impl Render for FastFind {
         // height comes out as zero and it paints nothing, because the
         // wrapper's `flex-basis: 0` is what the inner layout is measured
         // against.
+        let visible_end = Rc::clone(&self.visible_end);
         let list = uniform_list("results", count, move |range, _window, _cx| {
+            // The element knows which rows it is about to paint; the view does
+            // not. Recording it here is cheaper than re-deriving it from the
+            // scroll offset, and it is the only place the range exists.
+            visible_end.set(range.end);
             range
                 .map(|i| row(i, &results[i], i == selected))
                 .collect::<Vec<_>>()
         })
         .flex_1()
-        .track_scroll(&self.list);
+        .track_scroll(&self.list)
+        // Scrolling is the only way a mouse reaches the end of the list, so it
+        // is where the next page is asked for. The handler runs before this
+        // frame's layout, so `visible_end` is the previous frame's — with
+        // `PREFETCH` rows of slack, a frame of lag cannot be reached.
+        .on_scroll(cx.listener(|this, _, _window, cx| {
+            let at = this.visible_end.get();
+            this.maybe_page(at, cx);
+        }));
         if let Some(target) = scroll_to {
             self.list.scroll_to_item(target, ScrollStrategy::Nearest);
         }
@@ -667,7 +793,15 @@ impl Render for FastFind {
                         .flex_row()
                         .flex_shrink_0()
                         .gap_3()
-                        .child(format!("{} of {}", num(count as u64), num(nodes as u64)))
+                        .child(format!(
+                            "{}{} shown · {} indexed",
+                            num(count as u64),
+                            // A "+" is the only honest way to say "there is
+                            // more, we have not counted it". Without it,
+                            // "200 shown" reads as "200 matched".
+                            if more { "+" } else { "" },
+                            num(nodes as u64)
+                        ))
                         .child(format!("{:.1} ms", took))
                         .child(mode_label(mode)),
                 )
@@ -979,6 +1113,17 @@ fn exe_name() -> &'static str {
     }
 }
 
+/// Whether the page after the rows we hold is worth asking for.
+///
+/// Split out of `maybe_page` because it is arithmetic with three ways to be
+/// wrong and no way to see it: too eager and every frame asks the daemon for
+/// the same page; too shy by one row and the list ends early with nothing on
+/// screen saying why. The transport around it needs a live daemon, so the test
+/// covers this and the wire is covered by the CLI's own tests.
+fn wants_more(held: usize, exhausted: bool, at: usize) -> bool {
+    !exhausted && held >= PAGE && at + PREFETCH >= held
+}
+
 #[cfg(test)]
 mod menu {
     use super::*;
@@ -1114,5 +1259,41 @@ mod menu {
             seen.borrow().as_slice(),
             ["reveal /Users/alice/Documents/report.md"]
         );
+    }
+}
+
+#[cfg(test)]
+mod paging {
+    use super::*;
+
+    #[test]
+    fn a_full_page_does_not_page_again_while_the_top_is_visible() {
+        // 200 rows held, 25 on screen: there is nothing to fetch yet, and
+        // fetching here is the bug that would ask on every frame.
+        assert!(!wants_more(PAGE, false, 0));
+        assert!(!wants_more(PAGE, false, PAGE / 2));
+    }
+
+    #[test]
+    fn the_last_rows_of_a_page_ask_for_the_next_one() {
+        assert!(wants_more(PAGE, false, PAGE));
+        assert!(wants_more(PAGE, false, PAGE - PREFETCH));
+        // One row short of the prefetch window is still nothing to do.
+        assert!(!wants_more(PAGE, false, PAGE - PREFETCH - 1));
+    }
+
+    #[test]
+    fn a_short_page_is_the_whole_answer() {
+        // The first reply was shorter than a page, so `search` marked the list
+        // exhausted; reaching the end of it must not ask for page two.
+        assert!(!wants_more(PAGE, true, PAGE));
+        assert!(!wants_more(0, true, 0));
+    }
+
+    #[test]
+    fn a_list_shorter_than_a_page_never_pages() {
+        // Belt and braces: even with `exhausted` unset, 5 rows is the whole
+        // answer and a request for offset 5 would only confirm it.
+        assert!(!wants_more(5, false, 5));
     }
 }
