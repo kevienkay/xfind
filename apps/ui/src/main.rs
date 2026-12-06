@@ -1374,3 +1374,102 @@ mod paging {
         assert!(!wants_more(5, false, 5));
     }
 }
+
+/// The half of pagination that `wants_more` cannot answer: does scrolling the
+/// real list actually move the number the decision is made from?
+///
+/// `visible_end` is written by the list's paint closure and read by the scroll
+/// handler, and both halves are GPUI behaviour rather than ours. A unit test of
+/// `wants_more` passes happily while `visible_end` stays at 0 forever, which
+/// would mean the list never asks for page two — the exact failure this round
+/// was supposed to fix.
+#[cfg(test)]
+mod scroll_pages {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+
+    fn result(i: usize) -> SearchResult {
+        SearchResult {
+            file_id: i as u64,
+            name: format!("file{i:03}.txt"),
+            path: format!("/tmp/file{i:03}.txt"),
+            score: 1.0,
+            native_score: Some(97),
+            matched: vec![MatchedField::Name],
+            snippet: None,
+            size: Some(1),
+            modified_at: Some(0),
+            is_dir: false,
+        }
+    }
+
+    /// A view holding exactly one full page, and no connection.
+    ///
+    /// Built field by field rather than through `FastFind::new`, which calls
+    /// `connect_or_start` — that would try to spawn a daemon inside a unit
+    /// test. `conn: None` is also what keeps `maybe_page` from sending: this
+    /// test is about the scroll reaching the decision, not about the wire.
+    fn one_page(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        FastFind {
+            conn: None,
+            pending: None,
+            input,
+            results: Rc::new((0..PAGE).map(result).collect()),
+            list: UniformListScrollHandle::new(),
+            selected: 0,
+            scroll_to: None,
+            nodes: 0,
+            took_ms: 0.0,
+            mode: SearchMode::Filename,
+            startup: None,
+            query_notice: None,
+            hotkey: None,
+            exhausted: false,
+            visible_end: Rc::new(Cell::new(0)),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_to_the_end_is_what_asks_for_the_next_page(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(one_page);
+        vx.update(|window, cx| window.render_frame(cx));
+
+        let first = vx.update(|_, cx| view.read(cx).visible_end.get());
+        assert!(
+            first > 0,
+            "the list painted no rows at all, so `visible_end` is never set"
+        );
+        assert!(
+            first < PAGE,
+            "one screen cannot show all {PAGE} rows; reported {first}"
+        );
+        assert!(
+            !wants_more(PAGE, false, first),
+            "a page was due before anything was scrolled ({first} of {PAGE})"
+        );
+
+        // Far enough that no window height could still show the top.
+        //
+        // `simulate_scroll` lives on `TestApp`, which this context does not
+        // reach, so the event is dispatched through the same public door
+        // `simulate_mouse_move` uses.
+        vx.simulate_event(ScrollEvent {
+            position: point(px(120.), px(120.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40_000.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+
+        let at_end = vx.update(|_, cx| view.read(cx).visible_end.get());
+        assert!(
+            wants_more(PAGE, false, at_end),
+            "scrolled to the end and the list still reports {at_end} of {PAGE} rows, \
+             so the next page would never be asked for"
+        );
+    }
+}

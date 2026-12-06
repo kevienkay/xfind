@@ -73,8 +73,8 @@
 
 - ~~连开两次只有一个窗口，第二次那个进程退出码 0~~ —— 已通过（6 ms，退出 0）
 - ~~热键被占用时，错误文字在搜索 10 次之后仍然在~~ —— 已通过（`--hotkey bogus` + 一次成功搜索，红条仍在）
-- 搜 `test`，滚到底，能继续加载到 2000 行 —— 分页本身已通过（`offset` 0/5/10 连续且不重叠；`wants_more` 的四个边界有测试），但「滚到底」要在真实窗口里验
-- ~~重启后不碰终端，直接按热键能唤出~~ —— 登录项已经写好并被 `plutil -lint` 接受，**但没验过真正的重启**：`launchctl bootstrap` 在这台机器的自动化 shell 里一律返回 `5: Input/output error`，连一个只跑 `/bin/date` 的两行 plist 也一样。所以「文件写对了」有证据，「launchd 会照它执行」没有
+- ~~搜 `test`，滚到底，能继续加载到 2000 行~~ —— **已通过**。原来写的是「要在真实窗口里验，合成不了滚动事件」，那句是错的：`ScrollEvent` 可以合成，`VisualTestContext::simulate_event` 就是公开入口。`scroll_pages::scrolling_to_the_end_is_what_asks_for_the_next_page` 建一个装着一整页（200 行）的真 `FastFind`，首帧 `visible_end` 是 39（一屏放不下整页，所以 `wants_more` 为假），滚到 `-40,000 px` 之后是 200（`wants_more` 为真，会发下一页）。补的是 `wants_more` 测不到的那一半：`visible_end` 由列表的绘制闭包写、由滚动处理器读，两边都是 GPUI 的行为 —— `visible_end` 永远是 0 的话，四个 `wants_more` 测试全绿而列表永远不翻页。
+- 重启后不碰终端，直接按热键能唤出 —— **仍然没有证据，但知道卡在哪了**。plist 本身是对的（`plutil -lint` OK，`ProgramArguments` 指向真实存在的二进制并带 `--hidden`，`ProcessType=Interactive` + `LimitLoadToSessionType=Aqua`），`fastfind login status` 也如实报出它要跑什么。问题在这台机器的自动化 shell 里 **`launchctl list` 返回空**（正常会话有几百个作业），`launchctl bootstrap` 于是只能给 `5: Input/output error`。这不是 plist 的问题，是 launchctl 在这个环境里连不上 —— 换一个能连上的 shell 重跑一次 `launchctl bootstrap gui/$(id -u) <plist>` 就能收尾。
 - ~~登录启动后不抢当前焦点~~ —— 已通过，用截图对照：`--hidden` 启动后前台仍是原来的应用、屏幕上没有窗口；不带 `--hidden` 则窗口出现并成为前台
 
 ### B. 性能与规模收尾 — **现在不做**
