@@ -23,7 +23,7 @@ pub use crate::ntfs::drive_letter;
 use std::io;
 use std::path::Path;
 
-pub use mft::{scan_volume, MftRecords};
+pub use mft::{scan_volume, scan_volume_chunked, MftRecords};
 pub use usn::{read_changes, resume_plan, Change, ChangeKind};
 pub use volume::{list_volumes, Volume};
 

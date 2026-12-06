@@ -21,7 +21,7 @@ use fastfind_core::model::{SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_platform::mft_record::{self, FileMeta};
 use fastfind_platform::ntfs::UsnRecord;
 use fastfind_platform::windows::{
-    drive_letter, file_reference_number, scan_volume, MftRecords, Volume,
+    drive_letter, file_reference_number, scan_volume_chunked, MftRecords, Volume,
 };
 use fastfind_platform::Entry;
 
@@ -275,6 +275,14 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         let m = MftRecords::open(letter).expect("open $MFT");
         (m.bytes(), m.record_count())
     };
+    // Is the disk queue-limited or bandwidth-limited? If asking for eight times
+    // as much per read does not make the walk faster, nothing in the software
+    // will: it is the volume, and parsing records in parallel would only give
+    // more threads the same wait.
+    let t = Instant::now();
+    let big = one_pass_chunked(letter, 8 << 20);
+    let big_time = t.elapsed();
+    drop(big);
     // A third reader, used only where the two names disagree: the question
     // there is what names the record actually contains.
     let scan = MftRecords::open(letter).expect("open $MFT");
@@ -440,6 +448,12 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         warm_time.as_secs_f64() * 1e6 / mft_records as f64
     );
     println!(
+        "the same walk asking for 8 MiB per read took {big_time:?} ({} MB/s, \
+         {:.2}x the 1 MiB read)",
+        mft_bytes as f64 / big_time.as_secs_f64() / 1e6,
+        warm_time.as_secs_f64() / big_time.as_secs_f64()
+    );
+    println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
          {missing} only in the two-pass walk, {improved} with a value the \
          two-pass walk called unknown, {changing} that moved while the walks \
@@ -477,8 +491,13 @@ fn names_of(scan: &MftRecords, frn: u64) -> Option<Vec<String>> {
 
 /// One pass: names and metadata both out of `FILE` records.
 fn one_pass(letter: char) -> Vec<(u64, String, u64, i64)> {
+    one_pass_chunked(letter, 1 << 20)
+}
+
+/// The same, asking for `chunk` bytes per read.
+fn one_pass_chunked(letter: char, chunk: usize) -> Vec<(u64, String, u64, i64)> {
     let mut out = Vec::new();
-    scan_volume(letter, &mut |e: &Entry<'_>| {
+    scan_volume_chunked(letter, chunk, &mut |e: &Entry<'_>| {
         out.push((e.frn, e.name.to_string(), e.size, e.mtime));
     })
     .expect("scan_volume");
