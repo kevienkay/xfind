@@ -258,6 +258,15 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     let t = Instant::now();
     let two = two_pass(letter);
     let two_time = t.elapsed();
+    // The same walk again, with the volume's metadata still in the page cache.
+    // The difference between this and `single_time` is the disk; what is left
+    // is what a faster parser could shorten. That is the number that decides
+    // whether parsing records in parallel is worth anything — if the first walk
+    // is waiting on the volume, more threads wait in parallel.
+    let t = Instant::now();
+    let warm = one_pass(letter);
+    let warm_time = t.elapsed();
+    drop(warm);
     // A third reader, used only where the two names disagree: the question
     // there is what names the record actually contains.
     let scan = MftRecords::open(letter).expect("open $MFT");
@@ -407,11 +416,13 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     // readers named differently while both being right.
     println!(
         "one-pass {} entries in {single_time:?} ({} entries/s), \
-         two-pass {} entries in {two_time:?} ({} entries/s)",
+         two-pass {} entries in {two_time:?} ({} entries/s), \
+         the same walk again in {warm_time:?} ({} entries/s)",
         single.len(),
         rate(single.len(), single_time),
         two.len(),
-        rate(two.len(), two_time)
+        rate(two.len(), two_time),
+        rate(single.len(), warm_time)
     );
     println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
