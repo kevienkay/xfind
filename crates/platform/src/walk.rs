@@ -69,16 +69,30 @@ fn identity(md: &fs::Metadata, path: &Path) -> (u64, u64) {
     // On NTFS we never get here (MFT enumeration is used instead). For FAT/exFAT
     // there is no stable file id exposed through std, so derive one from the
     // path. Renames then cost a delete+insert — acceptable for a fallback.
-    let id = {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in path.to_string_lossy().as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
-        h
-    };
     let _ = md;
-    (id, 0)
+    (path_id(path), 0)
+}
+
+/// A file id derived from the path, for entries whose inode is not ours to use.
+///
+/// Every volume numbers its own files, and every volume's root is inode 2 — so
+/// an entry that lives on *another* device can carry an inode that a file on
+/// ours also has. Indexing `/` on a Mac with a mounted disk image therefore
+/// produced an index whose root node was named after the mount point: the entry
+/// for `/Volumes/<something>` arrived with inode 2, `upsert` matched the root by
+/// FRN, and renamed it. The index then failed its own "is this an index of /?"
+/// check and every later command silently rebuilt the whole thing — 86 seconds
+/// and gigabytes, every single search.
+///
+/// Mount points and alternate views are recorded but never descended into, so
+/// they need an id that is unique and stable, not one that is meaningful.
+fn path_id(path: &Path) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -161,7 +175,24 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
                 }
             };
             let ft = md.file_type();
-            let (id, _) = identity(&md, &path);
+            // Two ways a directory is not ours to walk into, and both are
+            // silent corruption if missed: another filesystem is grafted
+            // there (its inodes are numbered independently, so they would
+            // overwrite ours in the FRN map), or it is a firmlink to
+            // content we already indexed under another path.
+            //
+            // The entry itself stays: `/Volumes/MuMu` and `/System/Volumes`
+            // are real directories in this volume's namespace. It stays with a
+            // *path* id rather than its inode, because "numbered
+            // independently" is exactly the problem — every volume's root is
+            // inode 2, so the entry for a mount point can carry the same
+            // number as our own root.
+            let foreign = device_of(&md) != root_dev || is_alternate_view(&path);
+            let (id, _) = if foreign {
+                (path_id(&path), 0)
+            } else {
+                identity(&md, &path)
+            };
             buf.clear();
             // Lossy on purpose: a non-UTF-8 name must not abort the whole scan.
             let name = match path.file_name() {
@@ -189,15 +220,7 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
 
             if is_dir {
                 report.dirs += 1;
-                // Two ways a directory is not ours to walk into, and both are
-                // silent corruption if missed: another filesystem is grafted
-                // there (its inodes are numbered independently, so they would
-                // overwrite ours in the FRN map), or it is a firmlink to
-                // content we already indexed under another path.
-                //
-                // The entry itself stays: `/Volumes/MuMu` and `/System/Volumes`
-                // are real directories in this volume's namespace.
-                if device_of(&md) != root_dev || is_alternate_view(&path) {
+                if foreign {
                     report.mounts += 1;
                 } else {
                     stack.push((path, id));
@@ -295,6 +318,18 @@ pub fn catch_up(
         })?;
 
     let children = ChildrenIndex::build(&snap.table);
+
+    // The same rule `scan` applies, and it has to be the same or the two
+    // disagree about what the index contains: entries on another device are
+    // recorded but never walked into, and they are keyed by path rather than by
+    // an inode that belongs to someone else's numbering space.
+    //
+    // Without the descent rule, a catch-up of `/` walked into a mounted disk
+    // image and reported every file under it as new — hundreds of thousands of
+    // changes, over the replay budget, so the whole index was rebuilt instead.
+    // Without the key rule, the mount point arrived with inode 2, which is also
+    // `/`'s inode, and renamed the root.
+    let root_dev = device_of(&fs::symlink_metadata(root)?);
 
     // Every identity that still exists somewhere under the root. A batch may
     // contain both `rm old.txt` and `mkdir later`, and POSIX recycles inodes
@@ -439,7 +474,12 @@ pub fn catch_up(
                 Some(n) => n.to_string_lossy().into_owned(),
                 None => continue,
             };
-            let (id, _) = identity(&md, &path);
+            let foreign = device_of(&md) != root_dev || is_alternate_view(&path);
+            let (id, _) = if foreign {
+                (path_id(&path), 0)
+            } else {
+                identity(&md, &path)
+            };
             let is_dir = md.file_type().is_dir();
             let mut attrs = if is_dir { ATTR_DIRECTORY } else { 0 };
             if md.file_type().is_symlink() {
@@ -450,7 +490,9 @@ pub fn catch_up(
             }
             alive.insert(id);
             if is_dir {
-                subdirs.push((path, id));
+                if !foreign {
+                    subdirs.push((path, id));
+                }
             } else {
                 report.files_seen += 1;
             }
@@ -652,10 +694,44 @@ mod tests {
         );
     }
 
+    /// A mount point must not carry an id that something else already has.
+    ///
+    /// Every volume's root is inode 2, so two mounted disk images both report
+    /// inode 2 — and so does `/`. The walker records mount points without
+    /// descending into them, so before this was keyed by path, indexing `/` on a
+    /// Mac with a mounted image renamed the root node after the mount point and
+    /// the index then failed its own "is this an index of /?" check, which meant
+    /// every later command rebuilt it from scratch. This is the invariant that
+    /// broke: within one scan, no two entries may share an id.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_two_entries_share_an_id() {
+        let p = Path::new("/Volumes");
+        if !p.exists() {
+            return;
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut dups: Vec<String> = Vec::new();
+        let mut ids = 0u64;
+        scan(p, &mut |e| {
+            ids += 1;
+            if !seen.insert(e.frn) {
+                dups.push(format!("{} (frn {})", e.name, e.frn));
+            }
+        })
+        .unwrap();
+
+        assert!(
+            dups.is_empty(),
+            "{} of {ids} entries reused an id, so one would overwrite the \
+             other: {dups:?}",
+            dups.len()
+        );
+    }
+
     #[test]
     fn catch_up_sees_changes_and_skips_untouched_subtrees() {
         use fastfind_core::{Change, IndexBuilder, LiveIndex};
-
         let base = std::env::temp_dir().join(format!("ff-catchup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let keep = base.join("keep");

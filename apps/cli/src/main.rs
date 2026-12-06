@@ -423,9 +423,23 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
 
     let snap = match snapshot::load(&snap_path) {
         Ok(s) if s.describes(root_bytes.as_bytes()) => s,
-        _ => return fresh_build(true, Strategy::FullScan),
+        // Which of the two it was matters: a snapshot that will not load is a
+        // different problem from one that loads and belongs to another root.
+        Ok(s) => {
+            eprintln!(
+                "the index here describes {:?}, not {root_bytes:?}; rebuilding",
+                s.root_path()
+                    .map(|r| String::from_utf8_lossy(r).into_owned())
+            );
+            return fresh_build(true, Strategy::FullScan);
+        }
+        Err(e) => {
+            eprintln!("cannot read the index here ({e}); rebuilding");
+            return fresh_build(true, Strategy::FullScan);
+        }
     };
     if deep {
+        eprintln!("--deep: rescanning instead of reconciling");
         return fresh_build(true, Strategy::FullScan);
     }
     let nodes = snap.table.len();
@@ -472,7 +486,16 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
 
     // Past a certain amount of drift the replay is more expensive than a scan,
     // and much harder to be sure about.
-    if changes.len() > (nodes / 8).max(8192) {
+    let budget = (nodes / 8).max(8192);
+    if changes.len() > budget {
+        // Say why. Without this the report is "full rescan", which is
+        // indistinguishable from a corrupt snapshot, a missing checkpoint and a
+        // disk that genuinely changed a lot — three very different problems.
+        eprintln!(
+            "catch-up found {} change(s), over the {budget} budget for {nodes} \
+             nodes; rebuilding instead of replaying",
+            changes.len()
+        );
         return fresh_build(true, Strategy::FullScan);
     }
 
