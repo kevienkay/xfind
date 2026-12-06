@@ -323,7 +323,10 @@ impl NameIndex {
     /// The decoded posting list at position `i`, for diagnostics.
     pub fn posting_list(&self, i: usize) -> Vec<u32> {
         let e = &self.tri[i];
-        decode_list(&self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)], e.count)
+        decode_list(
+            &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)],
+            e.count,
+        )
     }
 
     /// Encoded size of the posting list at position `i`, for diagnostics.
@@ -445,7 +448,10 @@ impl NameIndex {
     fn postings(&self, key: u32) -> Option<(u32, &[u8])> {
         let i = self.tri.binary_search_by(|t| t.key.cmp(&key)).ok()?;
         let e = &self.tri[i];
-        Some((e.count, &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)]))
+        Some((
+            e.count,
+            &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)],
+        ))
     }
 
     /// The same lookup against the bigram table.
@@ -453,7 +459,10 @@ impl NameIndex {
     fn bigram_posting(&self, key: u32) -> Option<(u32, &[u8])> {
         let i = self.bi.binary_search_by(|t| t.key.cmp(&key)).ok()?;
         let e = &self.bi[i];
-        Some((e.count, &self.bi_bytes[e.at as usize..end_of(&self.bi, &self.bi_bytes, i)]))
+        Some((
+            e.count,
+            &self.bi_bytes[e.at as usize..end_of(&self.bi, &self.bi_bytes, i)],
+        ))
     }
 
     /// Candidate name ids for a substring needle, sorted ascending.

@@ -326,7 +326,7 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
 // ------------------------------------------------------------------ io ----
 
 /// Read one n-gram table's rows and the number of postings they describe.
-fn read_rows(r: &mut R, ) -> Result<(Vec<TriEntry>, u32), Error> {
+fn read_rows(r: &mut R) -> Result<(Vec<TriEntry>, u32), Error> {
     let count = r.u32()? as usize;
     let flat = read_u32s(r, count * 3)?;
     let mut rows = Vec::with_capacity(count);

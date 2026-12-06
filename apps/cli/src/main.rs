@@ -743,7 +743,10 @@ fn fsevents_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Replayed {
         Ok(cp) => cp,
         Err(e) => {
             eprintln!("no checkpoint to replay from ({e}); walking instead");
-            return Replayed { changes: None, marker };
+            return Replayed {
+                changes: None,
+                marker,
+            };
         }
     };
 
@@ -758,7 +761,10 @@ fn fsevents_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Replayed {
              walking the tree instead, after {:.1?}",
             started.elapsed()
         );
-        return Replayed { changes: None, marker };
+        return Replayed {
+            changes: None,
+            marker,
+        };
     }
 
     let changes = reconcile_against(snap, root, &replay.paths);

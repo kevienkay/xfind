@@ -416,7 +416,11 @@ extern "C" fn on_events(
 /// releasing all three in one place makes the order impossible to get wrong.
 ///
 /// Returns null on failure.
-unsafe fn create_stream(path: &Path, since: u64, context: *const FSEventStreamContext) -> FSEventStreamRef {
+unsafe fn create_stream(
+    path: &Path,
+    since: u64,
+    context: *const FSEventStreamContext,
+) -> FSEventStreamRef {
     let bytes = path.as_os_str().as_bytes();
     let string = CFStringCreateWithBytes(
         std::ptr::null(),
@@ -511,7 +515,11 @@ mod tests {
     /// A root that does not exist is not "nothing changed".
     #[test]
     fn a_missing_root_is_untrusted() {
-        let r = replay(Path::new("/nonexistent-fastfind-test"), 1, Duration::from_secs(1));
+        let r = replay(
+            Path::new("/nonexistent-fastfind-test"),
+            1,
+            Duration::from_secs(1),
+        );
         assert!(r.untrusted.is_some());
         assert!(r.paths.is_empty());
     }

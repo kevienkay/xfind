@@ -142,7 +142,10 @@ fn a_change_made_while_we_were_away_is_replayed() {
         "a replay should not probe directories:\n{out}"
     );
     // And the answer has to be right, not just fast.
-    assert!(s.search("born").contains("born.txt"), "new file not indexed");
+    assert!(
+        s.search("born").contains("born.txt"),
+        "new file not indexed"
+    );
     assert!(
         !s.search("doomed").contains("doomed.txt"),
         "deleted file still indexed"
