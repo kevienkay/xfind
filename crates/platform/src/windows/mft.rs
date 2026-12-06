@@ -172,7 +172,9 @@ impl MftRecords {
             if self.buf.len() < rem + want {
                 self.buf.resize(rem + want, 0);
             }
-            let n = self.vol.read_at(base + self.run_pos, &mut self.buf[rem..rem + want])?;
+            let n = self
+                .vol
+                .read_at(base + self.run_pos, &mut self.buf[rem..rem + want])?;
             if n == 0 {
                 return Ok(false);
             }

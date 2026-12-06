@@ -681,10 +681,7 @@ mod tests {
         r[USA_OFF + 3] = 0x12;
         r[SECTOR - 2] = 0xAA;
         r[SECTOR - 1] = 0xBB;
-        assert_eq!(
-            apply_fixups(&mut r, USA_OFF, 3),
-            Some(Fixups::Restored)
-        );
+        assert_eq!(apply_fixups(&mut r, USA_OFF, 3), Some(Fixups::Restored));
         assert_eq!(&r[SECTOR - 2..SECTOR], &[0x34, 0x12]);
     }
 
@@ -943,11 +940,7 @@ mod tests {
     /// must say so rather than return an empty list that reads as "no bytes".
     #[test]
     fn a_resident_data_attribute_has_no_runs() {
-        let mut r = build(
-            FLAG_IN_USE,
-            0,
-            &[resident(ATTR_DATA, &[0u8; 64])],
-        );
+        let mut r = build(FLAG_IN_USE, 0, &[resident(ATTR_DATA, &[0u8; 64])]);
         assert_eq!(data_runs(&mut r), None);
     }
 }
