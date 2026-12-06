@@ -2081,6 +2081,58 @@ fn clock() -> String {
     )
 }
 
+/// FRNs carried by more than one node.
+///
+/// Split out of `verify` so it can be tested without a filesystem: the check
+/// that matters is arithmetic on a column, and the way to keep it honest is to
+/// hand it a column with a known answer.
+struct FrnDuplicates {
+    /// Distinct FRNs that appear more than once.
+    groups: usize,
+    /// Nodes that are not the first holder of their FRN, i.e. the ones that
+    /// would be silently shadowed in the FRN map.
+    nodes: usize,
+    /// Up to three offending FRNs, for the message.
+    samples: Vec<u64>,
+}
+
+impl FrnDuplicates {
+    fn is_empty(&self) -> bool {
+        self.nodes == 0
+    }
+}
+
+fn duplicate_frns(frn: &[u64]) -> FrnDuplicates {
+    const SAMPLES: usize = 3;
+    let mut sorted: Vec<u64> = frn.iter().copied().filter(|f| *f != 0).collect();
+    sorted.sort_unstable();
+    let mut out = FrnDuplicates {
+        groups: 0,
+        nodes: 0,
+        samples: Vec::new(),
+    };
+    let mut prev: Option<u64> = None;
+    let mut counted = false;
+    for &f in &sorted {
+        if Some(f) == prev {
+            out.nodes += 1;
+            // `groups` counts distinct FRNs, so a run of three advances it
+            // once, not twice.
+            if !counted {
+                out.groups += 1;
+                if out.samples.len() < SAMPLES {
+                    out.samples.push(f);
+                }
+                counted = true;
+            }
+        } else {
+            counted = false;
+        }
+        prev = Some(f);
+    }
+    out
+}
+
 fn cmd_verify(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
@@ -2148,6 +2200,39 @@ fn cmd_verify(argv: &[String]) -> i32 {
             );
             problems += 1;
         }
+    }
+
+    // Two nodes may not share an FRN.
+    //
+    // The FRN is the identity everything else keys on: `upsert` looks a node up
+    // by it, `link_parents` resolves a parent by it, the FRN map is a
+    // single-slot open-addressed table. So a duplicate does not "mostly work" —
+    // the later node wins and the earlier one's name, size and parent are gone,
+    // with nothing in the index to say so.
+    //
+    // This is not hypothetical. Indexing `/` on a Mac with a mounted disk image
+    // produced an index whose root node was named after the mount point: every
+    // volume's root is inode 2, the mount point's entry was keyed by its own
+    // inode, and `upsert` matched the root. Nothing downstream could tell — the
+    // index was internally consistent, just wrong about what its root was
+    // called. A sort and a scan is the whole check.
+    //
+    // FRN 0 is exempt: it means "no identity", it is never entered in the map,
+    // and several synthetic nodes can legitimately carry it.
+    let dups = duplicate_frns(&snap.table.frn);
+    if !dups.is_empty() {
+        eprintln!(
+            "{} node(s) share an FRN with another node, in {} group(s)",
+            dups.nodes, dups.groups
+        );
+        for &f in &dups.samples {
+            let who: Vec<String> = (0..n)
+                .filter(|&i| snap.table.frn[i] == f)
+                .map(|i| String::from_utf8_lossy(snap.names.get(snap.table.name[i])).into_owned())
+                .collect();
+            eprintln!("  frn {f}: {who:?}");
+        }
+        problems += 1;
     }
 
     // Every node must be reachable from a root, and every node must appear in
@@ -2507,5 +2592,54 @@ impl Args {
         self.flag("db")
             .map(PathBuf::from)
             .unwrap_or_else(default_db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_frns_report_nothing() {
+        let d = duplicate_frns(&[7, 1, 2, 3]);
+        assert!(d.is_empty());
+        assert_eq!((d.groups, d.nodes), (0, 0));
+        assert!(d.samples.is_empty());
+    }
+
+    #[test]
+    fn a_shared_frn_is_one_group_of_the_extra_holders() {
+        // The shape of the mount-point bug: two nodes, one FRN, the second
+        // silently overwriting the first.
+        let d = duplicate_frns(&[2, 5, 2]);
+        assert_eq!(d.groups, 1);
+        assert_eq!(d.nodes, 1, "one node is the extra holder, not two");
+        assert_eq!(d.samples, vec![2]);
+    }
+
+    #[test]
+    fn a_triple_counts_once() {
+        let d = duplicate_frns(&[9, 9, 9]);
+        assert_eq!((d.groups, d.nodes), (1, 2));
+    }
+
+    #[test]
+    fn frn_zero_is_not_an_identity() {
+        // Synthetic nodes carry 0; several of them at once is normal, and the
+        // map never stores it.
+        let d = duplicate_frns(&[0, 0, 0, 4]);
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn every_group_is_counted_but_only_three_are_named() {
+        let d = duplicate_frns(&[1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+        assert_eq!(d.groups, 5);
+        assert_eq!(d.nodes, 5);
+        assert_eq!(
+            d.samples.len(),
+            3,
+            "the message names three and counts the rest"
+        );
     }
 }
