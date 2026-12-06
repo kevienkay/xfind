@@ -273,6 +273,14 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
     if !quiet {
         println!("scanning {}", root.display());
     }
+    // Where the journal stood *before* the scan. A change that lands while the
+    // scan runs is then replayed on the next start instead of being missed by
+    // both — replaying a change the scan already saw costs one `lstat`, while a
+    // change that falls between the two is a hole nothing later repairs.
+    #[cfg(target_os = "macos")]
+    let journal_marker = Some(fastfind_platform::fsevents::current_event_id());
+    #[cfg(not(target_os = "macos"))]
+    let journal_marker: Option<u64> = None;
     let scan_started = Instant::now();
     let report = match fastfind_platform::scan(root, &mut |e| {
         builder.upsert(
@@ -313,6 +321,11 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
     cp.generation = snap.generation;
     cp.node_count = stats.nodes as u64;
     cp.index_version = fastfind_core::checkpoint::INDEX_VERSION;
+    // macOS reuses `last_usn` for the FSEvents id; the field means "where the
+    // journal was", and each platform has exactly one journal.
+    if let Some(id) = journal_marker {
+        cp.last_usn = marker_to_i64(id);
+    }
     if let Err(e) = cp.save(&native_dir(&dir).join("checkpoint.bin")) {
         eprintln!("cannot write checkpoint: {e}");
         return None;
@@ -474,6 +487,29 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
     let mut visited_dirs = 0usize;
     let t = Instant::now();
 
+    // The best strategy on macOS: FSEvents in place of the USN journal. A
+    // replay hands back *paths*, so catching up costs one `lstat` per change
+    // instead of one per directory in the tree — 204 probes instead of 444,642.
+    // `marker` is what the next start replays from. It is set even when the
+    // replay is refused, because the walk that follows covers the same ground
+    // and the marker still has to advance.
+    #[cfg(target_os = "macos")]
+    let (replayed, marker) = {
+        let r = fsevents_catch_up(root, &dir, &snap);
+        let replayed = match r.changes {
+            Some(c) => {
+                changes = c;
+                strategy = Strategy::Journal;
+                true
+            }
+            None => false,
+        };
+        (replayed, Some(r.marker))
+    };
+    // Windows keeps its own marker inside `usn_catch_up`; the others have no
+    // journal at all, so there is nothing to record.
+    #[cfg(not(target_os = "macos"))]
+    let marker: Option<u64> = None;
     #[cfg(windows)]
     let replayed = match usn_catch_up(root, &dir, &snap) {
         Some(c) => {
@@ -483,7 +519,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
         }
         None => false,
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let replayed = false;
 
     if !replayed {
@@ -544,7 +580,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
     let save = t.elapsed();
     // Written even when nothing changed: `saved_at` is what lets the *next*
     // start skip these directories instead of re-reading them.
-    write_checkpoint(&dir, &live);
+    write_checkpoint(&dir, &live, marker);
     Some(Resumed {
         live,
         strategy,
@@ -564,13 +600,19 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
     })
 }
 
-fn write_checkpoint(dir: &Path, live: &LiveIndex) {
-    let cp_path = native_dir(&dir).join("checkpoint.bin");
+fn write_checkpoint(dir: &Path, live: &LiveIndex, journal_marker: Option<u64>) {
+    let cp_path = native_dir(dir).join("checkpoint.bin");
     let mut cp = Checkpoint::load(&cp_path).unwrap_or_else(|_| Checkpoint::new(0));
     cp.generation = live.generation();
     cp.node_count = live.node_count() as u64;
     cp.index_version = fastfind_core::checkpoint::INDEX_VERSION;
     cp.saved_at = now_unix();
+    // Only a platform with a persistent journal has a marker to record. Leaving
+    // it alone elsewhere keeps the field meaning one thing: "where the journal
+    // was when this index was last known good".
+    if let Some(id) = journal_marker {
+        cp.last_usn = marker_to_i64(id);
+    }
     if let Err(e) = cp.save(&cp_path) {
         eprintln!("cannot write checkpoint: {e}");
     }
@@ -644,6 +686,101 @@ fn usn_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Option<Vec<Change>>
     cp.saved_at = now_unix();
     let _ = cp.save(&native_dir(&dir).join("checkpoint.bin"));
     Some(out)
+}
+
+/// How long a replay may take before we give up and walk.
+///
+/// A full walk of this tree is ~16 s; five seconds of replay is a clear win and
+/// anything longer is a backlog the walk would have handled. Timing out costs
+/// one slow start, not a permanent one: the checkpoint still advances (see
+/// `Replayed::marker`), so the next start replays from "now" and finds nothing.
+#[cfg(target_os = "macos")]
+const REPLAY_BUDGET: Duration = Duration::from_secs(5);
+
+/// The checkpoint keeps the journal position in an `i64` (the USN is signed);
+/// FSEvents ids are `u64`. Clamp instead of wrapping: a wrapped id would turn a
+/// huge marker into a tiny one and replay the entire journal.
+fn marker_to_i64(id: u64) -> i64 {
+    i64::try_from(id).unwrap_or(i64::MAX)
+}
+
+#[cfg(target_os = "macos")]
+fn marker_from_i64(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// What a FSEvents replay came back with.
+#[cfg(target_os = "macos")]
+struct Replayed {
+    /// `Some` when the journal answered the question, `None` when the caller
+    /// has to walk instead.
+    changes: Option<Vec<Change>>,
+    /// Where the next replay starts. Always set — see `fsevents_catch_up`.
+    marker: u64,
+}
+
+/// Replay FSEvents from the last checkpoint.
+///
+/// The contract matches `usn_catch_up`: `changes: None` means "no answer", not
+/// "nothing changed". FSEvents can say a replay is incomplete
+/// (`MustScanSubDirs` and friends), and when it does the honest reading is that
+/// we know nothing about that window — so the caller walks.
+#[cfg(target_os = "macos")]
+fn fsevents_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Replayed {
+    use fastfind_platform::fsevents;
+
+    // Taken before anything else, and kept whatever happens next. If the replay
+    // turns out to be unusable we walk, and the walk covers everything up to
+    // *now* — so the id to save is this one, from before the walk. Saving a
+    // later id would skip whatever changed while the walk ran; saving none
+    // would make a machine that cannot finish a big backlog inside the budget
+    // replay that same backlog on every single start.
+    let marker = fsevents::current_event_id();
+
+    let cp = match Checkpoint::load(&native_dir(dir).join("checkpoint.bin")) {
+        Ok(cp) => cp,
+        Err(e) => {
+            eprintln!("no checkpoint to replay from ({e}); walking instead");
+            return Replayed { changes: None, marker };
+        }
+    };
+
+    let since = marker_from_i64(cp.last_usn);
+    let started = Instant::now();
+    let replay = fsevents::replay(root, since, REPLAY_BUDGET);
+    if let Some(why) = replay.untrusted {
+        // Say why. "full rescan" on its own is indistinguishable from a corrupt
+        // snapshot, a missing volume and a genuinely busy disk.
+        eprintln!(
+            "the change journal cannot be replayed from id {since} ({why}); \
+             walking the tree instead, after {:.1?}",
+            started.elapsed()
+        );
+        return Replayed { changes: None, marker };
+    }
+
+    let changes = reconcile_against(snap, root, &replay.paths);
+    if std::env::var_os("FF_DEBUG_RESUME").is_some() {
+        // `events` is before de-duplication and `paths` after: reporting only
+        // the change count would make "the journal had nothing to say" and "the
+        // journal had plenty to say, all of it about files we already knew"
+        // look identical.
+        eprintln!(
+            "  replayed ids {since}..{} · {} event(s), {} path(s), {} change(s), {:.1?}",
+            replay.last_event_id,
+            replay.events,
+            replay.paths.len(),
+            changes.len(),
+            started.elapsed()
+        );
+    }
+    Replayed {
+        changes: Some(changes),
+        // The highest id actually delivered. `FSEventStreamGetLatestEventId`
+        // would be later — it has already seen events this replay has not
+        // handed over — and saving that would skip them forever.
+        marker: replay.last_event_id,
+    }
 }
 
 /// Record where the journal was when a full scan finished, so the next start can
@@ -2055,67 +2192,75 @@ fn cmd_watch(argv: &[String]) -> i32 {
 /// halves of a rename consistently. Two `lstat` calls per path is the entire
 /// cost of an event; everything else is an index lookup.
 fn reconcile_batch(live: &LiveIndex, root: &Path, paths: &[PathBuf]) -> Vec<Change> {
-    live.read(|snap| {
-        let mut removes: Vec<Change> = Vec::new();
-        let mut upserts: Vec<(usize, Change)> = Vec::new();
+    live.read(|snap| reconcile_against(snap, root, paths))
+}
 
-        for path in paths {
-            match fastfind_platform::stat_path(path) {
-                Ok(e) => {
-                    // The scan root is its own parent; every backend marks a
-                    // root that way.
-                    let parent_frn = if path.as_path() == root {
-                        e.frn
-                    } else {
-                        e.parent_frn
-                    };
-                    upserts.push((
-                        path.components().count(),
-                        Change::Upsert {
-                            frn: e.frn,
-                            parent_frn,
-                            name: e.name,
-                            size: e.size,
-                            mtime: e.mtime,
-                            ctime: e.ctime,
-                            attrs: e.attrs,
-                        },
-                    ));
-                }
-                Err(_) => {
-                    // Gone: the inode is no longer obtainable, so resolve the
-                    // identity through (parent, name) in the index.
-                    let bytes = path.to_string_lossy();
-                    if let Some(node) = snap.resolve_path(bytes.as_bytes()) {
-                        removes.push(Change::Remove {
-                            frn: snap.table.frn[node as usize],
-                        });
-                    }
+/// The same reconciliation, against a snapshot the caller already holds.
+///
+/// Split out because `resume_index` has a `Snapshot` before it has a
+/// `LiveIndex`: the journal replay has to be reconciled before `apply` can run,
+/// and building the `LiveIndex` first would mean holding the write lock across
+/// a few hundred `lstat` calls.
+fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Change> {
+    let mut removes: Vec<Change> = Vec::new();
+    let mut upserts: Vec<(usize, Change)> = Vec::new();
+
+    for path in paths {
+        match fastfind_platform::stat_path(path) {
+            Ok(e) => {
+                // The scan root is its own parent; every backend marks a
+                // root that way.
+                let parent_frn = if path.as_path() == root {
+                    e.frn
+                } else {
+                    e.parent_frn
+                };
+                upserts.push((
+                    path.components().count(),
+                    Change::Upsert {
+                        frn: e.frn,
+                        parent_frn,
+                        name: e.name,
+                        size: e.size,
+                        mtime: e.mtime,
+                        ctime: e.ctime,
+                        attrs: e.attrs,
+                    },
+                ));
+            }
+            Err(_) => {
+                // Gone: the inode is no longer obtainable, so resolve the
+                // identity through (parent, name) in the index.
+                let bytes = path.to_string_lossy();
+                if let Some(node) = snap.resolve_path(bytes.as_bytes()) {
+                    removes.push(Change::Remove {
+                        frn: snap.table.frn[node as usize],
+                    });
                 }
             }
         }
+    }
 
-        // Deletions first. A rename shows up as (old path missing, new path
-        // present) sharing one FRN, so the upsert has to win.
-        // Then shallow paths first, so `mkdir -p a/b` links in one pass even if
-        // the child event arrived before its directory.
-        //
-        // One correction before that: `rm a && mkdir b` in a single debounce
-        // window recycles a's inode, so the batch would both upsert and remove
-        // the same identity. If the identity still exists, the removal is stale.
-        let alive: std::collections::HashSet<u64> = upserts
-            .iter()
-            .map(|(_, c)| match c {
-                Change::Upsert { frn, .. } => *frn,
-                Change::Remove { frn } => *frn,
-            })
-            .collect();
-        fastfind_core::catchup::drop_reused_removals(&mut removes, &alive);
-        upserts.sort_by_key(|(depth, _)| *depth);
-        let mut out = removes;
-        out.extend(upserts.into_iter().map(|(_, c)| c));
-        out
-    })
+    // Deletions first. A rename shows up as (old path missing, new path
+    // present) sharing one FRN, so the upsert has to win.
+    // Then shallow paths first, so `mkdir -p a/b` links in one pass even if
+    // the child event arrived before its directory.
+    //
+    // One correction before that: `rm a && mkdir b` in a single debounce
+    // window recycles a's inode, so the batch would both upsert and remove
+    // the same identity. If the identity still exists, the removal is stale.
+    let alive: std::collections::HashSet<u64> = upserts
+        .iter()
+        .map(|(_, c)| match c {
+            Change::Upsert { frn, .. } => *frn,
+            Change::Remove { frn } => *frn,
+        })
+        .collect();
+    fastfind_core::catchup::drop_reused_removals(&mut removes, &alive);
+    upserts.sort_by_key(|(depth, _)| *depth);
+    let mut out = removes;
+    out.extend(upserts.into_iter().map(|(_, c)| c));
+    out
 }
 
 fn cmd_login(argv: &[String]) -> i32 {

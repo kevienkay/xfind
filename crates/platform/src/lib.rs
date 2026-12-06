@@ -21,6 +21,12 @@ pub mod walk;
 
 pub mod watch;
 
+/// Replaying the FSEvents journal: what changed while the process was not
+/// running. macOS only — the other platforms have `usn.rs` (Windows) and the
+/// pruned walk (Linux, which has no persistent journal).
+#[cfg(target_os = "macos")]
+pub mod fsevents;
+
 /// Windows-format parsing with no Win32 calls behind it: `USN_RECORD` layout and
 /// drive-letter paths. Compiled on every platform so the offsets are exercised
 /// by `cargo test` on macOS and Linux, not only on a Windows runner.
