@@ -60,18 +60,25 @@ pub struct UsnRecord<'a> {
     pub major_version: u16,
 }
 
+/// Decode UTF-16LE bytes into `out`, replacing invalid sequences with U+FFFD.
+///
+/// Shared by the two representations of a name — `USN_RECORD` and the MFT's
+/// `$FILE_NAME` — because they are the same encoding under the same rule: one
+/// bad code unit must not abort an enumeration of three million records.
+pub fn decode_utf16(bytes: &[u8], out: &mut String) {
+    out.clear();
+    let units = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    for r in char::decode_utf16(units) {
+        out.push(r.unwrap_or('\u{FFFD}'));
+    }
+}
+
 impl UsnRecord<'_> {
     /// Decode the name into a reusable buffer — no allocation per record.
-    /// Invalid UTF-16 becomes U+FFFD instead of aborting the enumeration.
     pub fn decode_name(&self, out: &mut String) {
-        out.clear();
-        let units = self
-            .name_utf16
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]));
-        for r in char::decode_utf16(units) {
-            out.push(r.unwrap_or('\u{FFFD}'));
-        }
+        decode_utf16(self.name_utf16, out);
     }
 
     pub fn is_create(&self) -> bool {

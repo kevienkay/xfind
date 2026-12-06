@@ -3,11 +3,10 @@
 use std::io;
 use std::time::Instant;
 
-use fastfind_core::model::{is_dir, SIZE_UNKNOWN, TIME_UNKNOWN};
+use fastfind_core::model::SIZE_UNKNOWN;
 
-use super::record::UsnRecord;
 use super::volume::Volume;
-use crate::mft_record::{self, FileMeta, Run};
+use crate::mft_record::{self, FileMeta, RecordInfo, Run};
 use crate::{Entry, ScanReport};
 
 /// The low 48 bits of a file reference number are the record's index in the
@@ -48,12 +47,24 @@ pub struct MftRecords {
     sector: u64,
     next_recno: u64,
     /// The record the reader is currently parked on.
-    cur: Option<(u64, Option<FileMeta>)>,
+    cur: Option<(u64, Option<RecordInfo>)>,
+    /// Name of the record `next` last returned, decoded in place. Reused for
+    /// every record: the table has three million of them.
+    name: String,
 }
 
 impl MftRecords {
     pub fn open(letter: char) -> io::Result<MftRecords> {
-        let vol = Volume::open(letter)?;
+        MftRecords::open_volume(Volume::open(letter)?)
+    }
+
+    /// The same, on a volume the caller already opened.
+    ///
+    /// `scan_volume` needs the handle anyway — it makes sure the USN journal
+    /// exists before it starts — and opening a volume twice is two handles
+    /// where one would do.
+    pub fn open_volume(vol: Volume) -> io::Result<MftRecords> {
+        let letter = vol.letter;
         let geo = vol.geometry()?;
         let cluster = geo.cluster_size();
         let rec_size = geo.record_size as usize;
@@ -116,6 +127,7 @@ impl MftRecords {
             sector: geo.bytes_per_sector as u64,
             next_recno: 0,
             cur: None,
+            name: String::with_capacity(260),
         };
         r.cur = r.next()?;
         Ok(r)
@@ -140,7 +152,7 @@ impl MftRecords {
     /// still be unreadable (torn, zeroed, or an extension record), and the
     /// caller needs to know the stream advanced even when it has nothing to say
     /// about the file.
-    fn next(&mut self) -> io::Result<Option<(u64, Option<FileMeta>)>> {
+    fn next(&mut self) -> io::Result<Option<(u64, Option<RecordInfo>)>> {
         if !self.fill()? {
             return Ok(None);
         }
@@ -148,8 +160,17 @@ impl MftRecords {
         self.pos += self.rec_size;
         let recno = self.next_recno;
         self.next_recno += 1;
-        let meta = mft_record::parse(&mut self.buf[start..start + self.rec_size]);
-        Ok(Some((recno, meta)))
+        let info =
+            mft_record::parse_full(&mut self.buf[start..start + self.rec_size], &mut self.name);
+        Ok(Some((recno, info)))
+    }
+
+    /// The name of the record `next` last returned.
+    ///
+    /// Borrowed, not copied: the buffer is reused for every record, and three
+    /// million `String`s is not a thing to allocate on the way past.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Make sure at least one whole record is buffered.
@@ -207,9 +228,9 @@ impl MftRecords {
     pub fn meta_for(&mut self, frn: u64) -> Option<FileMeta> {
         let want = frn & RECORD_MASK;
         loop {
-            let (recno, meta) = self.cur?;
+            let (recno, info) = self.cur?;
             if recno == want {
-                return meta;
+                return info.map(|i| i.meta);
             }
             if recno > want {
                 return None;
@@ -272,79 +293,78 @@ fn size_for(dir: bool, meta: Option<FileMeta>) -> u64 {
     }
 }
 
-/// Enumerate every MFT record on `letter` and hand each one to `cb`.
+/// Enumerate every file on `letter` and hand each one to `cb`.
 ///
-/// Two passes over the volume's metadata, merged as they stream:
+/// One pass over the volume's metadata. A `FILE` record carries everything a
+/// search result needs: `$FILE_NAME` has the name and the parent, and the same
+/// record's `$STANDARD_INFORMATION` and `$DATA` have the times and the size.
 ///
-/// * `FSCTL_ENUM_USN_DATA` supplies the name, the parent, and the attributes;
-/// * the `$MFT` file supplies the size and the timestamps.
+/// That is a change from reading two streams. `USN_RECORD` was believed to be
+/// the only source for a name, so the build also walked `$MFT` for the size and
+/// the times — while `FSCTL_ENUM_USN_DATA` reads the MFT itself to produce
+/// those summaries. The same table was therefore read twice, by two readers
+/// interleaving on the same disk region.
 ///
-/// They are separate because the kernel's USN summary deliberately carries no
-/// size or times, and because reading the raw records gives us those without a
-/// syscall per file. Both arrive in ascending record order, so the merge is a
-/// one-record lookahead rather than a table.
-///
-/// What this deliberately does *not* do: `FindFirstFile`, `CreateFile` per file,
-/// or any directory traversal.
+/// What this deliberately does *not* do: `FindFirstFile`, `CreateFile` per
+/// file, or any directory traversal.
 pub fn scan_volume(letter: char, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport> {
     let started = Instant::now();
     let vol = Volume::open(letter)?;
+    // The live path needs a journal to follow; creating it here means the first
+    // `serve` after an index build finds one.
     vol.ensure_journal()?;
-
-    // Best effort. Without it the names still arrive, so the index is still
-    // correct — just without size and timestamps. Failing the whole run over a
-    // missing `$MFT` would turn a partial index into no index.
-    let mut mft = match MftRecords::open(letter) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            if std::env::var_os("FF_DEBUG_MFT").is_some() {
-                eprintln!("  $MFT unavailable ({e}); size and times will be unknown");
-            }
-            None
-        }
-    };
+    let mut mft = MftRecords::open_volume(vol)?;
 
     let mut report = ScanReport::default();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut name = String::with_capacity(260);
     let root_label = format!("{letter}:");
     let cb_ref = &mut *cb;
 
-    vol.enumerate_mft(&mut buf, &mut |rec: &UsnRecord<'_>| {
-        rec.decode_name(&mut name);
-        // The MFT root record (FRN 5) is named "."; render it as "C:" so
-        // reconstructed paths look like `C:\Users\...` rather than `.\Users\...`.
-        let display: &str = if rec.frn == 5 && name == "." {
+    while let Some((recno, info)) = mft.next()? {
+        let Some(info) = info else {
+            // Torn, zeroed, or an extension record: present in the table, but
+            // not a file this record number names.
+            continue;
+        };
+        // A record that is not in use is a deleted file whose slot has not been
+        // reused. The USN stream filtered these out; reading the table directly
+        // does not, and indexing them would resurrect everything ever deleted.
+        if !info.meta.in_use {
+            continue;
+        }
+        let name = mft.name();
+        if name.is_empty() {
+            continue;
+        }
+        // The full 64-bit reference. The parent this record names is a full FRN
+        // too, so an entry built from the index alone would never match the
+        // directory that contains it.
+        let frn = (info.sequence as u64) << 48 | recno;
+        // The root record is named "."; render it as "C:" so reconstructed
+        // paths look like `C:\Users\...` rather than `.\Users\...`.
+        let display: &str = if frn == 5 && name == "." {
             root_label.as_str()
         } else {
-            name.as_str()
+            name
         };
-        if display.is_empty() {
-            return true;
-        }
-        let dir = is_dir(rec.attrs);
-        let meta = mft.as_mut().and_then(|m| m.meta_for(rec.frn));
-        if meta.is_some() {
-            report.with_meta += 1;
-        }
+        let dir = info.meta.is_dir;
         if dir {
             report.dirs += 1;
         } else {
             report.files += 1;
         }
+        report.with_meta += 1;
         cb_ref(&Entry {
-            frn: rec.frn,
-            parent_frn: rec.parent_frn,
+            frn,
+            parent_frn: info.parent_frn,
             name: display,
             // A directory's `$DATA` is its index allocation, not a size anyone
             // asked for; POSIX reports `SIZE_UNKNOWN` for the same reason.
-            size: size_for(dir, meta),
-            mtime: meta.map(|m| m.mtime).unwrap_or(TIME_UNKNOWN),
-            ctime: meta.map(|m| m.ctime).unwrap_or(TIME_UNKNOWN),
-            attrs: rec.attrs,
+            size: size_for(dir, Some(info.meta)),
+            mtime: info.meta.mtime,
+            ctime: info.meta.ctime,
+            attrs: info.meta.attrs,
         });
-        true
-    })?;
+    }
 
     report.elapsed_ms = started.elapsed().as_millis();
     Ok(report)

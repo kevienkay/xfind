@@ -22,7 +22,7 @@
 //!   ...   Attribute records, terminated by 0xFFFFFFFF
 //!
 //! Attribute header
-//!   0x00  u32 Type      0x10 $STANDARD_INFORMATION, 0x80 $DATA
+//!   0x00  u32 Type      0x10 $STANDARD_INFORMATION, 0x30 $FILE_NAME, 0x80 $DATA
 //!   0x04  u32 Length    includes the header, 8-byte aligned
 //!   0x08  u8  NonResident
 //!   0x09  u8  NameLength
@@ -35,6 +35,14 @@
 //! $STANDARD_INFORMATION value
 //!   0x00 i64 Creation, 0x08 i64 Modification, 0x10 i64 MftChange,
 //!   0x18 i64 Access,   0x20 u32 FileAttributes
+//!
+//! $FILE_NAME value (always resident)
+//!   0x00 u64 ParentDirectory
+//!   0x08 i64 Creation, 0x10 i64 Modification, 0x18 i64 MftChange,
+//!   0x20 i64 Access,   0x28 u64 AllocatedSize, 0x30 u64 RealSize
+//!   0x40 u8  NameLength   in UTF-16 units
+//!   0x41 u8  Namespace    0 POSIX, 1 Win32, 2 DOS, 3 Win32&DOS
+//!   0x42 ... Name         UTF-16LE, no terminator
 //! ```
 //!
 //! # The update sequence array
@@ -65,8 +73,12 @@ const FLAG_IN_USE: u16 = 0x0001;
 const FLAG_DIRECTORY: u16 = 0x0002;
 
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
+const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
+
+/// The 8.3 short-name namespace. An alias, never the name of a file.
+const NS_DOS: u8 = 2;
 
 /// 1601-01-01 in 100 ns ticks, i.e. the FILETIME epoch as a signed count from
 /// the Unix epoch. Subtracting is the whole conversion.
@@ -111,6 +123,85 @@ impl FileMeta {
 /// zeroed page, a `BAAD` marker, a torn record whose sequence numbers disagree,
 /// or an extension record (whose attributes belong to another file).
 pub fn parse(record: &mut [u8]) -> Option<FileMeta> {
+    walk(record).map(Attrs::finish)
+}
+
+/// Decode one record including the name that identifies it.
+///
+/// The name goes into `name` instead of coming back as a slice: it is UTF-16 on
+/// disk, so it has to be decoded, and a caller walking three million records
+/// cannot allocate a `String` per record.
+///
+/// This is the function the index build uses. `USN_RECORD` was believed to be
+/// the only place a name lived, which is why the build read the volume twice —
+/// but `$FILE_NAME` carries the name *and* the parent, while the same record's
+/// `$STANDARD_INFORMATION` and `$DATA` carry the times and the size. One pass
+/// has everything the two-stream merge was assembling.
+///
+/// `None` when the record has no `$FILE_NAME` at all. For a base record that is
+/// in use, that means a corrupt one: a file without a name does not exist.
+pub fn parse_full(record: &mut [u8], name: &mut String) -> Option<RecordInfo> {
+    // Cleared up front: on the `None` paths below the caller must not be left
+    // holding the previous record's name.
+    name.clear();
+    let a = walk(record)?;
+    let (start, len) = a.name?;
+    crate::ntfs::decode_utf16(&record[start..start + len], name);
+    let parent_frn = a.parent_frn;
+    let sequence = a.sequence;
+    Some(RecordInfo {
+        meta: a.finish(),
+        parent_frn,
+        sequence,
+    })
+}
+
+/// A base record's file, with the parent that places it in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordInfo {
+    pub meta: FileMeta,
+    pub parent_frn: u64,
+    /// The high 16 bits of this record's own file reference number. The low 48
+    /// are the record index, which the caller already has — but a parent's FRN
+    /// is the full 64 bits, so an entry built from the index alone would never
+    /// match the parent that names it.
+    pub sequence: u16,
+}
+
+/// What one pass over a record's attributes found.
+///
+/// `name` is a byte range into the record rather than a `String`: decoding
+/// UTF-16 allocates, and `parse` does not need the name at all.
+struct Attrs {
+    meta: FileMeta,
+    parent_frn: u64,
+    /// This record's own sequence number, the high 16 bits of its FRN.
+    sequence: u16,
+    /// Offset and byte length of the name inside the record.
+    name: Option<(usize, usize)>,
+    /// Whether `name` came from the 8.3 namespace — true only when that was the
+    /// only name the record had.
+    name_is_dos: bool,
+    /// `$FILE_NAME`'s real size. `$DATA` wins when it is there, but a file whose
+    /// streams were split by an `$ATTRIBUTE_LIST` keeps its `$DATA` in an
+    /// extension record, and this field is still right.
+    file_name_size: u64,
+    /// Whether `$DATA` was found — including a zero-length one, because an
+    /// empty file really is zero bytes.
+    size_from_data: bool,
+}
+
+impl Attrs {
+    fn finish(self) -> FileMeta {
+        let mut meta = self.meta;
+        if !self.size_from_data && !meta.is_dir && self.file_name_size != SIZE_UNKNOWN {
+            meta.size = self.file_name_size;
+        }
+        meta
+    }
+}
+
+fn walk(record: &mut [u8]) -> Option<Attrs> {
     if record.len() < 0x30 {
         return None;
     }
@@ -134,13 +225,21 @@ pub fn parse(record: &mut [u8]) -> Option<FileMeta> {
     let first = u16::from_le_bytes([record[0x14], record[0x15]]) as usize;
     let end = used.min(record.len());
 
-    let mut meta = FileMeta {
-        in_use: flags & FLAG_IN_USE != 0,
-        is_dir: flags & FLAG_DIRECTORY != 0,
-        ..FileMeta::EMPTY
+    let mut a = Attrs {
+        meta: FileMeta {
+            in_use: flags & FLAG_IN_USE != 0,
+            is_dir: flags & FLAG_DIRECTORY != 0,
+            ..FileMeta::EMPTY
+        },
+        parent_frn: 0,
+        sequence: u16::from_le_bytes([record[0x10], record[0x11]]),
+        name: None,
+        name_is_dos: false,
+        file_name_size: SIZE_UNKNOWN,
+        size_from_data: false,
     };
-    if meta.is_dir {
-        meta.attrs |= ATTR_DIRECTORY;
+    if a.meta.is_dir {
+        a.meta.attrs |= ATTR_DIRECTORY;
     }
 
     let mut off = first;
@@ -162,21 +261,43 @@ pub fn parse(record: &mut [u8]) -> Option<FileMeta> {
             ATTR_STANDARD_INFORMATION if !non_resident => {
                 if let Some(v) = resident_value(attr) {
                     if v.len() >= 0x24 {
-                        meta.ctime = filetime(&v[0x00..0x08]);
-                        meta.mtime = filetime(&v[0x08..0x10]);
-                        meta.atime = filetime(&v[0x18..0x20]);
-                        meta.attrs |= u32::from_le_bytes(v[0x20..0x24].try_into().ok()?);
+                        a.meta.ctime = filetime(&v[0x00..0x08]);
+                        a.meta.mtime = filetime(&v[0x08..0x10]);
+                        a.meta.atime = filetime(&v[0x18..0x20]);
+                        a.meta.attrs |= u32::from_le_bytes(v[0x20..0x24].try_into().ok()?);
+                    }
+                }
+            }
+            // A record can carry several names: one per hard link, plus an 8.3
+            // alias. The alias must not win — `PROGRA~1` is not the name of
+            // anything — but it is better than dropping a file whose only name
+            // happens to be one, so it is kept until a real name shows up.
+            ATTR_FILE_NAME if !non_resident => {
+                if let Some((at, at_len)) = resident_range(attr) {
+                    if at_len >= 0x42 {
+                        let v = &attr[at..at + at_len];
+                        let chars = v[0x40] as usize;
+                        let bytes = chars * 2;
+                        let is_dos = v[0x41] == NS_DOS;
+                        let better = a.name.is_none() || (a.name_is_dos && !is_dos);
+                        if better && 0x42 + bytes <= at_len {
+                            a.parent_frn = u64::from_le_bytes(v[0x00..0x08].try_into().ok()?);
+                            a.file_name_size = u64::from_le_bytes(v[0x30..0x38].try_into().ok()?);
+                            a.name = Some((off + at + 0x42, bytes));
+                            a.name_is_dos = is_dos;
+                        }
                     }
                 }
             }
             // Alternate data streams have a name; the file's own size is the
             // unnamed one.
-            ATTR_DATA if name_len == 0 && !meta.is_dir => {
-                meta.size = if non_resident {
+            ATTR_DATA if name_len == 0 && !a.meta.is_dir => {
+                a.meta.size = if non_resident {
                     u64::from_le_bytes(attr[0x30..0x38].try_into().ok()?)
                 } else {
                     resident_value(attr).map(|v| v.len() as u64).unwrap_or(0)
                 };
+                a.size_from_data = true;
             }
             _ => {}
         }
@@ -184,7 +305,7 @@ pub fn parse(record: &mut [u8]) -> Option<FileMeta> {
         off += len;
     }
 
-    Some(meta)
+    Some(a)
 }
 
 /// What the update sequence array said about a record's sectors.
@@ -292,7 +413,12 @@ pub fn diagnose(record: &[u8]) -> String {
     )
 }
 
-fn resident_value(attr: &[u8]) -> Option<&[u8]> {
+/// Where a resident attribute's value is, as `(offset, length)` inside `attr`.
+///
+/// The offset form exists because `$FILE_NAME`'s value has to be located inside
+/// the *record*, not the attribute: the name comes back as a byte range so the
+/// caller can decode it in place, without a copy per record.
+fn resident_range(attr: &[u8]) -> Option<(usize, usize)> {
     if attr.len() < 0x18 {
         return None;
     }
@@ -301,6 +427,11 @@ fn resident_value(attr: &[u8]) -> Option<&[u8]> {
     if off.checked_add(len)? > attr.len() {
         return None;
     }
+    Some((off, len))
+}
+
+fn resident_value(attr: &[u8]) -> Option<&[u8]> {
+    let (off, len) = resident_range(attr)?;
     Some(&attr[off..off + len])
 }
 
@@ -574,6 +705,171 @@ mod tests {
         v[0x18..0x20].copy_from_slice(&ft(mtime_unix - 10).to_le_bytes());
         v[0x20..0x24].copy_from_slice(&attrs.to_le_bytes());
         v
+    }
+
+    /// A `$FILE_NAME` attribute. `ns` is the namespace: 1 Win32, 2 DOS (8.3),
+    /// 3 both — a name that is already 8.3-compatible is stored as 3, so it is
+    /// a real name rather than an alias.
+    fn file_name(parent: u64, name: &str, ns: u8, real_size: u64) -> Vec<u8> {
+        let name16: Vec<u16> = name.encode_utf16().collect();
+        let mut v = vec![0u8; 0x42 + name16.len() * 2];
+        v[0x00..0x08].copy_from_slice(&parent.to_le_bytes());
+        v[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+        v[0x40] = name16.len() as u8;
+        v[0x41] = ns;
+        for (i, u) in name16.iter().enumerate() {
+            v[0x42 + i * 2..0x42 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        resident(ATTR_FILE_NAME, &v)
+    }
+
+    /// The name and the parent come out of the record itself. That is the whole
+    /// point of reading `$MFT` for names: `USN_RECORD` used to be the only
+    /// source for both, and that is why the volume was read twice.
+    #[test]
+    fn a_record_carries_its_own_name_and_parent() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "report.docx", 1, 5000),
+                resident(ATTR_DATA, &[0u8; 100]),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record");
+        assert_eq!(name, "report.docx");
+        assert_eq!(info.parent_frn, 42);
+        assert_eq!(info.meta.size, 100);
+        assert_eq!(info.meta.mtime, 1_700_000_000);
+    }
+
+    /// `PROGRA~1` is not the name of anything. A record that carries both an
+    /// 8.3 alias and the real name must report the real one — and the alias is
+    /// usually the one that comes first.
+    #[test]
+    fn the_dos_alias_does_not_win_over_the_real_name() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "PROGRA~1", 2, 0),
+                file_name(42, "Program Files", 1, 0),
+            ],
+        );
+        let mut name = String::new();
+        parse_full(&mut r, &mut name).expect("record");
+        assert_eq!(name, "Program Files");
+    }
+
+    /// A file whose only name is 8.3-compatible still has a name. Dropping it
+    /// would lose the file from the index over a cosmetic rule.
+    #[test]
+    fn a_dos_alias_is_used_when_it_is_the_only_name() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "SETUP.EXE", 2, 0),
+            ],
+        );
+        let mut name = String::new();
+        parse_full(&mut r, &mut name).expect("record");
+        assert_eq!(name, "SETUP.EXE");
+    }
+
+    /// A hard link adds a second real name. The first one wins, which is what
+    /// the USN stream did: one entry per record, not one per link.
+    #[test]
+    fn a_hard_link_does_not_replace_the_first_name() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "first.txt", 1, 0),
+                file_name(99, "second.txt", 1, 0),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record");
+        assert_eq!(name, "first.txt");
+        assert_eq!(info.parent_frn, 42);
+    }
+
+    /// No `$FILE_NAME` means no name, and a file without a name does not exist.
+    /// `parse` still answers about the metadata — it never needed the name —
+    /// but `parse_full` refuses, because the index cannot file it.
+    #[test]
+    fn a_record_without_a_name_is_not_a_file() {
+        let attrs = [resident(
+            ATTR_STANDARD_INFORMATION,
+            &std_info(1_700_000_000, 0x20),
+        )];
+        let mut r = build(FLAG_IN_USE, 0, &attrs);
+        let mut name = String::from("stale");
+        assert!(parse_full(&mut r, &mut name).is_none());
+        assert!(name.is_empty(), "a refusal must not leak the last name");
+
+        let mut r2 = build(FLAG_IN_USE, 0, &attrs);
+        assert!(parse(&mut r2).is_some());
+    }
+
+    /// When `$ATTRIBUTE_LIST` splits the streams, the base record has no
+    /// `$DATA` and the size used to come back unknown. `$FILE_NAME` carries its
+    /// own copy of the real size, so the answer is right anyway.
+    #[test]
+    fn a_missing_data_attribute_falls_back_to_the_name_attribute() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "big.iso", 1, 4_000_000_000),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record");
+        assert_eq!(info.meta.size, 4_000_000_000);
+    }
+
+    /// A zero-length `$DATA` is a real answer — the file is empty — and it must
+    /// beat the `$FILE_NAME` copy, which can be stale.
+    #[test]
+    fn an_empty_data_attribute_is_zero_not_a_fallback() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "empty.txt", 1, 999),
+                resident(ATTR_DATA, &[]),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record");
+        assert_eq!(info.meta.size, 0);
+    }
+
+    /// A directory's `$FILE_NAME` real size is its index allocation. It has to
+    /// stay unknown, or `size:` queries would start matching directories.
+    #[test]
+    fn a_directory_does_not_take_its_size_from_the_name_attribute() {
+        let mut r = build(
+            FLAG_IN_USE | FLAG_DIRECTORY,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x10)),
+                file_name(5, "Users", 1, 8192),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record");
+        assert!(info.meta.is_dir);
+        assert_eq!(info.meta.size, SIZE_UNKNOWN);
     }
 
     #[test]

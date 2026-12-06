@@ -19,7 +19,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastfind_core::model::SIZE_UNKNOWN;
 use fastfind_platform::mft_record::{self, FileMeta};
-use fastfind_platform::windows::{drive_letter, file_reference_number, MftRecords};
+use fastfind_platform::ntfs::UsnRecord;
+use fastfind_platform::windows::{
+    drive_letter, file_reference_number, scan_volume, MftRecords, Volume,
+};
+use fastfind_platform::Entry;
 
 struct Fixture {
     dir: PathBuf,
@@ -211,4 +215,98 @@ fn a_record_past_the_end_is_not_guessed() {
         Ok(Some(m)) => panic!("invented metadata for a record that does not exist: {m:?}"),
         Err(_) => {}
     }
+}
+
+/// One pass over the table must find what two passes found.
+///
+/// This is what makes dropping the USN stream safe rather than merely faster.
+/// The new reader is not a rewrite of the rules — it is the same rules applied
+/// to a different representation of the same record — so any disagreement here
+/// is a bug in the new reader, not a judgement call about what belongs in the
+/// index.
+///
+/// The four compared fields are the four a result row shows, and the four the
+/// two streams each supplied part of: the USN summary had the name, `$MFT` had
+/// the size and the time, and neither had the other's half.
+#[test]
+fn one_pass_over_the_table_finds_what_two_passes_found() {
+    let dir = std::env::temp_dir();
+    let letter = drive_letter(&dir).expect("drive letter");
+
+    let single = one_pass(letter);
+    let two = two_pass(letter);
+
+    assert!(
+        single.len() > 1_000,
+        "the volume enumerated only {} entries, which is too few to compare",
+        single.len()
+    );
+
+    let mut report = Vec::new();
+    for (i, (a, b)) in single.iter().zip(two.iter()).enumerate() {
+        if a != b {
+            report.push(format!("  #{i}: one-pass {a:?}\n        two-pass {b:?}"));
+            if report.len() == 5 {
+                break;
+            }
+        }
+    }
+    if single.len() != two.len() {
+        report.push(format!(
+            "  count: one-pass {} vs two-pass {}",
+            single.len(),
+            two.len()
+        ));
+    }
+    assert!(
+        report.is_empty(),
+        "the two enumerations disagree:\n{}",
+        report.join("\n")
+    );
+}
+
+/// One pass: names and metadata both out of `FILE` records.
+fn one_pass(letter: char) -> Vec<(u64, String, u64, i64)> {
+    let mut out = Vec::new();
+    scan_volume(letter, &mut |e: &Entry<'_>| {
+        out.push((e.frn, e.name.to_string(), e.size, e.mtime));
+    })
+    .expect("scan_volume");
+    out
+}
+
+/// Two passes: the USN summary for names, `$MFT` for everything else.
+///
+/// This is the shape the index build had before, kept here as the reference the
+/// new reader has to match. It filters the way the new one does — a record that
+/// is not in use, or whose name is empty, is not a file — because the point is
+/// to compare the *decoding*, not the filtering.
+fn two_pass(letter: char) -> Vec<(u64, String, u64, i64)> {
+    let vol = Volume::open(letter).expect("open volume");
+    let mut mft = MftRecords::open(letter).expect("open $MFT");
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    let mut name = String::new();
+    let root = format!("{letter}:");
+    vol.enumerate_mft(&mut buf, &mut |rec: &UsnRecord<'_>| {
+        rec.decode_name(&mut name);
+        if name.is_empty() {
+            return true;
+        }
+        let Some(meta) = mft.meta_for(rec.frn) else {
+            return true;
+        };
+        if !meta.in_use {
+            return true;
+        }
+        let display = if rec.frn == 5 && name == "." {
+            root.as_str()
+        } else {
+            name.as_str()
+        };
+        out.push((rec.frn, display.to_string(), meta.size, meta.mtime));
+        true
+    })
+    .expect("enumerate_mft");
+    out
 }
