@@ -51,6 +51,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The NTFS tests open `\\.\C:` for raw reads, which needs an elevated
+      # token. Saying so up front means a failure in `Test` can be read as
+      # "not elevated" instead of "the parser is wrong" — the two look
+      # identical from a panic message alone.
+      - name: Report elevation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $p = [Security.Principal.WindowsPrincipal]::new($id)
+          $admin = $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "user: $($id.Name)  elevated: $admin"
+
       - name: Format
         run: cargo fmt --all --check
 

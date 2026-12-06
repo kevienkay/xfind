@@ -23,7 +23,7 @@ pub use crate::ntfs::drive_letter;
 use std::io;
 use std::path::Path;
 
-pub use mft::scan_volume;
+pub use mft::{read_file_meta, scan_volume, MftRecords};
 pub use usn::{read_changes, resume_plan, Change, ChangeKind};
 pub use volume::{list_volumes, Volume};
 
@@ -39,4 +39,50 @@ pub fn scan_path(path: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<Scan
         }
     }
     crate::walk::scan(path, cb)
+}
+
+/// The NTFS file reference number behind `path`.
+///
+/// The USN journal and the MFT both identify files by FRN, so anything that has
+/// to line a path up with either one needs this. It is also how a test can ask
+/// "what does the index call this file" without scanning a whole volume.
+///
+/// Asks for no access rights at all — `GetFileInformationByHandle` only needs
+/// the handle to exist, so this works on files the caller could not open.
+/// `FILE_FLAG_BACKUP_SEMANTICS` is what lets it work on directories too.
+pub fn file_reference_number(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let name = HSTRING::from_wide(&wide);
+    let handle = unsafe {
+        CreateFileW(
+            &name,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            // Required to open a *directory* at all; harmless for a file. The
+            // flag is about backup software walking a tree, which is exactly
+            // what this is for.
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let r = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    r.map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+    Ok(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
 }

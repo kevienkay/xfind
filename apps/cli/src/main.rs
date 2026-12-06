@@ -326,6 +326,13 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
         if report.errors > 0 {
             println!("  skipped    {:>12} (unreadable)", num(report.errors));
         }
+        // Windows only: sizes and timestamps come from a second pass over the
+        // raw $MFT. Printing it is how a user (and CI) can tell whether that
+        // pass actually happened, instead of inferring it from an empty
+        // `size:` result.
+        if report.with_meta > 0 {
+            println!("  metadata   {:>12} (from $MFT)", num(report.with_meta));
+        }
         println!(
             "  nodes      {:>12}\n  names      {:>12}  arena {}\n  index      {:>12}  {} trigrams, {} postings\n  total RAM  {:>12}",
             num(stats.nodes as u64),

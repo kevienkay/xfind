@@ -12,13 +12,15 @@
 //! | `0x000900BB` | `FSCTL_READ_USN_JOURNAL`  | incremental change stream |
 //! | `0x000900E7` | `FSCTL_CREATE_USN_JOURNAL`| ensure a journal exists |
 
+use std::fs::File;
 use std::io;
+use std::os::windows::io::{FromRawHandle, RawHandle};
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetLogicalDrives, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, GetLogicalDrives, ReadFile, SetFilePointerEx, FILE_BEGIN,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -164,6 +166,53 @@ impl Volume {
                 Ok(())
             }
         }
+    }
+
+    /// Bytes per FILE record, from the volume's boot sector.
+    ///
+    /// Almost always 1024, but "almost" is not a reason to hardcode it: a
+    /// volume formatted with a different cluster size reports something else,
+    /// and every record would then be read at the wrong offset.
+    pub fn record_size(&self) -> io::Result<u32> {
+        // The volume handle keeps a file pointer, so asking twice without
+        // rewinding would read sector 1 the second time.
+        let mut boot = [0u8; 512];
+        let mut read = 0u32;
+        unsafe {
+            SetFilePointerEx(self.handle, 0, None, FILE_BEGIN)
+                .and_then(|()| ReadFile(self.handle, Some(&mut boot), Some(&mut read), None))
+        }
+        .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+        crate::mft_record::record_size(&boot[..read as usize]).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: not an NTFS boot sector", self.letter),
+            )
+        })
+    }
+
+    /// A handle to the `$MFT` file itself, for reading raw FILE records.
+    ///
+    /// This is a *file* handle, not the volume handle above, so ordinary
+    /// unaligned `Read`/`Seek` work and record `n` is simply at `n *
+    /// record_size`. Reading the same bytes off the volume handle would need
+    /// the MFT's own data runs, which means parsing `$MFT`'s record to find out
+    /// where `$MFT` is — a bootstrap problem with no upside here.
+    pub fn open_mft(&self) -> io::Result<File> {
+        let path = HSTRING::from(format!(r"\\.\{}:\$MFT", self.letter));
+        let handle = unsafe {
+            CreateFileW(
+                &path,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+        Ok(unsafe { File::from_raw_handle(handle.0 as RawHandle) })
     }
 
     /// Enumerate the MFT.

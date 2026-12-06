@@ -26,6 +26,11 @@ pub mod watch;
 /// by `cargo test` on macOS and Linux, not only on a Windows runner.
 pub mod ntfs;
 
+/// The other half of the same job: decoding one `$MFT` FILE record, which is
+/// where `size:` and `modified:` come from on Windows. Pure byte work, so it is
+/// tested on every platform for the same reason `ntfs` is.
+pub mod mft_record;
+
 #[cfg(windows)]
 pub mod windows;
 
@@ -150,6 +155,10 @@ pub struct ScanReport {
     /// Directories that were indexed as entries but not descended into,
     /// because another filesystem is grafted there.
     pub mounts: u64,
+    /// Entries whose size and timestamps were filled in from metadata the walk
+    /// does not normally read (NTFS: the `$MFT` records). Zero on backends that
+    /// report these anyway, which is why it is a counter and not a flag.
+    pub with_meta: u64,
     pub elapsed_ms: u128,
 }
 
