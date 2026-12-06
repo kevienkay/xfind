@@ -53,7 +53,17 @@ pub struct Stats {
     pub files: usize,
     pub dirs: usize,
     pub names: usize,
+    /// The name bytes themselves.
     pub name_arena_bytes: usize,
+    /// The arena *plus* the three arrays that make a name id and a name string
+    /// reachable: offsets (8 bytes a name), hashes (8) and the open-addressed
+    /// bucket table (about 10.7, since it is sized at twice the count).
+    ///
+    /// These used to be counted nowhere, so `total_bytes` reported 23% less
+    /// than the process had actually allocated — and the per-node figure this
+    /// project quotes came from that number. `name_arena_bytes` stays separate
+    /// because "how much is the text" is a question worth being able to ask.
+    pub name_pool_bytes: usize,
     pub table_bytes: usize,
     /// The per-node columns, i.e. `table_bytes` minus the derived `frn_map`.
     pub column_bytes: usize,
@@ -67,7 +77,7 @@ pub struct Stats {
 
 impl Stats {
     pub fn total_bytes(&self) -> usize {
-        self.name_arena_bytes + self.table_bytes + self.index_bytes + self.subtree_bytes
+        self.name_pool_bytes + self.table_bytes + self.index_bytes + self.subtree_bytes
     }
 }
 
@@ -166,6 +176,7 @@ impl Snapshot {
             dirs,
             names: self.names.len(),
             name_arena_bytes: self.names.arena_bytes(),
+            name_pool_bytes: self.names.heap_bytes(),
             table_bytes: self.table.heap_bytes(),
             column_bytes: self.table.column_bytes(),
             frn_map_bytes: self.table.frn_map_bytes(),

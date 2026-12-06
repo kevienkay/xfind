@@ -209,6 +209,29 @@ impl FileTable {
         }
     }
 
+    /// A table with nothing allocated, for a caller that is about to fill every
+    /// column from somewhere else.
+    ///
+    /// `with_capacity` sizes nine vectors and a map. A loader then replaces all
+    /// ten with data read from the file, so sizing them first means holding a
+    /// second copy of the whole table for exactly as long as it takes to throw
+    /// it away — 49 bytes a node, 148 MB on a three-million-node index, and it
+    /// showed up as the entire remaining gap in the load peak.
+    pub fn empty() -> Self {
+        Self {
+            frn: Vec::new(),
+            parent: Vec::new(),
+            name: Vec::new(),
+            size: Vec::new(),
+            mtime: Vec::new(),
+            ctime: Vec::new(),
+            attrs: Vec::new(),
+            flags: Vec::new(),
+            depth: Vec::new(),
+            frn_map: FrnMap::with_capacity(0),
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.frn.len()

@@ -1173,9 +1173,10 @@ fn cmd_stats(argv: &[String]) -> i32 {
     println!("  dirs      {}", num(s.dirs as u64));
     println!("roots       {}", snap.roots.len());
     println!(
-        "names       {} unique (arena {})",
+        "names       {} unique (arena {}, hash {})",
         num(s.names as u64),
-        human_bytes(s.name_arena_bytes as u64)
+        human_bytes(s.name_arena_bytes as u64),
+        human_bytes((s.name_pool_bytes - s.name_arena_bytes) as u64)
     );
     println!("table       {}", human_bytes(s.table_bytes as u64));
     println!(

@@ -53,10 +53,23 @@ pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
 }
 
 pub fn load(path: &Path) -> Result<Snapshot, Error> {
-    let mut f = File::open(path)?;
-    let mut buf = Vec::with_capacity(f.metadata()?.len() as usize);
-    f.read_to_end(&mut buf)?;
-    read_snapshot(&buf)
+    let f = File::open(path)?;
+    // Not `read_to_end` into a `Vec` and parse that: the whole file plus every
+    // structure built from it would be resident at once. Measured on a 280 MiB
+    // index, that peak was 710 MB — 2.5 times the index. Sections are read
+    // straight into the `Vec` that will hold them instead, so the peak is the
+    // structures plus a 64 KiB chunk.
+    read_snapshot_from(io::BufReader::with_capacity(1 << 20, f))
+}
+
+/// Parse a snapshot from any reader, one section at a time.
+///
+/// The sections are already flat little-endian columns, so nothing here needs
+/// the file to be seekable or complete in memory — which is what makes the
+/// streaming load possible at all.
+pub fn read_snapshot_from<Rd: Read>(r: Rd) -> Result<Snapshot, Error> {
+    let mut r = R::from_reader(r);
+    parse(&mut r)
 }
 
 pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error> {
@@ -173,6 +186,11 @@ fn put_i64s<W: Write>(w: &mut W, v: &[i64], buf: &mut Vec<u8>) -> io::Result<()>
 }
 
 pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
+    let mut r = R::new(buf);
+    parse(&mut r)
+}
+
+fn parse(r: &mut R) -> Result<Snapshot, Error> {
     let t0 = std::time::Instant::now();
     let mark = |label: &str| {
         if std::env::var_os("FF_DEBUG_LOAD").is_some() {
@@ -182,7 +200,6 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
             );
         }
     };
-    let mut r = R { d: buf, p: 0 };
     if r.take(4)? != MAGIC {
         return Err(Error::Corrupt("bad magic"));
     }
@@ -209,14 +226,16 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
     mark("namepool-hash");
 
     let n = r.u32()? as usize;
-    let mut table = FileTable::with_capacity(n);
-    table.frn = read_u64s(&mut r, n)?;
-    table.parent = read_u32s(&mut r, n)?;
-    table.name = read_u32s(&mut r, n)?;
-    table.size = read_u64s(&mut r, n)?;
-    table.mtime = read_i64s(&mut r, n)?;
-    table.ctime = read_i64s(&mut r, n)?;
-    table.attrs = read_u32s(&mut r, n)?;
+    // `empty`, not `with_capacity`: every column below is read into a vector of
+    // its own, so a pre-sized table would be a second copy of it.
+    let mut table = FileTable::empty();
+    table.frn = read_u64s(r, n)?;
+    table.parent = read_u32s(r, n)?;
+    table.name = read_u32s(r, n)?;
+    table.size = read_u64s(r, n)?;
+    table.mtime = read_i64s(r, n)?;
+    table.ctime = read_i64s(r, n)?;
+    table.attrs = read_u32s(r, n)?;
     table.flags = r.take(n)?.to_vec();
     table.depth = r.take(n)?.to_vec();
     mark("table-columns");
@@ -225,10 +244,10 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
     mark("frn-map");
 
     let root_count = r.u32()? as usize;
-    let roots = read_u32s(&mut r, root_count)?;
+    let roots = read_u32s(r, root_count)?;
 
     let delta_count = r.u32()? as usize;
-    let delta = read_u32s(&mut r, delta_count)?;
+    let delta = read_u32s(r, delta_count)?;
 
     let range_count = r.u32()? as usize;
     let mut dir_end = Vec::with_capacity(range_count);
@@ -244,10 +263,10 @@ pub fn read_snapshot(buf: &[u8]) -> Result<Snapshot, Error> {
         .count();
 
     let sorted_count = r.u32()? as usize;
-    let sorted = read_u32s(&mut r, sorted_count)?;
+    let sorted = read_u32s(r, sorted_count)?;
 
     let tri_count = r.u32()? as usize;
-    let rows = read_u32s(&mut r, tri_count * 3)?;
+    let rows = read_u32s(r, tri_count * 3)?;
     let mut tri = Vec::with_capacity(tri_count);
     let mut postings = 0u32;
     for i in 0..tri_count {
@@ -288,54 +307,121 @@ fn put_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
 
+/// A cursor over a snapshot, backed by anything that reads.
+///
+/// A reader and not a slice, because `load` used to read the whole file into a
+/// `Vec<u8>` and parse that: the process then held the file *and* every
+/// structure built from it at the same time. Measured on a 280 MiB index, that
+/// peak was 710 MB. Reading each section straight into the `Vec` that will hold
+/// it drops the file copy entirely — the sections are flat columns of
+/// little-endian scalars, so there is nothing to seek back to.
 struct R<'a> {
-    d: &'a [u8],
-    p: usize,
+    r: Box<dyn Read + 'a>,
 }
 
 impl<'a> R<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if self.p + n > self.d.len() {
-            return Err(Error::Corrupt("truncated snapshot"));
+    fn new(bytes: &'a [u8]) -> R<'a> {
+        R {
+            r: Box::new(io::Cursor::new(bytes)),
         }
-        let s = &self.d[self.p..self.p + n];
-        self.p += n;
-        Ok(s)
     }
+
+    fn from_reader(r: impl Read + 'a) -> R<'a> {
+        R { r: Box::new(r) }
+    }
+
+    fn fill(&mut self, dst: &mut [u8]) -> Result<(), Error> {
+        self.r.read_exact(dst).map_err(|e| {
+            // A file that ends mid-section was the wrong file, not a disk
+            // problem — `unexpected end of file` sends the reader looking in
+            // the wrong place.
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                Error::Corrupt("truncated snapshot")
+            } else {
+                Error::from(e)
+            }
+        })
+    }
+
+    fn take(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        let mut v = vec![0u8; n];
+        self.fill(&mut v)?;
+        Ok(v)
+    }
+
     fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+        let mut b = [0u8; 1];
+        self.fill(&mut b)?;
+        Ok(b[0])
     }
+
     fn u32(&mut self) -> Result<u32, Error> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let mut b = [0u8; 4];
+        self.fill(&mut b)?;
+        Ok(u32::from_le_bytes(b))
     }
+
     fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let mut b = [0u8; 8];
+        self.fill(&mut b)?;
+        Ok(u64::from_le_bytes(b))
     }
+
     fn i64(&mut self) -> Result<i64, Error> {
-        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let mut b = [0u8; 8];
+        self.fill(&mut b)?;
+        Ok(i64::from_le_bytes(b))
     }
 }
 
+/// Big enough that the syscall count is a rounding error, small enough that it
+/// is not a second copy of the column being read.
+const READ_CHUNK: usize = 1 << 16;
+
 fn read_u32s(r: &mut R, n: usize) -> Result<Vec<u32>, Error> {
-    let bytes = r.take(n * 4)?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    let mut out = Vec::with_capacity(n);
+    let mut buf = [0u8; READ_CHUNK];
+    let per = READ_CHUNK / 4;
+    for _ in 0..n.div_ceil(per) {
+        let k = (n - out.len()).min(per);
+        r.fill(&mut buf[..k * 4])?;
+        out.extend(
+            buf[..k * 4]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+        );
+    }
+    Ok(out)
 }
 
 fn read_u64s(r: &mut R, n: usize) -> Result<Vec<u64>, Error> {
-    let bytes = r.take(n * 8)?;
-    Ok(bytes
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    let mut out = Vec::with_capacity(n);
+    let mut buf = [0u8; READ_CHUNK];
+    let per = READ_CHUNK / 8;
+    for _ in 0..n.div_ceil(per) {
+        let k = (n - out.len()).min(per);
+        r.fill(&mut buf[..k * 8])?;
+        out.extend(
+            buf[..k * 8]
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap())),
+        );
+    }
+    Ok(out)
 }
 
 fn read_i64s(r: &mut R, n: usize) -> Result<Vec<i64>, Error> {
-    let bytes = r.take(n * 8)?;
-    Ok(bytes
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    let mut out = Vec::with_capacity(n);
+    let mut buf = [0u8; READ_CHUNK];
+    let per = READ_CHUNK / 8;
+    for _ in 0..n.div_ceil(per) {
+        let k = (n - out.len()).min(per);
+        r.fill(&mut buf[..k * 8])?;
+        out.extend(
+            buf[..k * 8]
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap())),
+        );
+    }
+    Ok(out)
 }
