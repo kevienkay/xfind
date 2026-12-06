@@ -720,11 +720,29 @@ impl FastFind {
     }
 
     fn toggle_mode(&mut self, cx: &mut Context<Self>) {
-        self.mode = match self.mode {
-            SearchMode::Filename => SearchMode::Combined,
-            _ => SearchMode::Filename,
-        };
+        self.mode = next_mode(self.mode);
         self.search(cx);
+    }
+}
+
+/// What Tab switches to.
+///
+/// Two states, not three: the window is asking the user to choose between
+/// *search names* and *search contents*, and those are the only two things a
+/// launcher is choosing between. `Combined` still exists — the CLI names it
+/// explicitly with `--mode combined`, and `SearchMode` keeps all three — but a
+/// toggle with three stops and one word in the status bar is a toggle nobody
+/// can predict, so the fused mode is not one of the stops.
+///
+/// The consequence is worth stating because it is visible: in `content` a word
+/// that only appears in a file name returns nothing. That is the mode doing
+/// what it says, and the status bar says `content` while it happens.
+fn next_mode(mode: SearchMode) -> SearchMode {
+    match mode {
+        SearchMode::Filename => SearchMode::FullText,
+        // `Combined` cannot be reached from here, but a window that somehow
+        // starts in it must not get stuck outside the two states.
+        _ => SearchMode::Filename,
     }
 }
 
@@ -785,13 +803,7 @@ impl Render for FastFind {
                 .p_4()
                 .text_sm()
                 .text_color(rgb(0x6b7280))
-                .child(if empty_query {
-                    "Type to search."
-                } else if starting {
-                    "Starting the index — this takes a few seconds on a full disk."
-                } else {
-                    "No matches."
-                })
+                .child(empty_state(empty_query, starting, notice.as_deref()))
                 .into_any_element()
         } else {
             list.into_any_element()
@@ -988,8 +1000,32 @@ fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
 fn mode_label(mode: SearchMode) -> &'static str {
     match mode {
         SearchMode::Filename => "filename",
-        SearchMode::FullText => "fulltext",
+        // The user-facing word for "search inside the files", not the enum's.
+        // `fulltext` is the engine's name for it; nobody types `fulltext` into
+        // a launcher and expects it to mean "look at the contents".
+        SearchMode::FullText => "content",
         SearchMode::Combined => "combined",
+    }
+}
+
+/// What an empty list should say.
+///
+/// "No matches" is a claim about the corpus, and there are two situations where
+/// it is false: the query has not run yet, and the query ran but something it
+/// needed was missing. The second one is the common case now that Tab leads to
+/// `content` — pressing it without a content index returns nothing, and
+/// "No matches" would say the word is not in any file when in fact no file was
+/// ever read. The warning from the engine names the missing thing, so it is the
+/// honest answer.
+fn empty_state(empty_query: bool, starting: bool, notice: Option<&str>) -> String {
+    if empty_query {
+        "Type to search.".to_string()
+    } else if starting {
+        "Starting the index — this takes a few seconds on a full disk.".to_string()
+    } else if let Some(n) = notice {
+        n.to_string()
+    } else {
+        "No matches.".to_string()
     }
 }
 
@@ -1471,5 +1507,65 @@ mod scroll_pages {
             "scrolled to the end and the list still reports {at_end} of {PAGE} rows, \
              so the next page would never be asked for"
         );
+    }
+}
+
+/// The Tab toggle is two states, and it is a pure function so the test can
+/// reach it.
+///
+/// The interesting failure is not "Tab does nothing" — that one is visible in a
+/// second. It is "Tab moves between two modes that both search names", which
+/// looks like a working toggle and silently makes the content index unreachable
+/// from the window.
+#[cfg(test)]
+mod mode_toggle {
+    use super::*;
+
+    #[test]
+    fn tab_goes_from_names_to_contents_and_back() {
+        assert_eq!(next_mode(SearchMode::Filename), SearchMode::FullText);
+        assert_eq!(next_mode(SearchMode::FullText), SearchMode::Filename);
+    }
+
+    #[test]
+    fn a_window_in_the_fused_mode_returns_to_names() {
+        // `Combined` is reachable only through the CLI now, so this is the
+        // escape hatch rather than a state anyone lands in: the point is that
+        // no mode can trap the toggle outside the two stops.
+        assert_eq!(next_mode(SearchMode::Combined), SearchMode::Filename);
+    }
+
+    #[test]
+    fn an_empty_list_says_why_it_is_empty() {
+        // The one that matters after this round: Tab leads to `content`, and
+        // without a content index every query returns nothing. "No matches"
+        // would blame the corpus for a missing index.
+        assert_eq!(
+            empty_state(
+                false,
+                false,
+                Some("no content index; build one with `fastfind content`")
+            ),
+            "no content index; build one with `fastfind content`"
+        );
+        assert_eq!(empty_state(false, false, None), "No matches.");
+        // The other two states outrank it: a query that has not run has no
+        // notice worth showing, and an empty box is not an empty result.
+        assert_eq!(
+            empty_state(true, false, Some("no content index")),
+            "Type to search."
+        );
+        assert_eq!(
+            empty_state(false, true, Some("no content index")),
+            "Starting the index — this takes a few seconds on a full disk."
+        );
+    }
+
+    #[test]
+    fn the_status_bar_says_content_not_fulltext() {
+        // The label is what tells the user why a filename-only word returned
+        // nothing. `fulltext` is the engine's word, not theirs.
+        assert_eq!(mode_label(SearchMode::FullText), "content");
+        assert_eq!(mode_label(SearchMode::Filename), "filename");
     }
 }

@@ -50,6 +50,7 @@ cargo build --release
 ./target/release/fastfind watch ~/Documents
 
 # 窗口（GPUI）：自动连上 daemon，连不上就自己起一个
+# Tab 在 filename ↔ content 之间切换（content 只搜正文，需要先 `fastfind content`）
 # 注意：UI 需要 nightly（rust-toolchain.toml 已钉好），引擎本身仍是 stable
 cargo build -p fastfind-ui --release
 ./target/release/fastfind-ui --db ~/.fastfind --query 报告
