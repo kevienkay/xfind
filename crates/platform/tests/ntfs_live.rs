@@ -240,6 +240,14 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     // A third reader, used only where the two names disagree: the question
     // there is what names the record actually contains.
     let scan = MftRecords::open(letter).expect("open $MFT");
+    // The two walks are seconds apart on a live system volume, and Windows
+    // Defender and Windows Update create and delete files in that window. A
+    // file that appeared after this instant is allowed to be in one walk and
+    // not the other; a file that was already there is not.
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
 
     assert!(
         single.len() > 1_000,
@@ -251,6 +259,7 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     // lookup table — 1.3 million entries would be ~100 MB as a map.
     let key = |e: &(u64, String, u64, i64)| e.0 & 0x0000_FFFF_FFFF_FFFF;
     let mut missing = 0usize;
+    let mut stale_missing = 0usize;
     let mut missing_sample = Vec::new();
     let mut differing = 0usize;
     let mut differing_sample = Vec::new();
@@ -262,8 +271,12 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     while j < two.len() {
         if i >= single.len() {
             missing += 1;
-            if missing_sample.len() < 5 {
-                missing_sample.push(format!("  {:?}", two[j]));
+            // Only a file that predates the test is required to be in both.
+            if two[j].3 < started - 5 {
+                stale_missing += 1;
+                if missing_sample.len() < 5 {
+                    missing_sample.push(format!("  {:?}", two[j]));
+                }
             }
             j += 1;
             continue;
@@ -275,8 +288,12 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
             i += 1;
         } else if a > b {
             missing += 1;
-            if missing_sample.len() < 5 {
-                missing_sample.push(format!("  {:?}", two[j]));
+            // Only a file that predates the test is required to be in both.
+            if two[j].3 < started - 5 {
+                stale_missing += 1;
+                if missing_sample.len() < 5 {
+                    missing_sample.push(format!("  {:?}", two[j]));
+                }
             }
             j += 1;
         } else {
@@ -327,9 +344,10 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     extra += single.len() - i;
 
     assert_eq!(
-        missing,
+        stale_missing,
         0,
-        "{missing} records the two-pass walk found are missing from the single pass:\n{}",
+        "{stale_missing} files that existed before the test started are missing \
+         from the single pass:\n{}",
         missing_sample.join("\n")
     );
     assert_eq!(
@@ -339,10 +357,12 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         differing_sample.join("\n")
     );
     // Not an assertion, just the numbers worth seeing in the log: how much the
-    // USN stream was leaving out, and how many files the `$FILE_NAME` fallback
-    // gave a size or a time that the two-pass walk could not.
+    // USN stream was leaving out, how many files the `$FILE_NAME` fallback gave
+    // a size or a time the two-pass walk could not, and how many the two
+    // readers named differently while both being right.
     println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
+         {missing} only in the two-pass walk, \
          {improved} with a value the two-pass walk called unknown, \
          {ambiguous} with a different name the record also carries",
         single.len(),
