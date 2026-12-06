@@ -7,7 +7,7 @@
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | 能否编译（`cargo check --all-targets`） | ✅ 本机 | ✅ `x86_64-unknown-linux-gnu` | ✅ `x86_64-pc-windows-msvc` |
-| 首次枚举机制 | `readdir` + `stat` 走树 | 同 macOS | **`FSCTL_ENUM_USN_DATA` 读 MFT**，不碰目录树 |
+| 首次枚举机制 | `readdir` + `stat` 走树 | 同 macOS | **顺序读 `$MFT`，逐条解析 FILE 记录**，不碰目录树 |
 | 枚举实测 | **34.7k–64k 节点/秒** | 未测（同一套走树代码） | 未测（不同机制） |
 | 每节点内存 | **71–91 B** | **52.3 B**（同一份合成语料，见 §3） | **52.3 B**（同上，逐字节相同） |
 | 查询延迟 | 见 §3 | 见 §3 | 见 §3 |
@@ -75,9 +75,11 @@ bytes ≈ nodes × 55.3          (46 列 + 5.3 frn map + 4 by_name_ids)
 
 ### Windows（未测，不同机制）
 
-`mft.rs` 走 `FSCTL_ENUM_USN_DATA`：内核顺序读 MFT 并流式返回 `USN_RECORD`，**没有 per-file 系统调用，不碰目录树**。所以它的成本结构不是「每节点两次系统调用」，而是「一次顺序读 + 每记录一次定长解码」。
+`mft.rs` 顺序读 `$MFT`：从 boot sector 拿到记录大小和 `$MFT` 的起始簇，解开它的 runlist，然后按 `记录号 × 记录大小` 一条条读 `FILE` 记录并解析属性。**没有 per-file 系统调用，不碰目录树。** 所以它的成本结构不是「每节点两次系统调用」，而是「一次顺序读 + 每记录一次定长解码」——和走树是两种数量级不同的东西，这也正是为什么拿 macOS 的 34.7k 节点/秒去推 Windows 是错的。
 
-这也是 `platform::ntfs` 那个模块存在的理由：既然枚举本身没法在 macOS/Linux 上测，至少把**定长解码**那段纯字节逻辑（`USN_RECORD` 的偏移、长度、UTF-16）拿出来，让它在三个平台上都跑测试。Windows 后端里最容易写错、最难发现的就是它。
+（上一版这一节写的是 `FSCTL_ENUM_USN_DATA`。那个 ioctl 只返回 `USN_RECORD`，而 `USN_RECORD` 里没有大小也没有时间戳，所以曾经还要再开一遍 `$MFT` 补这两列 —— 见 §4.1。现在一趟读完，那个 ioctl 只在变更流里还有用。）
+
+这也是 `platform::ntfs` 和 `platform::mft_record` 两个模块存在的理由：既然枚举本身没法在 macOS/Linux 上测，至少把**定长解码**那段纯字节逻辑（boot sector 几何、mapping pairs 的 runlist、`FILE` 记录头、属性遍历、`$FILE_NAME` 和 `$STANDARD_INFORMATION` 的布局）拿出来，让它在三个平台上都跑测试。Windows 后端里最容易写错、最难发现的就是这些。
 
 ## 3. 查询延迟：同一份语料，三个平台，实测
 
@@ -139,9 +141,23 @@ bytes ≈ nodes × 55.3          (46 列 + 5.3 frn map + 4 by_name_ids)
 | `modified:<7d` | 正常 | **恒为空** |
 | `ext:` / `type:` / `path:` / `name:` | 正常 | 正常（都基于名字） |
 
-这不是「慢」，是「没有」。数据在下一层：MFT 的 `FILE` 记录里有 `$STANDARD_INFORMATION`（创建 / 修改 / 访问时间、属性）和 `$DATA`（分配大小、真实大小，驻留或非驻留）。所以枚举现在合并两条流：名字来自 `FSCTL_ENUM_USN_DATA`，大小和时间来自 `$MFT`。两条流都按记录号升序，所以合并是「一条记录的前瞻」而不是 `HashMap` —— 300 万条记录用 `HashMap<u64, FileMeta>` 是 ~100 MB 的临时分配，而这份数据本来就是有序的。
+这不是「慢」，是「没有」。数据在下一层：MFT 的 `FILE` 记录里有 `$STANDARD_INFORMATION`（创建 / 修改 / 访问时间、属性）、`$DATA`（分配大小、真实大小，驻留或非驻留），还有 `$FILE_NAME`——**名字和父目录也在里面**。
 
-落到真卷上有三个坑，都是 CI 上测出来的，不是想出来的：
+所以最初的做法是合并两条流：名字来自 `FSCTL_ENUM_USN_DATA`，大小和时间来自 `$MFT`。两条流都按记录号升序，合并是「一条记录的前瞻」而不是 `HashMap` —— 300 万条记录用 `HashMap<u64, FileMeta>` 是 ~100 MB 的临时分配，而这份数据本来就是有序的。
+
+**现在是一趟。** `$FILE_NAME` 有名字、父 FRN、属性，还多四个时间戳和真实大小 —— 也就是说 `USN_RECORD` 的每个字段它都有，且更多。留着 USN 流只是为了让两条流互相验证，而验证的代价是**把整张表读两遍**，在 300 万条记录上是 GB 级的元数据读取。所以 `scan_volume` 改成一次 `parse_full` 出全部字段，USN 流退回它唯一还有用的地方：变更监听。
+
+这一趟里有三个坑，都不是格式问题，是「读全了才看得见」的问题：
+
+**一、`FSCTL_ENUM_USN_DATA` 从来不返回记录 0–26。** 那 27 条是 `$MFT`、`$MFTMirr`、`$LogFile`、`$Volume`、`$AttrDef`、根目录（记录 5）、`$Bitmap`、`$Boot`、`$BadClus`、`$Secure`、`$UpCase`、`$Extend` 这些系统文件。于是旧的两流索引**从来没有根目录**——`link_parents` 按 `frn == parent_frn` 找根节点，永远找不到，Windows 上每条路径都少一层。改成读 `$MFT` 之后记录 5 就在流里，这个 bug 才暴露出来。
+
+**二、`frn == 5` 永远不成立。** FRN 是 64 位：低 48 位记录号，高 16 位槽位复用序号。格式化给根目录的序号就是 5，所以根的 FRN 是 `0x0005_0000_0000_0005`。判断根目录只能用**记录号**，不能用 FRN。
+
+**三、必须查 `in_use`、必须跳过 DOS 命名空间。** `FSCTL_ENUM_USN_DATA` 只给活着的记录，`$MFT` 给全部——包括历史上删掉的每一个文件，不查 `flags & 0x0001` 会把它们全索引进去。而 `$FILE_NAME` 可能带两条：真名（Win32）和 `PROGRA~1` 这样的 8.3 别名（DOS），别名不能作为独立条目，但**只有在它是唯一名字时才可以用**——扩展记录里的情况就是这样。
+
+这三条各有一个单测钉在 `mft_record.rs` 里，另外 `tests/ntfs_live.rs` 有一条 `one_pass_over_the_table_finds_what_two_passes_found`，在真卷上把两趟和一淌的结果逐条对比。这条测试比它看起来贵：它前六轮全部失败，而每一轮失败都是真问题——被跳过的记录 0、活卷上正在被 Defender 删掉的文件、扫描期间被写入的事件日志、一个文件十二个硬链接、以及下面 §5 那条 `$ATTRIBUTE_LIST`。
+
+落到真卷上还有三个坑，都是 CI 上测出来的，不是想出来的：
 
 **一、`$MFT` 打不开。** `CreateFileW(r"\\.\C:\$MFT", GENERIC_READ)` 在**已提权**的 runner 上仍然 `Access is denied`，即使先打开 `SeBackupPrivilege` 并加 `FILE_FLAG_BACKUP_SEMANTICS`。注意 `AdjustTokenPrivileges` 在令牌根本没有该特权时**也报成功**，只有 `ERROR_NOT_ALL_ASSIGNED` 能区分 —— 但这跟本问题无关，因为特权确实拿到了，文件还是打不开。`open_mft` 和那段特权代码已经删掉，不留一个不可能工作的函数。
 
@@ -153,7 +169,7 @@ bytes ≈ nodes × 55.3          (46 列 + 5.3 frn map + 4 by_name_ids)
 
 `mft_record.rs` 因此多了两块格式知识，都编译在所有平台上、都有单测（合成字节），跟这个模块其余部分一样：boot sector 的几何（扇区 / 簇 / 记录大小 / `$MFT` 起始簇），以及 mapping pairs 的 runlist 解码。run 的偏移是**相对上一个 run 且有符号**的，符号扩展是那种「不写也能跑，直到文件有三个 run 才炸」的细节 —— 少了它，任何一次向后跳的 run 都会落到几 TB 之外，而用过一段时间的卷一定有向后跳。偏移字段宽度为 0 的 run 是空洞，`$MFT` 不会有；把它读成「和上一个 run 同一位置」会把记录号数错，所以直接拒绝。
 
-`tests/ntfs_live.rs` 的 7 条真卷测试在 `windows-latest` 上全绿：300 KB 文件的大小精确、mtime 误差 ≤2 s、记录 5 是目录、记录 0 是 `$MFT`、目录不报大小、越界记录号不猜、顺序读和随机读一致。
+`tests/ntfs_live.rs` 的 7 条真卷测试在 `windows-latest` 上全绿：300 KB 文件的大小精确、mtime 误差 ≤2 s、记录 5 是目录、记录 0 是 `$MFT`、目录不报大小、越界记录号不猜、顺序读和随机读一致。第 8 条是上面说的那趟对比，它比前 7 条加起来都难绿——理由见那一节。
 
 顺带一个只在这种测试里出现的坑：所有测试在同一个进程里并行跑，`ff-mft-{pid}.bin` 是**同一个路径**，谁先结束谁把别人还在读的文件删了。现在文件名按测试区分。
 
@@ -181,7 +197,7 @@ Linux 文件名是 `&[u8]`，不是 UTF-8。`walk.rs` 用 `to_string_lossy()`，
 
 - **加载峰值 2.2×。** mmap 或流式解析，峰值降到 ~1.1×。这是内存上最后一块大的，且平台无关。
 - **`$MFT` 流的吞吐没测。** 正确性由 §4.1 的 7 条真卷测试钉住了，但一条记录 1024 字节、一次读 1 MB，300 万条记录要读 ~3 GB 元数据 —— 那是磁盘的事，CI 的 runner 盘说明不了用户机器。
-- **`$MFT` 的扩展记录没并进来。** 属性多到装不下一条记录的文件（`$ATTRIBUTE_LIST` 拆开的 `$DATA`）只解析基记录，大小可能是 0 而不是真实值。名字仍然对，因为名字来自 USN 流。
+- **`$MFT` 的扩展记录没并进来。** 属性多到装不下一条记录的文件（`$ATTRIBUTE_LIST` 拆开的 `$DATA` 和 `$FILE_NAME`）只解析基记录。所以这类文件的大小可能是 0 而不是真实值，名字也可能只是它十几个硬链接里的一个——`all_names` 遇到 `$ATTRIBUTE_LIST` 就返回 `None`，表示「这条记录不持有全部名字」，而不是把手里那部分当成全集。要补得跟着属性列表去读扩展记录，那是一次额外的随机读，得先知道有多少文件是这种形状（CI 日志里那个数是几百条，不是几万）。
 - **macOS 的 NFC/NFD。** 建索引时归一化到 NFC（或查询时试两种形态），代价是名字 arena 会变。
 - **管道往返的耗时。** 功能性已经由 CI 证明（§3.1），延迟还没测。
 - **Linux 和 Windows 的枚举实测。** 需要机器。CI 现在能测查询内核（§3），测不了枚举吞吐 —— 那取决于磁盘。
