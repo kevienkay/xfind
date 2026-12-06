@@ -36,9 +36,13 @@ impl Drop for Fixture {
 
 /// A file of a size that cannot be resident in its own record, so the parser
 /// has to read the non-resident `$DATA` attribute rather than the resident one.
-fn fixture() -> Fixture {
+///
+/// `name` is per test, not per process: the tests share a process and run in
+/// parallel, so a process-wide name is one path that several of them write —
+/// and whichever finishes first deletes the file the others are still reading.
+fn fixture(name: &str) -> Fixture {
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("ff-mft-{}.bin", std::process::id()));
+    let path = dir.join(format!("ff-mft-{name}.bin"));
     let size = 300_000u64;
     std::fs::write(&path, vec![0x5Au8; size as usize]).expect("write fixture");
     let written_at = SystemTime::now()
@@ -85,7 +89,7 @@ fn meta_or_dump(scan: &MftRecords, frn: u64) -> FileMeta {
 /// time come out of its MFT record, matching what the filesystem says.
 #[test]
 fn a_real_file_reports_the_size_and_time_the_filesystem_has() {
-    let f = fixture();
+    let f = fixture("size-and-time");
     let scan = table_for(&f.dir);
     let frn = file_reference_number(&f.path).expect("file reference number");
 
@@ -109,7 +113,7 @@ fn a_real_file_reports_the_size_and_time_the_filesystem_has() {
 /// metadata to a file — the failure mode that makes `size:` lie.
 #[test]
 fn the_sequential_reader_finds_the_same_record() {
-    let f = fixture();
+    let f = fixture("sequential");
     let frn = file_reference_number(&f.path).expect("file reference number");
     let mut scan = table_for(&f.dir);
 
@@ -184,7 +188,7 @@ fn the_mft_record_itself_is_big_and_non_resident() {
 /// about, so the parser and `scan_volume` both say unknown.
 #[test]
 fn a_directory_reports_no_size() {
-    let f = fixture();
+    let f = fixture("directory");
     let scan = table_for(&f.dir);
     let frn = file_reference_number(&f.dir).expect("file reference number");
 
