@@ -76,19 +76,24 @@ jobs:
       - name: Test
         run: cargo test --workspace --exclude fastfind-ui --all-targets
 
-      # The one-pass comparison asserts that nothing the two-pass walk found is
-      # missing, but its interesting output is the numbers it prints — how many
-      # entries the USN stream never returned, how many sizes the `$FILE_NAME`
-      # fallback recovered, how many names both readers got right while
-      # disagreeing. `cargo test` swallows stdout of a passing test, so this
-      # reruns that one test to put them in the log. It costs one more walk of
-      # the volume, which is why it is here and not a flag on every test.
-      - name: One-pass numbers
-        if: runner.os == 'Windows'
-        run: cargo test -p fastfind-platform --test ntfs_live one_pass_over_the_table -- --nocapture
-
       - name: Build release
         run: cargo build --release --workspace --exclude fastfind-ui
+
+      # The one-pass comparison asserts that nothing the two-pass walk found is
+      # missing, but its interesting output is the numbers it prints — how many
+      # entries the USN stream never returned, how many names both readers got
+      # right while disagreeing, and how long each walk took. `cargo test`
+      # swallows stdout of a passing test, so this reruns that one test to put
+      # them in the log. It costs one more walk of the volume, which is why it
+      # is here and not a flag on every test.
+      #
+      # `--release` because the point of the timing is the decoder's cost per
+      # record, and an unoptimized build spends most of its time on bounds
+      # checks the real binary does not emit. The release build above is what
+      # makes this cheap.
+      - name: One-pass numbers
+        if: runner.os == 'Windows'
+        run: cargo test --release -p fastfind-platform --test ntfs_live one_pass_over_the_table -- --nocapture
 
       - name: End-to-end index / search / verify / bench
         shell: bash

@@ -15,7 +15,7 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fastfind_core::model::{SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_platform::mft_record::{self, FileMeta};
@@ -248,8 +248,16 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         .unwrap()
         .as_secs() as i64;
 
+    // Timed because the reason for the single pass is cost, not just tidiness,
+    // and the only place both readers exist side by side is here. Debug builds
+    // are ~10x slower in the decoder, so these numbers are only worth reading
+    // when the test runs with `--release` — which is how CI runs this one.
+    let t = Instant::now();
     let single = one_pass(letter);
+    let single_time = t.elapsed();
+    let t = Instant::now();
     let two = two_pass(letter);
+    let two_time = t.elapsed();
     // A third reader, used only where the two names disagree: the question
     // there is what names the record actually contains.
     let scan = MftRecords::open(letter).expect("open $MFT");
@@ -398,6 +406,14 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     // a size or a time the two-pass walk could not, and how many the two
     // readers named differently while both being right.
     println!(
+        "one-pass {} entries in {single_time:?} ({} entries/s), \
+         two-pass {} entries in {two_time:?} ({} entries/s)",
+        single.len(),
+        rate(single.len(), single_time),
+        two.len(),
+        rate(two.len(), two_time)
+    );
+    println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
          {missing} only in the two-pass walk, {improved} with a value the \
          two-pass walk called unknown, {changing} that moved while the walks \
@@ -407,6 +423,17 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         single.len(),
         two.len()
     );
+}
+
+/// Entries per second, for a log line. Zero time is not a division worth
+/// having.
+fn rate(n: usize, d: std::time::Duration) -> u64 {
+    let secs = d.as_secs_f64();
+    if secs > 0.0 {
+        (n as f64 / secs) as u64
+    } else {
+        0
+    }
 }
 
 /// Every name a record carries, 8.3 aliases excluded.
