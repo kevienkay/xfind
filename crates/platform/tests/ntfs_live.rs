@@ -267,6 +267,14 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     let warm = one_pass(letter);
     let warm_time = t.elapsed();
     drop(warm);
+    // What the walk actually had to read, so the times above can be turned
+    // into a throughput and a per-record cost. Without this the only divisor
+    // available is the entry count, and the walk also reads every deleted
+    // record still occupying a slot.
+    let (mft_bytes, mft_records) = {
+        let m = MftRecords::open(letter).expect("open $MFT");
+        (m.bytes(), m.record_count())
+    };
     // A third reader, used only where the two names disagree: the question
     // there is what names the record actually contains.
     let scan = MftRecords::open(letter).expect("open $MFT");
@@ -423,6 +431,13 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         two.len(),
         rate(two.len(), two_time),
         rate(single.len(), warm_time)
+    );
+    println!(
+        "the walk read {mft_bytes} bytes of $MFT in {mft_records} records: \
+         {} MB/s cold, {} MB/s warm, {:.2} us per record warm",
+        mft_bytes as f64 / single_time.as_secs_f64() / 1e6,
+        mft_bytes as f64 / warm_time.as_secs_f64() / 1e6,
+        warm_time.as_secs_f64() * 1e6 / mft_records as f64
     );
     println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \

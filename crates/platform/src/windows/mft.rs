@@ -171,6 +171,22 @@ impl MftRecords {
         &self.name
     }
 
+    /// How many bytes of `$MFT` this reader will walk.
+    ///
+    /// The runs are the table's extents, so their total is the file's size —
+    /// the same number `fsutil` would print. A caller that wants a throughput
+    /// has to divide by this rather than by the entries it got out: the walk
+    /// also reads every deleted record whose slot has not been reused, and
+    /// dividing by the survivors would report a speed no disk ever ran at.
+    pub fn bytes(&self) -> u64 {
+        self.runs.iter().map(|(_, _, len)| *len).sum()
+    }
+
+    /// How many records that is.
+    pub fn record_count(&self) -> u64 {
+        self.bytes() / self.rec_size as u64
+    }
+
     /// Make sure at least one whole record is buffered.
     fn fill(&mut self) -> io::Result<bool> {
         while self.len - self.pos < self.rec_size {
