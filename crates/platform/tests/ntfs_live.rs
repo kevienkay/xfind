@@ -270,6 +270,8 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     let mut differing_sample = Vec::new();
     let mut improved = 0usize;
     let mut ambiguous = 0usize;
+    let mut changing = 0usize;
+    let mut extension_only = 0usize;
     let mut extra = 0usize;
     let (mut i, mut j) = (0usize, 0usize);
 
@@ -311,12 +313,20 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
             let size_differs = b_size != SIZE_UNKNOWN && a_size != b_size;
             let mtime_differs = b_mtime != TIME_UNKNOWN && a_mtime != b_mtime;
             if size_differs || mtime_differs {
-                differing += 1;
-                if differing_sample.len() < 5 {
-                    differing_sample.push(format!(
-                        "  record {frn}:\n    one-pass {:?}\n    two-pass {:?}",
-                        single[i], two[j]
-                    ));
+                // A file written between the two walks — an event log, a
+                // database — has a different size and time in each. Only a
+                // record that was already settled when the first walk began is
+                // required to match.
+                if a_mtime.max(b_mtime) >= started - 5 {
+                    changing += 1;
+                } else {
+                    differing += 1;
+                    if differing_sample.len() < 5 {
+                        differing_sample.push(format!(
+                            "  record {frn}:\n    one-pass {:?}\n    two-pass {:?}",
+                            single[i], two[j]
+                        ));
+                    }
                 }
             } else if a_name != b_name {
                 // A record can name one file in several directories (hard
@@ -325,7 +335,14 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
                 // ones is not a bug — returning a name the record does not
                 // contain would be.
                 let names = names_of(&scan, frn);
-                if names.iter().any(|n| n == b_name) {
+                if names.is_empty() {
+                    // The base record holds only the alias; the real name is in
+                    // an extension record that `$ATTRIBUTE_LIST` split off, and
+                    // this parser reads base records only. There is nothing to
+                    // check against — the alias fallback is doing exactly what
+                    // it says it does.
+                    extension_only += 1;
+                } else if names.iter().any(|n| n == b_name) {
                     ambiguous += 1;
                 } else {
                     differing += 1;
@@ -367,9 +384,10 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     // readers named differently while both being right.
     println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
-         {missing} only in the two-pass walk, \
-         {improved} with a value the two-pass walk called unknown, \
-         {ambiguous} with a different name the record also carries",
+         {missing} only in the two-pass walk, {improved} with a value the \
+         two-pass walk called unknown, {changing} written between the walks, \
+         {ambiguous} with a different name the record also carries, \
+         {extension_only} whose real name is in an extension record",
         single.len(),
         two.len()
     );
