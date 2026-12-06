@@ -235,11 +235,10 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     let dir = std::env::temp_dir();
     let letter = drive_letter(&dir).expect("drive letter");
 
-    let single = one_pass(letter);
-    let two = two_pass(letter);
-    // A third reader, used only where the two names disagree: the question
-    // there is what names the record actually contains.
-    let scan = MftRecords::open(letter).expect("open $MFT");
+    // Taken before the walks, not after: the question is which files existed
+    // when the first walk began, and a timestamp read afterwards would make
+    // everything created during the scan look old.
+    //
     // The two walks are seconds apart on a live system volume, and Windows
     // Defender and Windows Update create and delete files in that window. A
     // file that appeared after this instant is allowed to be in one walk and
@@ -248,6 +247,12 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
+
+    let single = one_pass(letter);
+    let two = two_pass(letter);
+    // A third reader, used only where the two names disagree: the question
+    // there is what names the record actually contains.
+    let scan = MftRecords::open(letter).expect("open $MFT");
 
     assert!(
         single.len() > 1_000,
