@@ -16,11 +16,12 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::{FromRawHandle, RawHandle};
 
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetLogicalDrives, ReadFile, SetFilePointerEx, FILE_BEGIN,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -30,6 +31,12 @@ pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 pub const FSCTL_CREATE_USN_JOURNAL: u32 = 0x0009_00E7;
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
+/// `FSCTL_GET_NTFS_FILE_RECORD` — one raw FILE record by reference number.
+///
+/// `CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 26, METHOD_BUFFERED, FILE_ANY_ACCESS)`
+/// = `0x90000 | 26 << 2`. Spelled out because it is the one code here that is
+/// not already a named constant in this file.
+const FSCTL_GET_NTFS_FILE_RECORD: u32 = 0x0009_0068;
 
 const GENERIC_READ: u32 = 0x8000_0000;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)` — normal end of enumeration.
@@ -191,6 +198,41 @@ impl Volume {
         })
     }
 
+    /// The raw FILE record for one file reference number.
+    ///
+    /// Returns `(offset, length)` into `buf` rather than a slice, so the caller
+    /// can apply the update-sequence fixups in place without a second copy.
+    ///
+    /// This goes through `FSCTL_GET_NTFS_FILE_RECORD` on the volume handle
+    /// rather than seeking into `$MFT`, so it needs no file ACL to be bypassed:
+    /// one ioctl, one record, no privileges beyond the volume handle the caller
+    /// already has. The sequential scan still reads `$MFT` directly, because
+    /// one ioctl per file for three million files is a syscall storm.
+    ///
+    /// `NTFS_FILE_RECORD_OUTPUT_BUFFER` is `u64 FRN, u32 length, record`.
+    pub fn read_file_record(&self, frn: u64, buf: &mut Vec<u8>) -> io::Result<(usize, usize)> {
+        const HEADER: usize = 12;
+        if buf.len() < HEADER + 4096 {
+            buf.resize(HEADER + 4096, 0);
+        }
+        let input = frn.to_le_bytes();
+        let n = self.ctl(FSCTL_GET_NTFS_FILE_RECORD, Some(&input), buf)?;
+        if n < HEADER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short NTFS_FILE_RECORD_OUTPUT_BUFFER",
+            ));
+        }
+        let len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        if len == 0 || HEADER + len > n {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("record length {len} does not fit in {n} bytes"),
+            ));
+        }
+        Ok((HEADER, len))
+    }
+
     /// A handle to the `$MFT` file itself, for reading raw FILE records.
     ///
     /// This is a *file* handle, not the volume handle above, so ordinary
@@ -198,7 +240,16 @@ impl Volume {
     /// record_size`. Reading the same bytes off the volume handle would need
     /// the MFT's own data runs, which means parsing `$MFT`'s record to find out
     /// where `$MFT` is — a bootstrap problem with no upside here.
+    ///
+    /// `$MFT` has an ACL that denies everyone, because nothing is supposed to
+    /// read it as a file; opening it as an administrator still fails with
+    /// "Access is denied" until `SeBackupPrivilege` is turned on. See
+    /// `enable_backup_privilege`.
     pub fn open_mft(&self) -> io::Result<File> {
+        // Best effort: if the privilege cannot be enabled the open below
+        // reports why, and the caller degrades to no size or timestamps.
+        let _ = enable_backup_privilege();
+
         let path = HSTRING::from(format!(r"\\.\{}:\$MFT", self.letter));
         let handle = unsafe {
             CreateFileW(
@@ -207,7 +258,8 @@ impl Volume {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                // Bypasses the ACL check that `SeBackupPrivilege` is for.
+                FILE_FLAG_BACKUP_SEMANTICS,
                 None,
             )
         }
@@ -328,4 +380,67 @@ pub fn list_volumes() -> Vec<char> {
 /// `true` when the device error is the normal end-of-enumeration marker.
 pub fn is_eof(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(c) if (c as u32) == (HRESULT_HANDLE_EOF & 0xFFFF))
+}
+
+/// Turn on `SeBackupPrivilege` for this process.
+///
+/// `$MFT` is a filesystem file whose ACL denies everyone, so opening it fails
+/// with `ERROR_ACCESS_DENIED` even for an administrator. The backup privilege
+/// is the documented way to bypass a file ACL, and an elevated administrator
+/// holds it — but disabled, which is why the failure looks like a permissions
+/// problem rather than a missing privilege.
+///
+/// Enabling it is process-wide and permanent for the token, so there is no
+/// matching "disable": the process is a short-lived indexer that already runs
+/// elevated, and narrowing the window would mean re-opening the token around
+/// every read.
+fn enable_backup_privilege() -> io::Result<()> {
+    use windows::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_BACKUP_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .map_err(os_error)?;
+
+    let mut luid = LUID::default();
+    let r = unsafe {
+        LookupPrivilegeValueW(PCWSTR::null(), SE_BACKUP_NAME, &mut luid).and_then(|()| {
+            let state = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            AdjustTokenPrivileges(token, false, Some(&state), 0, None, None)
+        })
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+
+    // `AdjustTokenPrivileges` reports success when the token does not hold the
+    // privilege at all; the error code is the only signal that nothing changed.
+    if r.is_ok() && unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_NOT_ALL_ASSIGNED
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "this process does not hold SeBackupPrivilege (run elevated)",
+        ));
+    }
+    r.map_err(os_error)
+}
+
+fn os_error(e: windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)
 }

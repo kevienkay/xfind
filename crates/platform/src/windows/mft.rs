@@ -117,19 +117,16 @@ impl MftRecords {
     }
 }
 
-/// Metadata for one file reference number, by seeking straight to its record.
+/// Metadata for one file reference number, in one ioctl.
 ///
-/// This is the random-access twin of `MftRecords`: same parser, no scan. The
-/// index build uses the sequential reader because it needs every record anyway;
-/// this exists for the live path and for tests that want one record out of a
-/// volume they do not own.
+/// This is the random-access twin of `MftRecords`: same parser, no scan and no
+/// `$MFT` handle. The index build uses the sequential reader because it needs
+/// every record anyway; this exists for the live path and for tests that want
+/// one record out of a volume they do not own.
 pub fn read_file_meta(vol: &Volume, frn: u64) -> io::Result<Option<FileMeta>> {
-    let rec_size = vol.record_size()? as usize;
-    let mut file = vol.open_mft()?;
-    file.seek(SeekFrom::Start((frn & RECORD_MASK) * rec_size as u64))?;
-    let mut rec = vec![0u8; rec_size];
-    file.read_exact(&mut rec)?;
-    Ok(mft_record::parse(&mut rec))
+    let mut buf = Vec::new();
+    let (start, len) = vol.read_file_record(frn, &mut buf)?;
+    Ok(mft_record::parse(&mut buf[start..start + len]))
 }
 
 /// What to report as the size of one entry.
