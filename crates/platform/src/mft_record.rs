@@ -156,6 +156,61 @@ pub fn parse_full(record: &mut [u8], name: &mut String) -> Option<RecordInfo> {
     })
 }
 
+/// Every name the record carries, skipping 8.3 aliases.
+///
+/// A record can name one file in several directories — hard links — and can
+/// also carry a DOS alias. `parse_full` returns one of them, because the index
+/// keeps one entry per record, but *which* one is arbitrary: the USN stream and
+/// this parser can legitimately pick different names for the same file. A test
+/// that compares the two readers needs the whole set to tell a bug from a
+/// different pick.
+///
+/// Returns how many names were written.
+pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> usize {
+    out.clear();
+    if record.len() < 0x30 || record[0..4] != MAGIC {
+        return 0;
+    }
+    let usa_off = u16::from_le_bytes([record[4], record[5]]) as usize;
+    let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
+    if apply_fixups(record, usa_off, usa_count).is_none() {
+        return 0;
+    }
+    let used = u32::from_le_bytes(record[0x18..0x1C].try_into().unwrap_or([0; 4])) as usize;
+    let first = u16::from_le_bytes([record[0x14], record[0x15]]) as usize;
+    let end = used.min(record.len());
+
+    let mut off = first;
+    while off + 8 <= end {
+        let ty = u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or([0; 4]));
+        if ty == ATTR_END {
+            break;
+        }
+        let len =
+            u32::from_le_bytes(record[off + 4..off + 8].try_into().unwrap_or([0; 4])) as usize;
+        if len < 16 || off + len > end {
+            break;
+        }
+        let attr = &record[off..off + len];
+        if ty == ATTR_FILE_NAME && attr[0x08] == 0 {
+            if let Some((at, at_len)) = resident_range(attr) {
+                if at_len >= 0x42 {
+                    let v = &attr[at..at + at_len];
+                    let chars = v[0x40] as usize;
+                    let bytes = chars * 2;
+                    if v[0x41] != NS_DOS && 0x42 + bytes <= at_len {
+                        let mut s = String::new();
+                        crate::ntfs::decode_utf16(&v[0x42..0x42 + bytes], &mut s);
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        off += len;
+    }
+    out.len()
+}
+
 /// A base record's file, with the parent that places it in the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordInfo {

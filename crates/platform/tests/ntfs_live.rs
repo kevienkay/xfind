@@ -237,6 +237,9 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
 
     let single = one_pass(letter);
     let two = two_pass(letter);
+    // A third reader, used only where the two names disagree: the question
+    // there is what names the record actually contains.
+    let scan = MftRecords::open(letter).expect("open $MFT");
 
     assert!(
         single.len() > 1_000,
@@ -252,6 +255,7 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     let mut differing = 0usize;
     let mut differing_sample = Vec::new();
     let mut improved = 0usize;
+    let mut ambiguous = 0usize;
     let mut extra = 0usize;
     let (mut i, mut j) = (0usize, 0usize);
 
@@ -276,22 +280,40 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
             }
             j += 1;
         } else {
-            let (_, ref a_name, a_size, a_mtime) = single[i];
+            let (frn, ref a_name, a_size, a_mtime) = single[i];
             let (_, ref b_name, b_size, b_mtime) = two[j];
-            // A name is a name. A size or a time may be *unknown* in the old
-            // walk and known in the new one — that is the `$FILE_NAME` fallback
-            // doing its job, and counting it as a disagreement would make the
-            // test refuse an improvement.
-            let name_differs = a_name != b_name;
+            // A size or a time may be *unknown* in the old walk and known in
+            // the new one — that is the `$FILE_NAME` fallback doing its job, and
+            // counting it as a disagreement would make the test refuse an
+            // improvement.
             let size_differs = b_size != SIZE_UNKNOWN && a_size != b_size;
             let mtime_differs = b_mtime != TIME_UNKNOWN && a_mtime != b_mtime;
-            if name_differs || size_differs || mtime_differs {
+            if size_differs || mtime_differs {
                 differing += 1;
                 if differing_sample.len() < 5 {
                     differing_sample.push(format!(
-                        "  record {a}:\n    one-pass {:?}\n    two-pass {:?}",
+                        "  record {frn}:\n    one-pass {:?}\n    two-pass {:?}",
                         single[i], two[j]
                     ));
+                }
+            } else if a_name != b_name {
+                // A record can name one file in several directories (hard
+                // links) and can carry an 8.3 alias besides. The USN stream and
+                // this parser each return one name, and returning different
+                // ones is not a bug — returning a name the record does not
+                // contain would be.
+                let names = names_of(&scan, frn);
+                if names.iter().any(|n| n == b_name) {
+                    ambiguous += 1;
+                } else {
+                    differing += 1;
+                    if differing_sample.len() < 5 {
+                        differing_sample.push(format!(
+                            "  record {frn}: the USN name is not in the record\n\
+                             \x20   one-pass {:?}\n    two-pass {:?}\n    record has {names:?}",
+                            single[i], two[j]
+                        ));
+                    }
                 }
             } else if (b_size == SIZE_UNKNOWN && a_size != SIZE_UNKNOWN)
                 || (b_mtime == TIME_UNKNOWN && a_mtime != TIME_UNKNOWN)
@@ -321,10 +343,22 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     // gave a size or a time that the two-pass walk could not.
     println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
-         {improved} with a value the two-pass walk called unknown",
+         {improved} with a value the two-pass walk called unknown, \
+         {ambiguous} with a different name the record also carries",
         single.len(),
         two.len()
     );
+}
+
+/// Every name a record carries, 8.3 aliases excluded.
+fn names_of(scan: &MftRecords, frn: u64) -> Vec<String> {
+    let mut rec = scan
+        .record_at(frn)
+        .unwrap_or_else(|e| panic!("record {frn}: {e}"))
+        .unwrap_or_else(|| panic!("record {frn} is past the end of $MFT"));
+    let mut out = Vec::new();
+    mft_record::all_names(&mut rec, &mut out);
+    out
 }
 
 /// One pass: names and metadata both out of `FILE` records.
