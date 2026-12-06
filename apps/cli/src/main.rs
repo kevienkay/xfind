@@ -352,13 +352,15 @@ fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
             println!("  metadata   {:>12} (from $MFT)", num(report.with_meta));
         }
         println!(
-            "  nodes      {:>12}\n  names      {:>12}  arena {}\n  index      {:>12}  {} trigrams, {} postings\n  total RAM  {:>12}",
+            "  nodes      {:>12}\n  names      {:>12}  arena {}\n  index      {:>12}  {} trigrams / {} postings, {} bigrams / {} postings\n  total RAM  {:>12}",
             num(stats.nodes as u64),
             num(stats.names as u64),
             human_bytes(stats.name_arena_bytes as u64),
             human_bytes(stats.index_bytes as u64),
             num(stats.trigrams as u64),
             num(stats.postings as u64),
+            num(stats.bigrams as u64),
+            num(stats.bigram_postings as u64),
             human_bytes(stats.total_bytes() as u64)
         );
         println!(
@@ -1396,8 +1398,19 @@ fn cmd_stats(argv: &[String]) -> i32 {
         num(s.dirs as u64)
     );
     println!("name index  {}", human_bytes(s.index_bytes as u64));
-    println!("  trigrams  {}", num(s.trigrams as u64));
-    println!("  postings  {}", num(s.postings as u64));
+    // Printed next to each other because the comparison is the argument for the
+    // second table: an order of magnitude fewer keys, roughly as many postings,
+    // and it is what makes the first two keystrokes cheap.
+    println!(
+        "  trigrams  {} keys / {} postings",
+        num(s.trigrams as u64),
+        num(s.postings as u64)
+    );
+    println!(
+        "  bigrams   {} keys / {} postings",
+        num(s.bigrams as u64),
+        num(s.bigram_postings as u64)
+    );
     println!("total RAM   {}", human_bytes(s.total_bytes() as u64));
     println!("snapshot    {}", human_bytes(bytes));
     println!(

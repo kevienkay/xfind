@@ -16,6 +16,8 @@
 //! sorted   u32 count      | name_id u32*
 //! trigram  u32 keys       | u32 keys* | u32 offsets (keys+1)*
 //!                         | u32 ids   | u32 ids*
+//! bigram   u32 keys       | u32 keys* | u32 offsets (keys+1)*
+//!                         | u32 ids   | u32 ids*
 //! ```
 //!
 //! Derived state (`NamePool` hashes, `FrnMap`, `ChildrenIndex`) is *not* stored:
@@ -27,13 +29,17 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::engine::Snapshot;
-use crate::index::NameIndex;
+use crate::index::{NameIndex, TriEntry};
 use crate::namepool::NamePool;
 use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-pub const SNAPSHOT_VERSION: u32 = 5;
+/// Bumped for the bigram section. An older snapshot has no bigrams to read, so
+/// it is rejected rather than silently falling back to the name scan — a slow
+/// query is one thing, an index that answers differently depending on when it
+/// was built is another.
+pub const SNAPSHOT_VERSION: u32 = 6;
 
 pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
@@ -133,17 +139,31 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     // than three separate columns.
     let tri = snap.index.tri_entries();
     put_u32(w, tri.len() as u32)?;
-    let mut rows: Vec<u32> = Vec::with_capacity(tri.len() * 3);
-    for e in tri {
-        rows.push(e.key);
-        rows.push(e.count);
-        rows.push(e.at);
-    }
-    put_u32s(w, &rows, &mut buf)?;
+    put_rows(w, tri, &mut buf)?;
     let bytes = snap.index.tri_bytes();
     put_u32(w, bytes.len() as u32)?;
     w.write_all(bytes)?;
+
+    // Bigram table: same shape, one byte shorter per key. Written by the same
+    // code, which is the reason both tables share a row type.
+    let bi = snap.index.bigram_entries();
+    put_u32(w, bi.len() as u32)?;
+    put_rows(w, bi, &mut buf)?;
+    let bytes = snap.index.bigram_bytes();
+    put_u32(w, bytes.len() as u32)?;
+    w.write_all(bytes)?;
     Ok(())
+}
+
+/// One n-gram table's `(key, count, offset)` rows, as a flat array of triples.
+fn put_rows<W: Write>(w: &mut W, rows: &[TriEntry], buf: &mut Vec<u8>) -> io::Result<()> {
+    let mut flat: Vec<u32> = Vec::with_capacity(rows.len() * 3);
+    for e in rows {
+        flat.push(e.key);
+        flat.push(e.count);
+        flat.push(e.at);
+    }
+    put_u32s(w, &flat, buf)
 }
 
 /// Serialize a column in chunks.
@@ -265,25 +285,27 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     let sorted_count = r.u32()? as usize;
     let sorted = read_u32s(r, sorted_count)?;
 
-    let tri_count = r.u32()? as usize;
-    let rows = read_u32s(r, tri_count * 3)?;
-    let mut tri = Vec::with_capacity(tri_count);
-    let mut postings = 0u32;
-    for i in 0..tri_count {
-        let e = crate::index::TriEntry {
-            key: rows[i * 3],
-            count: rows[i * 3 + 1],
-            at: rows[i * 3 + 2],
-        };
-        postings += e.count;
-        tri.push(e);
-    }
+    let (tri, postings) = read_rows(r)?;
     let bytes_len = r.u32()? as usize;
     let tri_bytes = r.take(bytes_len)?.to_vec();
 
+    let (bi, bi_postings) = read_rows(r)?;
+    let bytes_len = r.u32()? as usize;
+    let bi_bytes = r.take(bytes_len)?.to_vec();
+
     // by_name CSR: rebuilt from the table, cheaper than a second 40 MB section.
-    mark("sorted+trigram-read");
-    let index = NameIndex::rebuild(&names, &table, sorted, tri, tri_bytes, postings);
+    mark("sorted+ngram-read");
+    let index = NameIndex::rebuild(
+        &names,
+        &table,
+        sorted,
+        tri,
+        tri_bytes,
+        postings,
+        bi,
+        bi_bytes,
+        bi_postings,
+    );
     mark("by-name-csr");
 
     Ok(Snapshot {
@@ -302,6 +324,24 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
 }
 
 // ------------------------------------------------------------------ io ----
+
+/// Read one n-gram table's rows and the number of postings they describe.
+fn read_rows(r: &mut R, ) -> Result<(Vec<TriEntry>, u32), Error> {
+    let count = r.u32()? as usize;
+    let flat = read_u32s(r, count * 3)?;
+    let mut rows = Vec::with_capacity(count);
+    let mut postings = 0u32;
+    for i in 0..count {
+        let e = TriEntry {
+            key: flat[i * 3],
+            count: flat[i * 3 + 1],
+            at: flat[i * 3 + 2],
+        };
+        postings += e.count;
+        rows.push(e);
+    }
+    Ok((rows, postings))
+}
 
 fn put_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())

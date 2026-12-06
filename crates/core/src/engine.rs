@@ -71,6 +71,11 @@ pub struct Stats {
     pub index_bytes: usize,
     pub trigrams: usize,
     pub postings: usize,
+    /// Bigram table. Separate counters from the trigram ones because the two
+    /// are compared, not summed: bigrams are denser per key and there are far
+    /// fewer of them, and that ratio is what the memory cost buys.
+    pub bigrams: usize,
+    pub bigram_postings: usize,
     /// Subtree range table: 8 bytes per directory.
     pub subtree_bytes: usize,
 }
@@ -183,6 +188,8 @@ impl Snapshot {
             index_bytes: self.index.heap_bytes(),
             trigrams: self.index.trigram_count(),
             postings: self.index.postings_len(),
+            bigrams: self.index.bigram_count(),
+            bigram_postings: self.index.bigram_postings_len(),
             subtree_bytes: self.dir_end.capacity() * 8,
         }
     }

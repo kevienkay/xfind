@@ -740,7 +740,7 @@ fn seed_from_path(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
     let Pattern::Substring(needle) = p else {
         return None;
     };
-    if needle.len() < 3 || needle.contains(&snap.sep) {
+    if needle.len() < 2 || needle.contains(&snap.sep) {
         return None;
     }
     let cands = snap.index.substring_candidates(needle)?;
@@ -873,18 +873,20 @@ fn seed_from_name(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
             MatchKind::Prefix
         }
         Pattern::Substring(k) => {
-            if k.len() >= 3 {
+            if k.len() >= 2 {
                 let cands = idx.substring_candidates(k)?;
                 idx.collect_nodes_unsorted(&cands, &mut out);
             } else {
-                // Too short for a trigram. Scanning the 130k *unique names* is
-                // far cheaper than scanning 500k nodes.
+                // A single byte is below the shortest indexed n-gram. Scanning
+                // the unique names is far cheaper than scanning the nodes, and
+                // a one-character query has no selective answer anyway — 2M of
+                // 3.1M nodes contain an "a".
                 scan_names(snap, k, &mut out);
             }
             MatchKind::Substring
         }
         Pattern::Suffix(k) => {
-            if k.len() >= 3 {
+            if k.len() >= 2 {
                 let cands = idx.substring_candidates(k)?;
                 idx.collect_nodes_unsorted(&cands, &mut out);
             } else {
@@ -903,12 +905,19 @@ fn seed_from_name(snap: &Snapshot, p: &Pattern) -> Option<Seed> {
     // the result sorted, and `delta` is empty on a fresh snapshot.
     let by_construction = match p {
         Pattern::Exact(_) | Pattern::Prefix(_) => true,
-        // A needle too short for a trigram is answered by scanning the unique
-        // names with the same `contains` test the evaluator would run, so being
-        // in the seed *is* the proof.
-        Pattern::Substring(k) => k.len() < 3,
-        // A short suffix also goes through the name scan, but that scan tests
-        // `contains`, which is weaker than `ends_with`.
+        // Deliberately *not* claimed for a two-byte needle even though the
+        // bigram list is exact: claiming it would save the verification pass
+        // (~2 ms on the worst two-character query) and would make the whole
+        // query path depend on the bigram keys being derived the same way as
+        // `fold_bytes` forever. A mismatch would then return wrong results
+        // instead of a slower correct answer. `indexed_needles_agree_with_the_scan`
+        // checks the equality; that is not the same as not needing to.
+        //
+        // A one-byte needle goes through the name scan below, which runs the
+        // same `contains` the evaluator would, so there it *is* a proof.
+        Pattern::Substring(k) => k.len() < 2,
+        // A short suffix goes through the name scan, which tests `contains` —
+        // weaker than `ends_with`.
         _ => false,
     };
     Some(Seed {
