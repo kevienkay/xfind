@@ -1661,6 +1661,7 @@ fn cmd_bench(argv: &[String]) -> i32 {
     }
 
     bench_columns(&snap, iter);
+    bench_names(&snap, iter);
     bench_catchup(&snap, &dir);
     bench_updates(snap);
     0
@@ -1772,6 +1773,182 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
             "floor"
         );
     }
+}
+
+/// What a name test costs, and what a word-at-a-time version would cost.
+///
+/// Every query that is not answered by an exact index hit ends up running
+/// `contains_fold` once per candidate name: 1.37M names for a one-character
+/// needle (no n-gram that short exists, so the only way in is a scan) and 105k
+/// names for the verification pass of a two-character one. `contains_fold`
+/// compares one byte at a time through `fold_byte`.
+///
+/// Whether that loop or the memory traffic dominates is the difference between
+/// "rewrite twenty lines" and "add another index", so it is measured rather than
+/// guessed — the same reason `bench_columns` exists. The SWAR variant below is
+/// the twenty lines, kept here until the answer is acted on.
+fn bench_names(snap: &Snapshot, iter: usize) {
+    use std::hint::black_box;
+
+    let names = snap.index.all_names();
+    let scan = |f: &mut dyn FnMut() -> u64| -> u128 {
+        let mut best = u128::MAX;
+        for _ in 0..iter.max(1) {
+            let start = Instant::now();
+            black_box(f());
+            best = best.min(start.elapsed().as_nanos());
+        }
+        best
+    };
+
+    // Floor: dereference every name and do nothing with it.
+    let touch = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc = acc.wrapping_add(snap.names.get(nid).len() as u64);
+        }
+        acc
+    });
+    let one = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc += fastfind_core::query::contains_fold(snap.names.get(nid), b"a") as u64;
+        }
+        acc
+    });
+    let two = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc += fastfind_core::query::contains_fold(snap.names.get(nid), b"ab") as u64;
+        }
+        acc
+    });
+    let two_swar = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc += contains_fold_swar(snap.names.get(nid), b"ab") as u64;
+        }
+        acc
+    });
+    let one_q = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc += fastfind_core::query::contains_fold(snap.names.get(nid), b"q") as u64;
+        }
+        acc
+    });
+    let swar_a = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc += find_fold_byte(snap.names.get(nid), b'a').is_some() as u64;
+        }
+        acc
+    });
+    let swar_q = scan(&mut || {
+        let mut acc = 0u64;
+        for &nid in names {
+            acc += find_fold_byte(snap.names.get(nid), b'q').is_some() as u64;
+        }
+        acc
+    });
+
+    let bytes: u64 = names
+        .iter()
+        .map(|&nid| snap.names.get(nid).len() as u64)
+        .sum();
+    println!();
+    println!(
+        "{:<30} {:>10} {:>11} {:>10}  {}",
+        "name scan", "latency", "per name", "bandwidth", "note"
+    );
+    println!("{}", "-".repeat(76));
+    for (label, t_ns, note) in [
+        ("touch only (no test)", touch, "floor"),
+        ("contains_fold, \"a\"", one, "1-char query"),
+        ("contains_fold, \"q\"", one_q, "1-char, rare"),
+        ("contains_fold, \"ab\"", two, "2-char verify"),
+        ("SWAR, \"ab\"", two_swar, "prototype"),
+        ("SWAR, \"a\"", swar_a, "prototype"),
+        ("SWAR, \"q\"", swar_q, "prototype"),
+    ] {
+        let gbs = if t_ns == 0 {
+            0.0
+        } else {
+            bytes as f64 / t_ns as f64
+        };
+        println!(
+            "{:<30} {:>10} {:>11} {:>10}  {}",
+            label,
+            ns(t_ns),
+            format!("{:.1} ns", t_ns as f64 / names.len() as f64),
+            format!("{gbs:.1} GB/s"),
+            note
+        );
+    }
+}
+
+/// `contains_fold`, eight bytes at a time.
+///
+/// Folding only maps `A`-`Z` onto `a`-`z`, so for a lowercase-letter first byte
+/// the test `fold(c) == f` is exactly `(c | 0x20) == f`: the only two bytes that
+/// fold to `f` are `f` itself and `f - 0x20`. That makes the search for the
+/// first byte a word-wide equality test, which the classic zero-byte trick
+/// answers in five instructions per eight bytes.
+fn contains_fold_swar(hay: &[u8], folded: &[u8]) -> bool {
+    use fastfind_core::model::fold_byte;
+
+    let n = folded.len();
+    if n == 0 {
+        return true;
+    }
+    if n > hay.len() {
+        return false;
+    }
+    let f = folded[0];
+    let last = hay.len() - n;
+    let mut i = 0;
+    while i <= last {
+        let found = if f.is_ascii_lowercase() {
+            find_fold_byte(&hay[i..=last], f)
+        } else {
+            hay[i..=last].iter().position(|&c| c == f)
+        };
+        let Some(off) = found else { return false };
+        let p = i + off;
+        if hay[p..p + n]
+            .iter()
+            .zip(folded)
+            .all(|(&a, &b)| fold_byte(a) == b)
+        {
+            return true;
+        }
+        i = p + 1;
+    }
+    false
+}
+
+/// First index in `hay` whose ASCII fold is `f`, where `f` is a lowercase letter.
+fn find_fold_byte(hay: &[u8], f: u8) -> Option<usize> {
+    use fastfind_core::model::fold_byte;
+
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let want = f as u64 * LO;
+    let mut i = 0;
+    while i + 8 <= hay.len() {
+        let word = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()) | (0x20 * LO);
+        let x = word ^ want;
+        // Byte is zero iff the eight bytes equal `want` after folding.
+        let hit = x.wrapping_sub(LO) & !x & HI;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    hay[i..]
+        .iter()
+        .position(|&c| fold_byte(c) == f)
+        .map(|p| i + p)
 }
 
 /// How long it takes to prove the index is still up to date.
