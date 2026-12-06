@@ -19,9 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fastfind_core::model::SIZE_UNKNOWN;
 use fastfind_platform::mft_record::{self, FileMeta};
-use fastfind_platform::windows::{
-    drive_letter, file_reference_number, read_file_meta, MftRecords, Volume,
-};
+use fastfind_platform::windows::{drive_letter, file_reference_number, MftRecords};
 
 struct Fixture {
     dir: PathBuf,
@@ -55,38 +53,32 @@ fn fixture() -> Fixture {
     }
 }
 
-/// Open the volume holding `path`.
+/// The table of the volume holding `path`.
 ///
-/// The message names the requirement, because "Access is denied" from a test
-/// that never said it needed administrator is a bad afternoon.
-fn volume_for(path: &Path) -> Volume {
-    let letter =
-        drive_letter(path).unwrap_or_else(|| panic!("{} is not on a drive letter", path.display()));
-    Volume::open(letter).unwrap_or_else(|e| {
-        panic!("cannot open {letter}: — this test needs an elevated process: {e}")
+/// One reader for everything: the index build and these tests now see the same
+/// bytes, so a test cannot pass by reading the record some other way.
+fn table_for(path: &Path) -> MftRecords {
+    let letter = drive_letter(path).unwrap_or_else(|| panic!("{} has no drive", path.display()));
+    MftRecords::open(letter).unwrap_or_else(|e| {
+        panic!("cannot read {letter}: — this test needs an elevated process: {e}")
     })
 }
 
 /// Read one record and parse it, printing the header numbers when it will not.
 ///
-/// `read_file_meta` returns `Ok(None)` for a record it cannot decode, which is
-/// the right answer in production and a useless one in a test: the bytes are
-/// the only thing that explains the refusal, and on CI the bytes are all we
-/// have. `diagnose` runs *before* `parse`, because `parse` applies the update
+/// `meta_at` returns `Ok(None)` for a record it cannot decode, which is the
+/// right answer in production and a useless one in a test: the bytes are the
+/// only thing that explains the refusal, and on CI the bytes are all we have.
+/// `diagnose` runs *before* `parse`, because `parse` applies the update
 /// sequence fixups in place and the numbers that explain a refusal are the ones
 /// that came off the volume.
-fn meta_or_dump(vol: &Volume, frn: u64) -> FileMeta {
-    let mut buf = Vec::new();
-    let (start, len) = vol
-        .read_file_record(frn, &mut buf)
-        .unwrap_or_else(|e| panic!("record {frn}: ioctl failed: {e}"));
-    let mut rec = buf[start..start + len].to_vec();
+fn meta_or_dump(scan: &MftRecords, frn: u64) -> FileMeta {
+    let mut rec = scan
+        .record_at(frn)
+        .unwrap_or_else(|e| panic!("record {frn}: {e}"))
+        .unwrap_or_else(|| panic!("record {frn} is past the end of $MFT"));
     let dump = mft_record::diagnose(&rec);
-    mft_record::parse(&mut rec).unwrap_or_else(|| {
-        // `start` is the header size the driver used — 12 by the docs, 16 when
-        // the struct is 8-aligned. Worth knowing if the offsets are wrong.
-        panic!("record {frn} did not parse (header {start} bytes, record {len}): {dump}")
-    })
+    mft_record::parse(&mut rec).unwrap_or_else(|| panic!("record {frn} did not parse: {dump}"))
 }
 
 /// The headline claim of the whole change: a real file's size and modification
@@ -94,10 +86,10 @@ fn meta_or_dump(vol: &Volume, frn: u64) -> FileMeta {
 #[test]
 fn a_real_file_reports_the_size_and_time_the_filesystem_has() {
     let f = fixture();
-    let vol = volume_for(&f.dir);
+    let scan = table_for(&f.dir);
     let frn = file_reference_number(&f.path).expect("file reference number");
 
-    let meta = meta_or_dump(&vol, frn);
+    let meta = meta_or_dump(&scan, frn);
 
     assert!(meta.in_use, "a live file must be flagged in use");
     assert!(!meta.is_dir);
@@ -118,12 +110,10 @@ fn a_real_file_reports_the_size_and_time_the_filesystem_has() {
 #[test]
 fn the_sequential_reader_finds_the_same_record() {
     let f = fixture();
-    let vol = volume_for(&f.dir);
     let frn = file_reference_number(&f.path).expect("file reference number");
+    let mut scan = table_for(&f.dir);
 
-    let letter = drive_letter(&f.dir).expect("drive letter");
-    let mut scan = MftRecords::open(letter).expect("open $MFT");
-    let direct = meta_or_dump(&vol, frn);
+    let direct = meta_or_dump(&scan, frn);
     let merged = scan
         .meta_for(frn)
         .expect("sequential scan missed the record");
@@ -140,9 +130,7 @@ fn the_sequential_reader_finds_the_same_record() {
 /// wrong place and every size in the index would belong to some other file.
 #[test]
 fn the_stream_finds_the_table_through_record_zero() {
-    let dir = std::env::temp_dir();
-    let letter = drive_letter(&dir).expect("drive letter");
-    let mut scan = MftRecords::open(letter).expect("open $MFT");
+    let mut scan = table_for(&std::env::temp_dir());
 
     let (extents, bytes) = scan.extents();
     assert!(extents >= 1, "$MFT is in {extents} extents");
@@ -168,8 +156,8 @@ fn the_stream_finds_the_table_through_record_zero() {
 /// accidentally satisfy.
 #[test]
 fn the_root_directory_record_is_a_directory() {
-    let vol = volume_for(&std::env::temp_dir());
-    let root = meta_or_dump(&vol, 5);
+    let scan = table_for(&std::env::temp_dir());
+    let root = meta_or_dump(&scan, 5);
     assert!(root.in_use);
     assert!(root.is_dir, "record 5 must be the root directory");
 }
@@ -180,8 +168,8 @@ fn the_root_directory_record_is_a_directory() {
 /// would read as garbage.
 #[test]
 fn the_mft_record_itself_is_big_and_non_resident() {
-    let vol = volume_for(&std::env::temp_dir());
-    let mft = meta_or_dump(&vol, 0);
+    let scan = table_for(&std::env::temp_dir());
+    let mft = meta_or_dump(&scan, 0);
     assert!(mft.in_use);
     assert!(!mft.is_dir);
     assert!(
@@ -197,10 +185,10 @@ fn the_mft_record_itself_is_big_and_non_resident() {
 #[test]
 fn a_directory_reports_no_size() {
     let f = fixture();
-    let vol = volume_for(&f.dir);
+    let scan = table_for(&f.dir);
     let frn = file_reference_number(&f.dir).expect("file reference number");
 
-    let meta = meta_or_dump(&vol, frn);
+    let meta = meta_or_dump(&scan, frn);
     assert!(meta.is_dir);
     assert_eq!(meta.size, SIZE_UNKNOWN);
     // The timestamp is still there — only the size is meaningless.
@@ -212,9 +200,9 @@ fn a_directory_reports_no_size() {
 /// neighbouring record's size.
 #[test]
 fn a_record_past_the_end_is_not_guessed() {
-    let vol = volume_for(&std::env::temp_dir());
+    let scan = table_for(&std::env::temp_dir());
     let beyond = 0x0000_FFFF_FFFFu64;
-    match read_file_meta(&vol, beyond) {
+    match scan.meta_at(beyond) {
         Ok(None) => {}
         Ok(Some(m)) => panic!("invented metadata for a record that does not exist: {m:?}"),
         Err(_) => {}

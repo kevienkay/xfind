@@ -36,8 +36,9 @@ const CHUNK: usize = 1 << 20;
 /// read straight off the volume.
 pub struct MftRecords {
     vol: Volume,
-    /// Byte ranges of the volume holding the table, in file order.
-    runs: Vec<(u64, u64)>,
+    /// The table's extents, in file order: `(offset in $MFT, offset on the
+    /// volume, length)`.
+    runs: Vec<(u64, u64, u64)>,
     run: usize,
     run_pos: u64,
     buf: Vec<u8>,
@@ -90,12 +91,22 @@ impl MftRecords {
             ));
         }
 
+        // Both offsets are needed: the volume one to read from, the file one
+        // to answer "where in `$MFT` is record n" without walking to it.
+        let mut file_off = 0u64;
+        let runs = decoded
+            .iter()
+            .map(|run| {
+                let len = run.clusters * cluster;
+                let at = (file_off, run.lcn * cluster, len);
+                file_off += len;
+                at
+            })
+            .collect();
+
         let mut r = MftRecords {
             vol,
-            runs: decoded
-                .iter()
-                .map(|run| (run.lcn * cluster, run.clusters * cluster))
-                .collect(),
+            runs,
             run: 0,
             run_pos: 0,
             buf: Vec::new(),
@@ -117,7 +128,10 @@ impl MftRecords {
     /// first. It is also the cheapest way for a test to see that the table is
     /// where the boot sector claims.
     pub fn extents(&self) -> (usize, u64) {
-        (self.runs.len(), self.runs.iter().map(|(_, len)| len).sum())
+        (
+            self.runs.len(),
+            self.runs.iter().map(|(_, _, len)| len).sum(),
+        )
     }
 
     /// Pull one record. `None` when the file ends.
@@ -150,14 +164,14 @@ impl MftRecords {
 
             // A record can straddle two runs, so the leftovers above carry into
             // the next one rather than being padded or dropped.
-            while self.run < self.runs.len() && self.run_pos == self.runs[self.run].1 {
+            while self.run < self.runs.len() && self.run_pos == self.runs[self.run].2 {
                 self.run += 1;
                 self.run_pos = 0;
             }
             if self.run >= self.runs.len() {
                 return Ok(false);
             }
-            let (base, run_len) = self.runs[self.run];
+            let (_, base, run_len) = self.runs[self.run];
             // Volume reads are sector-granular, so both the offset and the
             // length have to be. A run is a whole number of clusters, which
             // bounds the length without breaking that.
@@ -203,18 +217,46 @@ impl MftRecords {
             self.cur = self.next().ok().flatten();
         }
     }
-}
+    /// The raw bytes of one record, without walking to it.
+    ///
+    /// The record's byte offset in `$MFT` is just `index * record_size`, so
+    /// this is one read once the run holding that offset is found. `None` means
+    /// the record number is past the end of the table.
+    pub fn record_at(&self, frn: u64) -> io::Result<Option<Vec<u8>>> {
+        let index = frn & RECORD_MASK;
+        let offset = index
+            .checked_mul(self.rec_size as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "record offset overflow"))?;
+        let at = match self
+            .runs
+            .iter()
+            .find(|(file_off, _, len)| offset >= *file_off && offset - file_off < *len)
+        {
+            Some(&(file_off, vol_off, _)) => vol_off + (offset - file_off),
+            None => return Ok(None),
+        };
+        // Volume reads are sector-granular, so a record smaller than a sector
+        // — or not aligned to one — has to be fetched inside an aligned read.
+        let aligned = at - at % self.sector;
+        let within = (at - aligned) as usize;
+        let want = (within + self.rec_size).next_multiple_of(self.sector as usize);
+        let mut buf = vec![0u8; want];
+        let n = self.vol.read_at(aligned, &mut buf)?;
+        if n < within + self.rec_size {
+            return Ok(None);
+        }
+        Ok(Some(buf[within..within + self.rec_size].to_vec()))
+    }
 
-/// Metadata for one file reference number, in one ioctl.
-///
-/// This is the random-access twin of `MftRecords`: same parser, no scan and no
-/// `$MFT` handle. The index build uses the sequential reader because it needs
-/// every record anyway; this exists for the live path and for tests that want
-/// one record out of a volume they do not own.
-pub fn read_file_meta(vol: &Volume, frn: u64) -> io::Result<Option<FileMeta>> {
-    let mut buf = Vec::new();
-    let (start, len) = vol.read_file_record(frn, &mut buf)?;
-    Ok(mft_record::parse(&mut buf[start..start + len]))
+    /// Metadata for one file reference number. The index build uses the
+    /// sequential reader because it needs every record anyway; this is for
+    /// asking about one file.
+    pub fn meta_at(&self, frn: u64) -> io::Result<Option<FileMeta>> {
+        Ok(match self.record_at(frn)? {
+            Some(mut rec) => mft_record::parse(&mut rec),
+            None => None,
+        })
+    }
 }
 
 /// What to report as the size of one entry.

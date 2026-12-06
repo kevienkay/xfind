@@ -29,13 +29,6 @@ pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 pub const FSCTL_CREATE_USN_JOURNAL: u32 = 0x0009_00E7;
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
-/// `FSCTL_GET_NTFS_FILE_RECORD` — one raw FILE record by reference number.
-///
-/// `CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 26, METHOD_BUFFERED, FILE_ANY_ACCESS)`
-/// = `0x90000 | 26 << 2`. Spelled out because it is the one code here that is
-/// not already a named constant in this file.
-const FSCTL_GET_NTFS_FILE_RECORD: u32 = 0x0009_0068;
-
 const GENERIC_READ: u32 = 0x8000_0000;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)` — normal end of enumeration.
 const HRESULT_HANDLE_EOF: u32 = 0x8007_0026;
@@ -247,63 +240,6 @@ impl Volume {
         }
         .map_err(os_error)?;
         Ok(read as usize)
-    }
-
-    /// The raw FILE record for one file reference number.
-    ///
-    /// Returns `(offset, length)` into `buf` rather than a slice, so the caller
-    /// can apply the update-sequence fixups in place without a second copy.
-    ///
-    /// This goes through `FSCTL_GET_NTFS_FILE_RECORD` on the volume handle
-    /// rather than seeking into `$MFT`, so it needs no file ACL to be bypassed:
-    /// one ioctl, one record, no privileges beyond the volume handle the caller
-    /// already has. The sequential scan still reads `$MFT` directly, because
-    /// one ioctl per file for three million files is a syscall storm.
-    ///
-    /// `NTFS_FILE_RECORD_OUTPUT_BUFFER` is `u64 FRN, u32 length, record`.
-    pub fn read_file_record(&self, frn: u64, buf: &mut Vec<u8>) -> io::Result<(usize, usize)> {
-        const HEADER: usize = 12;
-        if buf.len() < HEADER + 4096 {
-            buf.resize(HEADER + 4096, 0);
-        }
-        let input = frn.to_le_bytes();
-        let n = self.ctl(FSCTL_GET_NTFS_FILE_RECORD, Some(&input), buf)?;
-        if n < HEADER {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "short NTFS_FILE_RECORD_OUTPUT_BUFFER",
-            ));
-        }
-        let len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        if len == 0 || len > n {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("record length {len} does not fit in {n} bytes"),
-            ));
-        }
-        // The header is documented as 12 bytes (`u64` FRN, `u32` length), but
-        // `sizeof` the struct is 16 because it is 8-aligned, and it is not
-        // worth betting the whole parse on which of the two the driver used.
-        // `n - len` is exact whenever the driver returns only what it wrote;
-        // the magic then confirms it, and 12 is the documented fallback.
-        let start = n - len;
-        let magic = |at: usize| buf.get(at..at + 4) == Some(&b"FILE"[..]);
-        let start = if (8..=64).contains(&start) && magic(start) {
-            start
-        } else if magic(HEADER) {
-            HEADER
-        } else {
-            let head: String = buf[..n.min(32)]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("no FILE record in {n} bytes (length {len}, first bytes {head})"),
-            ));
-        };
-        Ok((start, len))
     }
 
     /// Enumerate the MFT.
