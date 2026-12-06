@@ -1,14 +1,13 @@
 //! Initial enumeration of an NTFS volume — the MFT walk.
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::time::Instant;
 
 use fastfind_core::model::{is_dir, SIZE_UNKNOWN, TIME_UNKNOWN};
 
 use super::record::UsnRecord;
 use super::volume::Volume;
-use crate::mft_record::{self, FileMeta};
+use crate::mft_record::{self, FileMeta, Run};
 use crate::{Entry, ScanReport};
 
 /// The low 48 bits of a file reference number are the record's index in the
@@ -21,40 +20,104 @@ const RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// `FSCTL_ENUM_USN_DATA` buffer returns, so neither stream stalls the other.
 const CHUNK: usize = 1 << 20;
 
-/// Sequential reader over the `$MFT` file.
+/// Sequential reader over the `$MFT` file, through the volume.
 ///
 /// Records come back in record-number order, which is also the order
 /// `FSCTL_ENUM_USN_DATA` returns them in. That is what lets `meta_for` be a
 /// merge instead of a lookup table: for three million files a
 /// `HashMap<u64, FileMeta>` would be ~100 MB of transient allocation for data
 /// that is already sorted.
+///
+/// There is no `$MFT` handle. NTFS refuses `CreateFile` on `$MFT` even for an
+/// elevated process holding `SeBackupPrivilege` — "Access is denied", measured
+/// on a `windows-latest` runner — so the table is reached the way Everything
+/// reaches it: record 0 is at the cluster named by the boot sector, and its
+/// `$DATA` runlist says where the rest of the file lives. Those runs are then
+/// read straight off the volume.
 pub struct MftRecords {
-    file: File,
-    rec_size: usize,
+    vol: Volume,
+    /// Byte ranges of the volume holding the table, in file order.
+    runs: Vec<(u64, u64)>,
+    run: usize,
+    run_pos: u64,
     buf: Vec<u8>,
     pos: usize,
     len: usize,
+    rec_size: usize,
+    sector: u64,
     next_recno: u64,
     /// The record the reader is currently parked on.
     cur: Option<(u64, Option<FileMeta>)>,
 }
 
 impl MftRecords {
-    pub fn open(vol: &Volume) -> io::Result<MftRecords> {
-        let rec_size = vol.record_size()? as usize;
-        let mut file = vol.open_mft()?;
-        file.seek(SeekFrom::Start(0))?;
+    pub fn open(letter: char) -> io::Result<MftRecords> {
+        let vol = Volume::open(letter)?;
+        let geo = vol.geometry()?;
+        let cluster = geo.cluster_size();
+        let rec_size = geo.record_size as usize;
+
+        // Record 0 is the one record whose position is fixed, so it is also the
+        // only one that can be read without already knowing the runlist. Read a
+        // whole cluster rather than a record: `read_at` works in sectors, and a
+        // record can be smaller than one.
+        let head_len = cluster.max(rec_size as u64);
+        let mut head = vec![0u8; head_len as usize];
+        let n = vol.read_at(geo.mft_lcn * cluster, &mut head)?;
+        if n < rec_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{letter}: $MFT starts past the end of the volume ({n} bytes read)"),
+            ));
+        }
+        let mut rec0 = head[..rec_size].to_vec();
+        let runlist = mft_record::data_runs(&mut rec0).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{letter}: record 0 has no $DATA runlist, so $MFT has no location"),
+            )
+        })?;
+        let decoded: Vec<Run> = mft_record::decode_runs(&runlist).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{letter}: $MFT's runlist does not decode"),
+            )
+        })?;
+        if decoded.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{letter}: $MFT's runlist is empty"),
+            ));
+        }
+
         let mut r = MftRecords {
-            file,
-            rec_size,
+            vol,
+            runs: decoded
+                .iter()
+                .map(|run| (run.lcn * cluster, run.clusters * cluster))
+                .collect(),
+            run: 0,
+            run_pos: 0,
             buf: Vec::new(),
             pos: 0,
             len: 0,
+            rec_size,
+            sector: geo.bytes_per_sector as u64,
             next_recno: 0,
             cur: None,
         };
         r.cur = r.next()?;
         Ok(r)
+    }
+
+    /// How many runs `$MFT` is in, and how many bytes they cover.
+    ///
+    /// A freshly formatted volume has one run and this says nothing; a used one
+    /// has several, and a stream that ignored the runlist would stop at the
+    /// first. It is also the cheapest way for a test to see that the table is
+    /// where the boot sector claims.
+    pub fn extents(&self) -> (usize, u64) {
+        (self.runs.len(), self.runs.iter().map(|(_, len)| len).sum())
     }
 
     /// Pull one record. `None` when the file ends.
@@ -84,13 +147,36 @@ impl MftRecords {
             }
             self.pos = 0;
             self.len = rem;
-            if self.buf.len() < rem + CHUNK {
-                self.buf.resize(rem + CHUNK, 0);
+
+            // A record can straddle two runs, so the leftovers above carry into
+            // the next one rather than being padded or dropped.
+            while self.run < self.runs.len() && self.run_pos == self.runs[self.run].1 {
+                self.run += 1;
+                self.run_pos = 0;
             }
-            let n = self.file.read(&mut self.buf[rem..])?;
+            if self.run >= self.runs.len() {
+                return Ok(false);
+            }
+            let (base, run_len) = self.runs[self.run];
+            // Volume reads are sector-granular, so both the offset and the
+            // length have to be. A run is a whole number of clusters, which
+            // bounds the length without breaking that.
+            let need = ((self.rec_size - rem) as u64).max(CHUNK as u64);
+            let need = need.div_ceil(self.sector) * self.sector;
+            let want = need.min(run_len - self.run_pos) as usize;
+            if want == 0 {
+                self.run += 1;
+                self.run_pos = 0;
+                continue;
+            }
+            if self.buf.len() < rem + want {
+                self.buf.resize(rem + want, 0);
+            }
+            let n = self.vol.read_at(base + self.run_pos, &mut self.buf[rem..rem + want])?;
             if n == 0 {
                 return Ok(false);
             }
+            self.run_pos += n as u64;
             self.len = rem + n;
         }
         Ok(true)
@@ -164,7 +250,7 @@ pub fn scan_volume(letter: char, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<S
     // Best effort. Without it the names still arrive, so the index is still
     // correct — just without size and timestamps. Failing the whole run over a
     // missing `$MFT` would turn a partial index into no index.
-    let mut mft = match MftRecords::open(&vol) {
+    let mut mft = match MftRecords::open(letter) {
         Ok(m) => Some(m),
         Err(e) => {
             if std::env::var_os("FF_DEBUG_MFT").is_some() {

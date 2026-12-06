@@ -14,7 +14,6 @@
 //! time are known exactly rather than read back from the same API being tested.
 #![cfg(windows)]
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -122,9 +121,8 @@ fn the_sequential_reader_finds_the_same_record() {
     let vol = volume_for(&f.dir);
     let frn = file_reference_number(&f.path).expect("file reference number");
 
-    // Open the sequential reader first: if `$MFT` is still not readable, that
-    // is the more interesting failure and it should be the one reported.
-    let mut scan = MftRecords::open(&vol).expect("open $MFT");
+    let letter = drive_letter(&f.dir).expect("drive letter");
+    let mut scan = MftRecords::open(letter).expect("open $MFT");
     let direct = meta_or_dump(&vol, frn);
     let merged = scan
         .meta_for(frn)
@@ -136,54 +134,32 @@ fn the_sequential_reader_finds_the_same_record() {
     assert_eq!(merged.is_dir, direct.is_dir);
 }
 
-/// The two ways to reach a record — one ioctl, and a seek into `$MFT` — must
-/// hand back the same bytes.
-///
-/// They are independent: the ioctl asks the filesystem for one record, the
-/// other opens the metadata file and seeks. If they disagree, one of them is
-/// not returning the raw on-disk record, and every offset in the parser is
-/// being applied to the wrong shape. The first differing byte says which.
+/// `$MFT` is a file, and its first record is at the cluster the boot sector
+/// names — but every record after that is only reachable through record 0's
+/// data runs. If the runlist were decoded wrong, the stream would start in the
+/// wrong place and every size in the index would belong to some other file.
 #[test]
-fn the_ioctl_and_the_mft_file_return_the_same_bytes() {
-    let f = fixture();
-    let vol = volume_for(&f.dir);
-    let frn = file_reference_number(&f.path).expect("file reference number");
-    let rec_size = vol.record_size().expect("record size") as u64;
+fn the_stream_finds_the_table_through_record_zero() {
+    let dir = std::env::temp_dir();
+    let letter = drive_letter(&dir).expect("drive letter");
+    let mut scan = MftRecords::open(letter).expect("open $MFT");
 
-    let mut buf = Vec::new();
-    let (start, len) = vol.read_file_record(frn, &mut buf).expect("ioctl");
-    let ioctl = buf[start..start + len].to_vec();
-
-    let mut mft = vol
-        .open_mft()
-        .unwrap_or_else(|e| panic!("cannot open $MFT even with SeBackupPrivilege: {e}"));
-    // The low 48 bits are the record's index; the high 16 are a sequence number
-    // that only matters for identifying the file, not for finding its slot.
-    let index = frn & 0x0000_FFFF_FFFF_FFFF;
-    let mut seeked = vec![0u8; rec_size as usize];
-    mft.seek(SeekFrom::Start(index * rec_size))
-        .expect("seek into $MFT");
-    mft.read_exact(&mut seeked).expect("read from $MFT");
-
-    assert_eq!(
-        ioctl.len(),
-        seeked.len(),
-        "the ioctl returned {len} bytes and the record is {rec_size}"
+    let (extents, bytes) = scan.extents();
+    assert!(extents >= 1, "$MFT is in {extents} extents");
+    assert!(
+        bytes > 1 << 20,
+        "$MFT's runlist covers {bytes} bytes, which is too few to be the table"
     );
-    if ioctl != seeked {
-        let at = ioctl
-            .iter()
-            .zip(&seeked)
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-        panic!(
-            "the two sources disagree at byte {at}:\n  ioctl: {:#04x}\n  $MFT:  {:#04x}\n  ioctl record: {}\n  $MFT record:  {}",
-            ioctl[at],
-            seeked[at],
-            mft_record::diagnose(&ioctl),
-            mft_record::diagnose(&seeked),
-        );
-    }
+
+    // Record 0 is `$MFT` itself, and it is always there and always large.
+    let meta = scan.meta_for(0).expect("record 0 did not parse");
+    assert!(meta.in_use);
+    assert!(!meta.is_dir);
+    assert!(
+        meta.size > 1 << 20,
+        "$MFT reports {} bytes, which is too small to be the table",
+        meta.size
+    );
 }
 
 /// Record 5 is the root directory of every NTFS volume, and it is a directory.

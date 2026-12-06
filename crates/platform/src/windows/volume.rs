@@ -12,20 +12,18 @@
 //! | `0x000900BB` | `FSCTL_READ_USN_JOURNAL`  | incremental change stream |
 //! | `0x000900E7` | `FSCTL_CREATE_USN_JOURNAL`| ensure a journal exists |
 
-use std::fs::File;
 use std::io;
-use std::os::windows::io::{FromRawHandle, RawHandle};
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetLogicalDrives, ReadFile, SetFilePointerEx, FILE_BEGIN,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
 use super::record::{self, UsnRecord};
+use crate::mft_record::Geometry;
 
 pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
@@ -86,6 +84,9 @@ pub struct UsnJournalInfo {
 pub struct Volume {
     handle: HANDLE,
     pub letter: char,
+    /// Sector size, read from the boot sector once. `read_at` needs it on every
+    /// call and the boot sector is not going to change under us.
+    sector: std::cell::Cell<u32>,
 }
 
 // The handle is only touched from the thread that created the volume.
@@ -115,7 +116,11 @@ impl Volume {
                 ),
             )
         })?;
-        Ok(Volume { handle, letter })
+        Ok(Volume {
+            handle,
+            letter,
+            sector: std::cell::Cell::new(0),
+        })
     }
 
     fn ctl(&self, code: u32, input: Option<&[u8]>, out: &mut [u8]) -> io::Result<usize> {
@@ -134,7 +139,7 @@ impl Volume {
         };
         match r {
             Ok(()) => Ok(returned as usize),
-            Err(e) => Err(io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)),
+            Err(e) => Err(os_error(e)),
         }
     }
 
@@ -181,21 +186,67 @@ impl Volume {
     /// volume formatted with a different cluster size reports something else,
     /// and every record would then be read at the wrong offset.
     pub fn record_size(&self) -> io::Result<u32> {
-        // The volume handle keeps a file pointer, so asking twice without
-        // rewinding would read sector 1 the second time.
-        let mut boot = [0u8; 512];
-        let mut read = 0u32;
-        unsafe {
-            SetFilePointerEx(self.handle, 0, None, FILE_BEGIN)
-                .and_then(|()| ReadFile(self.handle, Some(&mut boot), Some(&mut read), None))
-        }
-        .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
-        crate::mft_record::record_size(&boot[..read as usize]).ok_or_else(|| {
+        self.geometry().map(|g| g.record_size)
+    }
+
+    /// Sector size, cluster size, record size, and where `$MFT` starts.
+    pub fn geometry(&self) -> io::Result<Geometry> {
+        let boot = self.boot_sector()?;
+        crate::mft_record::geometry(&boot).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: not an NTFS boot sector", self.letter),
             )
         })
+    }
+
+    fn boot_sector(&self) -> io::Result<Vec<u8>> {
+        // The volume handle keeps a file pointer, so asking twice without
+        // rewinding would read sector 1 the second time.
+        let mut boot = vec![0u8; 512];
+        let mut read = 0u32;
+        unsafe {
+            SetFilePointerEx(self.handle, 0, None, FILE_BEGIN)
+                .and_then(|()| ReadFile(self.handle, Some(&mut boot), Some(&mut read), None))
+        }
+        .map_err(os_error)?;
+        boot.truncate(read as usize);
+        Ok(boot)
+    }
+
+    /// Read bytes off the volume at an absolute byte offset.
+    ///
+    /// A volume handle is not a file handle: the cache manager works in
+    /// sectors, so both the offset and the length must be sector multiples and
+    /// anything else fails with `ERROR_INVALID_PARAMETER`. That is checked here
+    /// rather than discovered as a driver error, because an unaligned read of a
+    /// metadata structure is a bug in the caller and a confusing one to debug
+    /// from the other side.
+    pub fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        let cached = self.sector.get();
+        let sector = if cached == 0 {
+            let s = self.geometry()?.bytes_per_sector;
+            self.sector.set(s);
+            s as u64
+        } else {
+            cached as u64
+        };
+        if offset % sector != 0 || out.len() as u64 % sector != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "volume reads must be {sector}-byte aligned: offset {offset}, length {}",
+                    out.len()
+                ),
+            ));
+        }
+        let mut read = 0u32;
+        unsafe {
+            SetFilePointerEx(self.handle, offset as i64, None, FILE_BEGIN)
+                .and_then(|()| ReadFile(self.handle, Some(out), Some(&mut read), None))
+        }
+        .map_err(os_error)?;
+        Ok(read as usize)
     }
 
     /// The raw FILE record for one file reference number.
@@ -253,40 +304,6 @@ impl Volume {
             ));
         };
         Ok((start, len))
-    }
-
-    /// A handle to the `$MFT` file itself, for reading raw FILE records.
-    ///
-    /// This is a *file* handle, not the volume handle above, so ordinary
-    /// unaligned `Read`/`Seek` work and record `n` is simply at `n *
-    /// record_size`. Reading the same bytes off the volume handle would need
-    /// the MFT's own data runs, which means parsing `$MFT`'s record to find out
-    /// where `$MFT` is — a bootstrap problem with no upside here.
-    ///
-    /// `$MFT` has an ACL that denies everyone, because nothing is supposed to
-    /// read it as a file; opening it as an administrator still fails with
-    /// "Access is denied" until `SeBackupPrivilege` is turned on. See
-    /// `enable_backup_privilege`.
-    pub fn open_mft(&self) -> io::Result<File> {
-        // Best effort: if the privilege cannot be enabled the open below
-        // reports why, and the caller degrades to no size or timestamps.
-        let _ = enable_backup_privilege();
-
-        let path = HSTRING::from(format!(r"\\.\{}:\$MFT", self.letter));
-        let handle = unsafe {
-            CreateFileW(
-                &path,
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                // Bypasses the ACL check that `SeBackupPrivilege` is for.
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-        }
-        .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
-        Ok(unsafe { File::from_raw_handle(handle.0 as RawHandle) })
     }
 
     /// Enumerate the MFT.
@@ -402,65 +419,6 @@ pub fn list_volumes() -> Vec<char> {
 /// `true` when the device error is the normal end-of-enumeration marker.
 pub fn is_eof(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(c) if (c as u32) == (HRESULT_HANDLE_EOF & 0xFFFF))
-}
-
-/// Turn on `SeBackupPrivilege` for this process.
-///
-/// `$MFT` is a filesystem file whose ACL denies everyone, so opening it fails
-/// with `ERROR_ACCESS_DENIED` even for an administrator. The backup privilege
-/// is the documented way to bypass a file ACL, and an elevated administrator
-/// holds it — but disabled, which is why the failure looks like a permissions
-/// problem rather than a missing privilege.
-///
-/// Enabling it is process-wide and permanent for the token, so there is no
-/// matching "disable": the process is a short-lived indexer that already runs
-/// elevated, and narrowing the window would mean re-opening the token around
-/// every read.
-fn enable_backup_privilege() -> io::Result<()> {
-    use windows::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, LUID};
-    use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_BACKUP_NAME,
-        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = HANDLE::default();
-    unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
-        )
-    }
-    .map_err(os_error)?;
-
-    let mut luid = LUID::default();
-    let r = unsafe {
-        LookupPrivilegeValueW(PCWSTR::null(), SE_BACKUP_NAME, &mut luid).and_then(|()| {
-            let state = TOKEN_PRIVILEGES {
-                PrivilegeCount: 1,
-                Privileges: [LUID_AND_ATTRIBUTES {
-                    Luid: luid,
-                    Attributes: SE_PRIVILEGE_ENABLED,
-                }],
-            };
-            AdjustTokenPrivileges(token, false, Some(&state), 0, None, None)
-        })
-    };
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-
-    // `AdjustTokenPrivileges` reports success when the token does not hold the
-    // privilege at all; the error code is the only signal that nothing changed.
-    if r.is_ok() && unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_NOT_ALL_ASSIGNED
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "this process does not hold SeBackupPrivilege (run elevated)",
-        ));
-    }
-    r.map_err(os_error)
 }
 
 fn os_error(e: windows::core::Error) -> io::Error {

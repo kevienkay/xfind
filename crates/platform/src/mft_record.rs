@@ -121,9 +121,7 @@ pub fn parse(record: &mut [u8]) -> Option<FileMeta> {
     }
     let usa_off = u16::from_le_bytes([record[4], record[5]]) as usize;
     let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
-    if !apply_fixups(record, usa_off, usa_count) {
-        return None;
-    }
+    apply_fixups(record, usa_off, usa_count)?;
 
     let flags = u16::from_le_bytes([record[0x16], record[0x17]]);
     // An extension record's attributes describe the file whose base record
@@ -189,34 +187,62 @@ pub fn parse(record: &mut [u8]) -> Option<FileMeta> {
     Some(meta)
 }
 
+/// What the update sequence array said about a record's sectors.
+///
+/// There are two legitimate shapes for the same record and no flag anywhere
+/// that distinguishes them. A raw read off the volume — or of the `$MFT` file —
+/// gives the on-disk form, where every sector's last two bytes hold the same
+/// sequence number and the bytes they displaced live in the array. But NTFS
+/// keeps its records in cache *after* restoring those bytes, and hands that
+/// form out through `FSCTL_GET_NTFS_FILE_RECORD`: no trailer carries the
+/// sequence number, because the trailers are real data again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fixups {
+    /// On-disk form: the displaced bytes have been put back.
+    Restored,
+    /// Already restored by the filesystem. Nothing to do, and nothing wrong.
+    AlreadyApplied,
+}
+
 /// Restore the two bytes the kernel moved into the update sequence array.
 ///
-/// Returns `false` when a sector's trailer does not carry the expected number,
-/// which means the record was being written when it was read.
-fn apply_fixups(record: &mut [u8], usa_off: usize, usa_count: usize) -> bool {
+/// Returns `None` when the record is torn — some sectors carry the sequence
+/// number and others do not, which is what a half-written record looks like
+/// when it is read mid-update.
+fn apply_fixups(record: &mut [u8], usa_off: usize, usa_count: usize) -> Option<Fixups> {
     // One entry is the number itself, so a record must have at least two.
     if usa_count < 2 {
-        return false;
+        return None;
     }
     let sectors = usa_count - 1;
     if record.len() % sectors != 0 {
-        return false;
+        return None;
     }
     let sector_size = record.len() / sectors;
     if sector_size < 2 || usa_off + usa_count * 2 > record.len() {
-        return false;
+        return None;
     }
     let usn = [record[usa_off], record[usa_off + 1]];
+    let matching = (1..usa_count)
+        .filter(|&i| {
+            let trailer = i * sector_size - 2;
+            record[trailer..trailer + 2] == usn
+        })
+        .count();
+
+    if matching == 0 {
+        return Some(Fixups::AlreadyApplied);
+    }
+    if matching != sectors {
+        return None;
+    }
     for i in 1..usa_count {
         let trailer = i * sector_size - 2;
-        if record[trailer..trailer + 2] != usn {
-            return false;
-        }
         let saved = usa_off + i * 2;
         record[trailer] = record[saved];
         record[trailer + 1] = record[saved + 1];
     }
-    true
+    Some(Fixups::Restored)
 }
 
 /// A one-line dump of a record's header, for when `parse` says no.
@@ -291,29 +317,167 @@ fn filetime(raw: &[u8]) -> i64 {
     (ft - FILETIME_UNIX_EPOCH) / TICKS_PER_SECOND
 }
 
+/// Where a volume keeps its metadata, from its boot sector.
+///
+/// `$MFT` is a file, and its first record is always at `mft_lcn` — that is the
+/// one fixed point in the whole scheme. Every other record has to be reached by
+/// following that file's data runs, because the table is not contiguous on any
+/// volume that has been used for a while.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub bytes_per_sector: u32,
+    pub sectors_per_cluster: u32,
+    pub record_size: u32,
+    /// Cluster holding record 0 of `$MFT`.
+    pub mft_lcn: u64,
+}
+
+impl Geometry {
+    pub fn cluster_size(&self) -> u64 {
+        self.bytes_per_sector as u64 * self.sectors_per_cluster as u64
+    }
+}
+
+/// One extent of a file: `clusters` clusters starting at `lcn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    pub lcn: u64,
+    pub clusters: u64,
+}
+
+/// Decode a mapping-pairs runlist — where a non-resident attribute's bytes are.
+///
+/// Each entry is a header byte, then the run length, then the run's offset from
+/// the *previous* run. Both are variable width, given by the header's two
+/// nibbles, and the offset is signed because a file can go backwards on the
+/// disk. A zero header ends the list.
+///
+/// The sign extension is the part that is easy to skip and impossible to notice
+/// until a file has three or more runs: without it every run after a backwards
+/// jump lands terabytes away.
+pub fn decode_runs(runlist: &[u8]) -> Option<Vec<Run>> {
+    let mut runs = Vec::new();
+    let mut lcn: i64 = 0;
+    let mut i = 0;
+    while i < runlist.len() {
+        let head = runlist[i];
+        if head == 0 {
+            return Some(runs);
+        }
+        i += 1;
+        let len_bytes = (head & 0x0F) as usize;
+        let off_bytes = (head >> 4) as usize;
+        // A run with no offset field is a hole. `$MFT` has none: the table is
+        // allocated, and treating a hole as "same LCN as before" would read the
+        // previous run twice and number the records wrong.
+        if len_bytes == 0 || len_bytes > 8 || off_bytes == 0 || off_bytes > 8 {
+            return None;
+        }
+        if i + len_bytes + off_bytes > runlist.len() {
+            return None;
+        }
+        let mut clusters = 0u64;
+        for k in 0..len_bytes {
+            clusters |= (runlist[i + k] as u64) << (8 * k);
+        }
+        i += len_bytes;
+        let mut delta = 0i64;
+        for k in 0..off_bytes {
+            delta |= (runlist[i + k] as i64) << (8 * k);
+        }
+        if off_bytes < 8 {
+            let shift = 64 - off_bytes * 8;
+            delta = (delta << shift) >> shift;
+        }
+        i += off_bytes;
+        lcn = lcn.checked_add(delta)?;
+        if clusters == 0 || lcn < 0 {
+            return None;
+        }
+        runs.push(Run {
+            lcn: lcn as u64,
+            clusters,
+        });
+    }
+    Some(runs)
+}
+
+/// The mapping pairs of a record's unnamed `$DATA` attribute.
+///
+/// Only `$MFT` needs this, and only once: record 0 says where the rest of the
+/// table is, which is the bootstrap that makes a raw read of the volume
+/// possible at all.
+pub fn data_runs(record: &mut [u8]) -> Option<Vec<u8>> {
+    if record.len() < 0x30 || record[0..4] != MAGIC {
+        return None;
+    }
+    let usa_off = u16::from_le_bytes([record[4], record[5]]) as usize;
+    let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
+    apply_fixups(record, usa_off, usa_count)?;
+
+    let used = u32::from_le_bytes(record[0x18..0x1C].try_into().ok()?) as usize;
+    let end = used.min(record.len());
+    let mut off = u16::from_le_bytes([record[0x14], record[0x15]]) as usize;
+    while off + 8 <= end {
+        let ty = u32::from_le_bytes(record[off..off + 4].try_into().ok()?);
+        if ty == ATTR_END {
+            break;
+        }
+        let len = u32::from_le_bytes(record[off + 4..off + 8].try_into().ok()?) as usize;
+        if len < 16 || off + len > end {
+            break;
+        }
+        let attr = &record[off..off + len];
+        // Alternate data streams are named; the file's own bytes are the
+        // unnamed one.
+        if ty == ATTR_DATA && attr[0x08] != 0 && attr[0x09] == 0 && attr.len() >= 0x28 {
+            let at = u16::from_le_bytes([attr[0x20], attr[0x21]]) as usize;
+            if at < 0x28 || at > attr.len() {
+                return None;
+            }
+            return Some(attr[at..].to_vec());
+        }
+        off += len;
+    }
+    None
+}
+
 /// Bytes per FILE record, from the volume boot sector.
 ///
 /// `ClustersPerFileRecordSegment` is a signed byte: positive is a cluster count,
 /// negative is a power of two. Almost every NTFS volume uses `-10`, i.e. 1024
 /// bytes, but a parser that assumes 1024 reads every record at the wrong offset
 /// on the volumes that do not.
-pub fn record_size(boot_sector: &[u8]) -> Option<u32> {
+pub fn geometry(boot_sector: &[u8]) -> Option<Geometry> {
     if boot_sector.len() < 0x48 || &boot_sector[3..11] != b"NTFS    " {
         return None;
     }
     let bytes_per_sector = u16::from_le_bytes([boot_sector[0x0B], boot_sector[0x0C]]) as u32;
+    let sectors_per_cluster = boot_sector[0x0D] as u32;
     let per_record = boot_sector[0x40] as i8;
-    if bytes_per_sector == 0 {
+    if bytes_per_sector == 0 || sectors_per_cluster == 0 {
         return None;
     }
-    let size = if per_record > 0 {
+    let record_size = if per_record > 0 {
         bytes_per_sector * per_record as u32
     } else {
         // -n means 2^n bytes, independent of the sector size.
         1u32.checked_shl(per_record.unsigned_abs() as u32)?
     };
     // A record smaller than the header cannot hold anything.
-    (0x30..=64 * 1024).contains(&size).then_some(size)
+    if !(0x30..=64 * 1024).contains(&record_size) {
+        return None;
+    }
+    Some(Geometry {
+        bytes_per_sector,
+        sectors_per_cluster,
+        record_size,
+        mft_lcn: u64::from_le_bytes(boot_sector[0x30..0x38].try_into().ok()?),
+    })
+}
+
+pub fn record_size(boot_sector: &[u8]) -> Option<u32> {
+    geometry(boot_sector).map(|g| g.record_size)
 }
 
 #[cfg(test)]
@@ -517,7 +681,10 @@ mod tests {
         r[USA_OFF + 3] = 0x12;
         r[SECTOR - 2] = 0xAA;
         r[SECTOR - 1] = 0xBB;
-        assert!(apply_fixups(&mut r, USA_OFF, 3));
+        assert_eq!(
+            apply_fixups(&mut r, USA_OFF, 3),
+            Some(Fixups::Restored)
+        );
         assert_eq!(&r[SECTOR - 2..SECTOR], &[0x34, 0x12]);
     }
 
@@ -606,6 +773,7 @@ mod tests {
         let mut boot = vec![0u8; 512];
         boot[3..11].copy_from_slice(b"NTFS    ");
         boot[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        boot[0x0D] = 8;
         // -10: 2^10 = 1024 bytes, the usual case.
         boot[0x40] = (-10i8) as u8;
         assert_eq!(record_size(&boot), Some(1024));
@@ -615,5 +783,171 @@ mod tests {
         // Not NTFS.
         boot[3..11].copy_from_slice(b"MSDOS5.0");
         assert_eq!(record_size(&boot), None);
+    }
+
+    #[test]
+    fn the_geometry_names_where_the_table_starts() {
+        let mut boot = vec![0u8; 512];
+        boot[3..11].copy_from_slice(b"NTFS    ");
+        boot[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        boot[0x0D] = 8; // 8 sectors of 512 = a 4 KB cluster
+        boot[0x30..0x38].copy_from_slice(&0x0000_0000_000C_0000u64.to_le_bytes());
+        boot[0x40] = (-10i8) as u8;
+
+        let g = geometry(&boot).expect("geometry");
+        assert_eq!(g.record_size, 1024);
+        assert_eq!(g.cluster_size(), 4096);
+        assert_eq!(g.mft_lcn, 0xC0000);
+    }
+
+    /// Zero sectors per cluster would make the cluster size zero and every
+    /// offset derived from it zero as well.
+    #[test]
+    fn a_boot_sector_without_clusters_is_refused() {
+        let mut boot = vec![0u8; 512];
+        boot[3..11].copy_from_slice(b"NTFS    ");
+        boot[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        boot[0x40] = (-10i8) as u8;
+        assert_eq!(geometry(&boot), None);
+    }
+
+    /// One run. The header's low nibble is the width of the length field and
+    /// the high nibble the width of the offset, so `0x11` is one byte each.
+    #[test]
+    fn one_run_decodes_to_its_cluster_count_and_position() {
+        let runs = decode_runs(&[0x11, 0x18, 0x03, 0x00]).expect("runs");
+        assert_eq!(
+            runs,
+            vec![Run {
+                lcn: 3,
+                clusters: 0x18
+            }]
+        );
+    }
+
+    /// The offset of every run after the first is relative to the one before
+    /// it, and signed. A runlist that only ever went forwards would not need
+    /// the sign extension; a real one does, and getting it wrong puts the run
+    /// petabytes away instead of a few clusters back.
+    #[test]
+    fn later_runs_are_relative_to_the_previous_one_and_can_go_backwards() {
+        // 24 clusters at 3, then 8 clusters at 3 + 40, then 4 clusters at
+        // 43 - 11 = 32.
+        let runs = decode_runs(&[0x11, 0x18, 0x03, 0x11, 0x08, 0x28, 0x11, 0x04, 0xF5, 0x00])
+            .expect("runs");
+        assert_eq!(
+            runs,
+            vec![
+                Run {
+                    lcn: 3,
+                    clusters: 0x18
+                },
+                Run {
+                    lcn: 43,
+                    clusters: 8
+                },
+                Run {
+                    lcn: 32,
+                    clusters: 4
+                },
+            ]
+        );
+    }
+
+    /// A two-byte length, which is how the larger runs of a big table are
+    /// written.
+    #[test]
+    fn a_two_byte_run_length_is_read_low_byte_first() {
+        let runs = decode_runs(&[0x12, 0x00, 0x02, 0x05, 0x00]).expect("runs");
+        assert_eq!(
+            runs,
+            vec![Run {
+                lcn: 5,
+                clusters: 0x200
+            }]
+        );
+    }
+
+    /// A hole has no offset field. `$MFT` never has one, and reading it as
+    /// "the same place as last time" would number the records wrong.
+    #[test]
+    fn a_sparse_run_is_refused_rather_than_read_twice() {
+        assert_eq!(decode_runs(&[0x01, 0x10, 0x00]), None);
+    }
+
+    /// Truncated input must not panic and must not invent a run.
+    #[test]
+    fn a_truncated_runlist_is_refused() {
+        assert_eq!(decode_runs(&[0x21, 0x18]), None);
+        assert_eq!(decode_runs(&[0x00]), Some(Vec::new()));
+    }
+
+    /// The form NTFS hands out through `FSCTL_GET_NTFS_FILE_RECORD` has the
+    /// sector trailers already restored, so no trailer carries the sequence
+    /// number. That is a whole, healthy record — the first version of this
+    /// parser refused every record a real volume produced because it only knew
+    /// the on-disk form.
+    #[test]
+    fn a_record_the_filesystem_already_fixed_up_is_still_a_record() {
+        let attrs = [
+            resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+            non_resident(ATTR_DATA, 300_000, ""),
+        ];
+        let mut raw = build(FLAG_IN_USE, 0, &attrs);
+        let want = parse(&mut raw).expect("on-disk form");
+
+        // Restore the trailers without removing the sequence number: exactly
+        // what the cache holds.
+        let mut cached = build(FLAG_IN_USE, 0, &attrs);
+        for i in 1..3usize {
+            let t = i * SECTOR - 2;
+            cached[t] = cached[USA_OFF + i * 2];
+            cached[t + 1] = cached[USA_OFF + i * 2 + 1];
+        }
+        let got = parse(&mut cached).expect("cached form");
+
+        assert_eq!(got.size, want.size);
+        assert_eq!(got.mtime, want.mtime);
+        assert_eq!(got.ctime, want.ctime);
+        assert!(got.in_use);
+    }
+
+    /// Record 0 of `$MFT` says where the rest of `$MFT` is. Without that, a
+    /// raw read of the volume can reach exactly one record.
+    #[test]
+    fn the_data_runs_of_a_record_come_back_as_a_runlist() {
+        let mut attr = non_resident(ATTR_DATA, 4 << 20, "");
+        // Room for the mapping pairs, and a header that points at them the way
+        // a real record does. `non_resident` builds a header with no runlist
+        // because a size is all the parser needs from it.
+        attr.resize(0x48, 0);
+        attr[4..8].copy_from_slice(&0x48u32.to_le_bytes());
+        attr[0x20..0x22].copy_from_slice(&0x40u16.to_le_bytes());
+        attr[0x40..0x44].copy_from_slice(&[0x11, 0x18, 0x03, 0x00]);
+        let mut r = build(FLAG_IN_USE, 0, &[attr]);
+
+        let runlist = data_runs(&mut r).expect("runlist");
+        // The runlist runs to the end of the attribute, padding included;
+        // the zero terminator is what ends it.
+        assert_eq!(&runlist[..4], &[0x11, 0x18, 0x03, 0x00]);
+        assert_eq!(
+            decode_runs(&runlist).expect("runs"),
+            vec![Run {
+                lcn: 3,
+                clusters: 0x18
+            }]
+        );
+    }
+
+    /// A file small enough to be resident has no runlist, and asking for one
+    /// must say so rather than return an empty list that reads as "no bytes".
+    #[test]
+    fn a_resident_data_attribute_has_no_runs() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[resident(ATTR_DATA, &[0u8; 64])],
+        );
+        assert_eq!(data_runs(&mut r), None);
     }
 }
