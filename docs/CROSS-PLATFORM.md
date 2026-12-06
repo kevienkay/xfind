@@ -13,7 +13,7 @@
 | 查询延迟 | 见 §3 | 见 §3 | 见 §3 |
 | size / mtime 两列 | 有 | 有 | **没有**，见 §4.1 |
 | 变更流 | FSEvents | inotify | USN journal |
-| 守护进程 | ✅ unix socket | ✅ unix socket | ❌ 无 named pipe，退化成一次性加载 |
+| 守护进程 | ✅ unix socket | ✅ unix socket | ✅ named pipe（见 §3.1） |
 
 **内存是平台无关的，延迟不是。** 同一份合成语料（§3）在 Linux 和 Windows 上都是 19.5 MB、52.3 B/节点、18.3 MB 快照 —— 逐字节相同，因为结构体和 `Vec` 布局跟平台无关。但同一份语料上 `chrome` 是 190 µs / 392 µs / 513 µs，**差 2.7 倍**。
 
@@ -106,16 +106,18 @@ bytes ≈ nodes × 55.3          (46 列 + 5.3 frn map + 4 by_name_ids)
 - **排序取决于哪一项成本占主导。** 空查询（`zzzz-no-such-file`，零候选，纯调度开销）**Linux 最快**（60 ns），macOS 反而 83 ns，Windows 200 ns。大查询反过来：M 系列远远领先。所以「哪个平台快」没有统一答案 —— 前者是调用/分配开销，后者是内存带宽。
 - **Linux 与 Windows 那 1.3× 更像 OS 而不是硬件。** 两个 runner 是同一类云 VM，vCPU 代际接近；而 M 系列那 2.7× 里硬件占大头，用这组数据分不开硬件和系统。**这组数字能证明「不一致」，不能证明「差在哪」。**
 
-### 3.1 这仍然不是用户感受到的延迟
+### 3.1 用户感受到的延迟：守护进程是那个台阶
 
-上面全是**内核**延迟：一次查询打在已经加载好的内存快照上。用户感受到的是产品延迟，而它有一个平台相关的巨大台阶：
+上面全是**内核**延迟：一次查询打在已经加载好的内存快照上。用户感受到的是产品延迟，而它有一个远大于 2.7 倍的台阶 —— 有没有常驻进程：
 
-| | macOS / Linux | Windows |
+| | 有守护进程 | 没有守护进程 |
 |---|---|---|
-| 有守护进程 | 60 µs（IPC + 内核） | —— |
-| 没有守护进程 | 一次性加载 ~200 ms + 内核 | **每次搜索都走这条** |
+| macOS / Linux | 60 µs（IPC + 内核） | 一次性加载 + 内核 |
+| Windows | 管道往返 + 内核 | 一次性加载 197–300 ms + 内核 |
 
-Windows 没有 named pipe，`serve` 返回 `Unsupported`，所以每一次搜索都要重新读一遍 242 MB 快照（实测 197–300 ms）。**这是 3000 倍，不是 2.7 倍**，而且它是纯平台的。真正决定 Windows 上快不快的，是先补 named pipe，不是省那几个 µs。
+这个台阶在三个平台上是同一件事，之前只有 Windows 掉下去：没有 named pipe，`serve` 返回 `Unsupported`，于是**每一次搜索都要重读 242 MB 快照**。现在 Windows 也有守护进程了（`crates/app/src/ipc.rs` 的 `transport`），CI 的 `Daemon serves the warm index` 步骤在 `windows-latest` 上真跑：请求走管道回来、运行中新建的文件不用重建索引就能搜到、杀掉守护进程后静默回落到本地加载。
+
+**管道往返的具体耗时没有单独测。** 它和 unix socket 属于同一量级（一次 `WriteFile` + 一次 `ReadFile`，无网络栈），但这句是推断不是测量 —— 要测就得在 CI 里给客户端加计时，那是下一步的事。
 
 ### 3.2 还有一层：语料本身
 
@@ -151,16 +153,19 @@ Linux 文件名是 `&[u8]`，不是 UTF-8。`walk.rs` 用 `to_string_lossy()`，
 
 这条现在有测试钉住了（`a_non_utf8_name_is_indexed_lossily_instead_of_dropped`，只在 Linux 跑）——因为「静默丢弃」和「文件不存在」在结果里长得一模一样。
 
-### 4.4 Windows 没有守护进程
+### 4.4 Windows 的命名管道（已补）
 
-named pipes 没实现，`serve` 返回 `Unsupported`，CLI 退化成一次性加载（每次查询重新读 242 MB 快照，~200 ms）。这是**已知缺口**，不是 bug。
+`serve` 原来在 Windows 上返回 `Unsupported`，CLI 退化成一次性加载（每次查询重读 242 MB 快照，~200 ms）。现在有了 `transport` 的 Windows 实现，三处和 unix socket 的结构性差异各自处理了：管道名没有 `AddrInUse`（用命名互斥量做单实例）、`ConnectNamedPipe` 把「已经连上」报成错误码 `ERROR_PIPE_CONNECTED`（那是成功）、每次 `accept` 建新实例而不是复用（复用要 `DisconnectNamedPipe`，会和正在写的客户端竞争）。
 
-但这里原本有个真 bug：`ClientError` 只把 `NotFound/ConnectionRefused/...` 当作「没有守护进程」，`Unsupported` 落到了 `Io` 分支，于是 Windows 上**每一次搜索都会先打一行 `note: daemon unusable`**，然后正确地给出结果。现在 `Unsupported` 归入「没有守护进程」，静默回退，和 unix 一致；`serve` 自己仍然大声报错。
+留了一个诚实的缺口：两次 `accept` 之间管道名会短暂消失，落在这个窗口里的客户端会被告知「没有这个管道」。补它需要每个实例一个等待线程 —— 两个实例一个等待者反而更糟（客户端可能挑到没人等的那个，然后一直挂着）。所以改成客户端在这个窗口里重试 10 ms。
+
+这里原本还有个真 bug：`ClientError` 只把 `NotFound/ConnectionRefused/...` 当作「没有守护进程」，`Unsupported` 落到了 `Io` 分支，于是 Windows 上**每一次搜索都会先打一行 `note: daemon unusable`**，然后正确地给出结果。现在 `Unsupported` 只留给既没有 unix socket 也没有管道的目标。
 
 ## 5. 还没做的
 
 - **加载峰值 2.2×。** mmap 或流式解析，峰值降到 ~1.1×。这是内存上最后一块大的，且平台无关。
 - **Windows 的 size/mtime。** 解析 `$STANDARD_INFORMATION`，否则那两个查询面在 Windows 上是空的。
 - **macOS 的 NFC/NFD。** 建索引时归一化到 NFC（或查询时试两种形态），代价是名字 arena 会变。
+- **管道往返的耗时。** 功能性已经由 CI 证明（§3.1），延迟还没测。
 - **Linux 和 Windows 的枚举实测。** 需要机器。CI 现在能测查询内核（§3），测不了枚举吞吐 —— 那取决于磁盘。
 - **真实语料上的跨平台查询。** §3.2 的第三层。合成语料把平台隔离出来了，代价是把语料形状也一起隔离掉了。

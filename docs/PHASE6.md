@@ -89,11 +89,11 @@ IPC 往返（519,518 节点，同机，200 次取分位）：
 
 CLI 端到端（含进程启动）3.14 ms。这 3 ms 是动态链接和参数解析，UI 不会付：它开着连接。
 
-单实例、stale socket、空闲退出、增量可见（1 秒内）、daemon 消失后回落 —— 五项都在 CI 里跑（Windows 除外，见 §8）。
+单实例、stale socket、空闲退出、增量可见（1 秒内）、daemon 消失后回落 —— 五项都在 CI 里跑，**三个平台都跑**（Windows 那次的传输是命名管道，见 §8）。
 
 ## 8. 未做
 
-- **Windows named pipe**。需要 `Win32_System_Pipes`。现在 `serve` 在 Windows 上返回 `Unsupported`，`search` 回落到本地加载 —— 正确，只是不 fast。CI 的 daemon 步骤用 `if: runner.os != 'Windows'` 跳过，而不是假装它通过了。
+- ~~**Windows named pipe**~~。已做（`crates/app/src/ipc.rs` 的 `transport`）。管道名没有 `AddrInUse`，用命名互斥量补；`ConnectNamedPipe` 把「已连上」报成 `ERROR_PIPE_CONNECTED`；每次 `accept` 建新实例。CI 的 daemon 步骤现在在 `windows-latest` 上也跑。
 - **多卷共用一个 daemon**。现在一个 volume 目录一个 socket。跨卷搜索（`/` 和 `/Volumes/Data`）需要 daemon 聚合多个 `LiveIndex`，属于 UI 阶段的事。
 - **请求取消**。UI 快速输入时，前一个查询不会被取消，只是结果被丢弃。3.8 ms 的最坏情况不值得为它加复杂度。
 - **权限**。socket 是 0600，同机其他用户连不上。但没有 token 校验 —— 如果将来允许网络 socket，这一点必须重做。
