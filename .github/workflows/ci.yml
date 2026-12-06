@@ -326,6 +326,39 @@ jobs:
           ./"$BIN" verify --db "$DB" > "$OUT" 2>&1
           grep -q "^ok" "$OUT" || { cat "$OUT"; exit 1; }
 
+      # The same corpus on every runner, so the numbers answer one question:
+      # does the same code do the same work in the same time on a different OS?
+      #
+      # The corpus is a generated *snapshot*, not a generated directory tree.
+      # Creating 200k files took 100 s on an APFS disk and would take longer on
+      # NTFS, which is both a slow job and a worse experiment — the fixture would
+      # be measuring three filesystems, not three platforms. Writing the index
+      # directly makes the input byte-identical and the step take about a second.
+      #
+      # What this isolates is CPU, allocator, and the code the compiler emitted
+      # for this target. What it cannot answer is "how fast is a search on a real
+      # Windows disk", because real corpora differ — WinSxS names against a macOS
+      # home directory change candidate counts far more than codegen does. That
+      # question needs the machine, and `docs/CROSS-PLATFORM.md` says so.
+      #
+      # `min` is the column to read: a shared CI runner is noisy in the median
+      # and fairly stable at the floor.
+      - name: Bench the same corpus on this platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/fastfind"
+          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+
+          DB="$RUNNER_TEMP/ff-perf"
+          rm -rf "$DB"
+
+          cargo run --release --quiet -p fastfind-app --example synth -- "$DB" 200000
+          echo
+          ./"$BIN" stats --db "$DB"
+          echo
+          ./"$BIN" bench --db "$DB" -n 300
+
   macos:
     name: ci / macos-latest
     runs-on: macos-latest
