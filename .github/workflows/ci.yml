@@ -176,14 +176,14 @@ jobs:
           if grep -q "notes.txt" "$OUT"; then cat "$OUT"; echo "offset ignored"; exit 1; fi
 
       # The daemon is the difference between a 17 ms load and a 60 us search.
-      # Skipped on Windows: named pipes are not implemented yet, and the
-      # fallback path is what the other steps already exercise.
+      # Runs on Windows too: the transport there is a named pipe, and this step
+      # is the only place the real binary is asked to serve over one.
       - name: Daemon serves the warm index
-        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           BIN="target/release/fastfind"
+          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
           FIX="$RUNNER_TEMP/ff-serve"
           DB="$RUNNER_TEMP/ff-serve-db"
           OUT="$RUNNER_TEMP/serve.txt"

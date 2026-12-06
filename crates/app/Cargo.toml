@@ -14,3 +14,17 @@ serde_json = { workspace = true }
 # boundary; the UI awaits the receiving end from a GPUI task. Already in the
 # dependency graph via `apps/ui`, so this adds no build units.
 async-channel = "2"
+
+# Named pipes, so the daemon has a transport on Windows. This is the same crate
+# and the same feature set `fastfind-platform` already pulls in, plus
+# `Win32_System_Pipes` — no new build units for the workspace, and the transport
+# stays next to the protocol it carries rather than in the enumeration layer.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

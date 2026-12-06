@@ -512,12 +512,16 @@ fn is_not_running(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         e.kind(),
-        // `Unsupported` is the Windows transport saying "this build has no named
-        // pipes" (see `unsupported` below). That is a fact about the build, not
-        // a condition to report: every search on Windows would otherwise print
-        // "daemon unusable" before answering correctly from disk. `serve` still
-        // returns the error, so the one command that actually needs a transport
-        // is the one that says so.
+        // A missing endpoint is the normal "no daemon" answer on both platforms:
+        // `ENOENT` for a unix socket, `ERROR_FILE_NOT_FOUND` for a named pipe
+        // (see `transport::connect`). The rest cover a daemon that died between
+        // the connect and the first read.
+        //
+        // `Unsupported` is in the list for targets that have neither transport.
+        // It is a fact about the build, not a condition to report: every search
+        // would otherwise print "daemon unusable" before answering correctly
+        // from disk. `serve` still returns the error, so the one command that
+        // actually needs a transport is the one that says so.
         NotFound
             | ConnectionRefused
             | ConnectionReset
@@ -528,68 +532,300 @@ fn is_not_running(e: &std::io::Error) -> bool {
 }
 
 // ------------------------------------------------------------- transport ---
+//
+// Four calls — `bind`, `accept`, `connect`, `unlink` — over a byte stream. The
+// protocol above does not know which one it is sitting on; the only thing that
+// leaks through is the endpoint name, and that is decided by `endpoint()`.
 
 #[cfg(unix)]
-pub type Stream = std::os::unix::net::UnixStream;
+mod transport {
+    use std::path::Path;
 
-#[cfg(unix)]
-fn bind(ep: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    // Stale socket from a crashed daemon: the probe above already proved nobody
-    // is listening, so removing it cannot steal a live endpoint.
-    let _ = std::fs::remove_file(ep);
-    let l = std::os::unix::net::UnixListener::bind(ep)?;
-    // 0600: a socket in /tmp is otherwise connectable by any local user, and a
-    // search daemon reveals filenames.
-    std::fs::set_permissions(ep, std::fs::Permissions::from_mode(0o600))?;
-    Ok(l)
+    pub type Stream = std::os::unix::net::UnixStream;
+    pub type Listener = std::os::unix::net::UnixListener;
+
+    pub fn bind(ep: &Path) -> std::io::Result<Listener> {
+        use std::os::unix::fs::PermissionsExt;
+        // Stale socket from a crashed daemon: the probe above already proved
+        // nobody is listening, so removing it cannot steal a live endpoint.
+        let _ = std::fs::remove_file(ep);
+        let l = Listener::bind(ep)?;
+        // 0600: a socket in /tmp is otherwise connectable by any local user, and
+        // a search daemon reveals filenames.
+        std::fs::set_permissions(ep, std::fs::Permissions::from_mode(0o600))?;
+        Ok(l)
+    }
+
+    pub fn connect(ep: &Path) -> std::io::Result<Stream> {
+        Stream::connect(ep)
+    }
+
+    pub fn accept(l: &Listener) -> std::io::Result<Stream> {
+        l.accept().map(|(s, _)| s)
+    }
+
+    pub fn unlink(ep: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(ep)
+    }
 }
 
-#[cfg(unix)]
-fn connect(ep: &Path) -> std::io::Result<Stream> {
-    std::os::unix::net::UnixStream::connect(ep)
+#[cfg(windows)]
+mod transport {
+    //! Named pipes.
+    //!
+    //! Three things differ from a Unix socket, and each one had to be
+    //! reconstructed rather than translated:
+    //!
+    //! * **There is no file.** A pipe is a name in `\\.\pipe\`, so `unlink` has
+    //!   nothing to remove and `bind` has no `AddrInUse` to fail with. Without a
+    //!   replacement, a second `fastfind serve` would quietly create a *second
+    //!   instance of the same pipe* — the kernel allows 255 — and clients would
+    //!   reach whichever one won the race. A named mutex is that replacement:
+    //!   it is per logon session, which is exactly the scope of one daemon per
+    //!   user.
+    //! * **Instances, not connections.** A server is a stack of pipe instances;
+    //!   `accept` creates one and waits on it. So `accept` takes `&self`, and
+    //!   closing a connection is just dropping the handle.
+    //! * **The DACL is the creating token's**, which grants that user (and
+    //!   administrators) and not other interactive users. That is the equivalent
+    //!   of the `0600` the Unix side sets by hand; `PIPE_REJECT_REMOTE_CLIENTS`
+    //!   closes the SMB path on top of it.
+    //!
+    //! Everything here is byte mode. Message mode would preserve write
+    //! boundaries, and the protocol does not want them: it is line-delimited on
+    //! purpose, and a reader that trusts message boundaries would break on any
+    //! transport that does not have them.
+
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use windows::core::{Error as WinError, HSTRING};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX,
+    };
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    pub type Stream = File;
+
+    /// How long `connect` keeps waiting for a free instance before giving up.
+    ///
+    /// A busy daemon is a live daemon; reporting it as dead would send the
+    /// caller off to load a 242 MB snapshot, which is the exact cost this whole
+    /// module exists to avoid.
+    const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+    const BUF: u32 = 64 * 1024;
+
+    pub struct Listener {
+        name: HSTRING,
+        /// Held for the life of the daemon. This is the single-instance lock.
+        guard: HANDLE,
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            // Closing it releases the lock, so the next `serve` on the same
+            // index can start. Leaking it would make a crashed-then-restarted
+            // daemon work but a *cleanly exited* one impossible to restart
+            // inside the same process — which is every test.
+            unsafe {
+                let _ = CloseHandle(self.guard);
+            }
+        }
+    }
+
+    pub fn bind(ep: &Path) -> io::Result<Listener> {
+        let name = HSTRING::from(ep.as_os_str().to_string_lossy().as_ref());
+        if !ep.as_os_str().to_string_lossy().starts_with(r"\\.\pipe\") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a pipe name: {}", ep.display()),
+            ));
+        }
+        let tag = ep
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mutex = HSTRING::from(format!(r"Local\fastfind-serve-{tag}"));
+        // `CreateMutexW` succeeds whether or not the mutex already existed; the
+        // error code is the only signal that someone else got here first, and
+        // windows-rs reads it without clearing it.
+        let guard = unsafe { CreateMutexW(None, false, &mutex) }.map_err(os_error)?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(guard);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "a daemon is already serving this index",
+            ));
+        }
+        Ok(Listener { name, guard })
+    }
+
+    /// Wait for one client and hand back a stream for it.
+    ///
+    /// Each call creates a fresh instance. Reusing one would need a
+    /// `DisconnectNamedPipe` between clients, and a disconnect races with a
+    /// client that is already writing; a new instance has no such window.
+    ///
+    /// There is one honest gap: between this call returning and the next
+    /// instance being published, the name does not exist, so a client arriving
+    /// in that window is told "no such pipe". Closing it properly means a
+    /// waiter thread per instance — the only way to guarantee every published
+    /// instance has someone blocked on it. Two instances and one waiter is
+    /// worse than none: a client that picks the instance nobody is waiting on
+    /// hangs until the next client arrives. So the gap stays, and `connect`
+    /// retries through it instead.
+    pub fn accept(l: &Listener) -> io::Result<Stream> {
+        loop {
+            let h = unsafe {
+                CreateNamedPipeW(
+                    &l.name,
+                    PIPE_ACCESS_DUPLEX,
+                    pipe_mode(),
+                    PIPE_UNLIMITED_INSTANCES,
+                    BUF,
+                    BUF,
+                    0,
+                    None,
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            match unsafe { ConnectNamedPipe(h, None) } {
+                Ok(()) => return Ok(to_stream(h)),
+                // A client connected between the create and this call. Windows
+                // reports the good case as an error; treating it as a failure
+                // would drop a connection that is already established.
+                Err(e) if win32(&e) == ERROR_PIPE_CONNECTED.0 => return Ok(to_stream(h)),
+                // The previous client hung up before this instance was ready.
+                // That instance is dead, so try another rather than tear down
+                // the accept loop over it.
+                Err(e) if win32(&e) == ERROR_NO_DATA.0 => unsafe {
+                    let _ = CloseHandle(h);
+                },
+                Err(e) => {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                    return Err(os_error(e));
+                }
+            }
+        }
+    }
+
+    pub fn connect(ep: &Path) -> io::Result<Stream> {
+        let name = HSTRING::from(ep.as_os_str().to_string_lossy().as_ref());
+        let deadline = Instant::now() + BUSY_TIMEOUT;
+        // A live server is only in the namespace while an instance is waiting,
+        // and there is a gap of one `thread::spawn` between accepting a client
+        // and publishing the next instance. Without this retry a client that
+        // lands in that gap is told "no daemon" and pays a full snapshot load —
+        // the exact cost this module exists to avoid. Ten milliseconds is two
+        // orders of magnitude more than the gap and small next to the 200 ms
+        // fallback it protects.
+        let absent_until = Instant::now() + Duration::from_millis(10);
+        loop {
+            match unsafe {
+                CreateFileW(
+                    &name,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    None,
+                )
+            } {
+                Ok(h) => return Ok(to_stream(h)),
+                // Every instance is in use. `WaitNamedPipeW` blocks until one
+                // frees up; without it a busy daemon looks like a dead one.
+                Err(e) if win32(&e) == ERROR_PIPE_BUSY.0 && Instant::now() < deadline => unsafe {
+                    let _ = WaitNamedPipeW(&name, 250);
+                },
+                Err(e) if win32(&e) == ERROR_FILE_NOT_FOUND.0 && Instant::now() < absent_until => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(os_error(e)),
+            }
+        }
+    }
+
+    pub fn unlink(_ep: &Path) -> io::Result<()> {
+        // A pipe is a kernel object, not a file. It disappears when the last
+        // handle closes, which `Listener::drop` has already arranged.
+        Ok(())
+    }
+
+    fn pipe_mode() -> NAMED_PIPE_MODE {
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
+    }
+
+    fn to_stream(h: HANDLE) -> Stream {
+        // Ownership moves to the `File`: it closes the handle on drop, and
+        // `File::try_clone` duplicates it for the writer half.
+        unsafe { File::from_raw_handle(h.0 as RawHandle) }
+    }
+
+    /// The Win32 code inside a `windows` error, without the `HRESULT` dressing.
+    fn win32(e: &WinError) -> u32 {
+        (e.code().0 & 0xFFFF) as u32
+    }
+
+    /// Keep the error kind, so `is_not_running` can recognise `ERROR_FILE_NOT_FOUND`
+    /// as "no daemon" instead of "something went wrong".
+    fn os_error(e: WinError) -> io::Error {
+        io::Error::from_raw_os_error(win32(&e) as i32)
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
 }
 
-#[cfg(unix)]
-fn accept(l: &std::os::unix::net::UnixListener) -> std::io::Result<Stream> {
-    l.accept().map(|(s, _)| s)
-}
+#[cfg(not(any(unix, windows)))]
+mod transport {
+    //! No transport on this target. `serve` says so instead of serving nothing.
 
-#[cfg(unix)]
-fn unlink(ep: &Path) -> std::io::Result<()> {
-    std::fs::remove_file(ep)
-}
-
-#[cfg(not(unix))]
-mod unsupported {
-    //! Windows named pipes need `Win32_System_Pipes`, which this crate does not
-    //! depend on. Rather than half-implement it, `serve` reports the gap and the
-    //! CLI falls back to a one-shot search — correct, just not fast. Tracked in
-    //! `docs/ROADMAP.md`.
-    use super::*;
+    use std::io;
+    use std::path::Path;
 
     pub type Stream = std::net::TcpStream;
+    pub type Listener = std::net::TcpListener;
 
-    fn err() -> std::io::Error {
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "the daemon needs Windows named pipes, which this build does not include",
+    fn err() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the daemon needs a unix socket or a named pipe, and this target has neither",
         )
     }
 
-    pub fn bind(_ep: &Path) -> std::io::Result<std::net::TcpListener> {
+    pub fn bind(_ep: &Path) -> io::Result<Listener> {
         Err(err())
     }
-    pub fn connect(_ep: &Path) -> std::io::Result<Stream> {
+    pub fn connect(_ep: &Path) -> io::Result<Stream> {
         Err(err())
     }
-    pub fn accept(_l: &std::net::TcpListener) -> std::io::Result<Stream> {
+    pub fn accept(_l: &Listener) -> io::Result<Stream> {
         Err(err())
     }
-    pub fn unlink(_ep: &Path) -> std::io::Result<()> {
+    pub fn unlink(_ep: &Path) -> io::Result<()> {
         Err(err())
     }
 }
 
-#[cfg(not(unix))]
-use unsupported::{accept, bind, connect, unlink, Stream};
+pub use transport::Stream;
+use transport::{accept, bind, connect, unlink};

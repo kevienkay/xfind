@@ -100,8 +100,8 @@ USAGE
   fastfind index  --all             build one index per mounted disk
   fastfind volumes                  list the disks and whether they are indexed
   fastfind content [path]           extract text and build the content index
-  fastfind serve  [path]            keep the index warm; answer queries over a socket
-                                    (no path: every indexed disk, one socket)
+  fastfind serve  [path]            keep the index warm; answer queries locally
+                                    (no path: every indexed disk, one endpoint)
   fastfind search <query>           query the index (via the daemon when one is up)
   fastfind catchup [path]           apply changes made while we were not running
   fastfind stats                    index statistics and memory footprint
@@ -903,8 +903,10 @@ fn cmd_serve(argv: &[String]) -> i32 {
     // to know which volume holds the answer would be a client that has already
     // found it.
     let ep = ipc::endpoint(&db);
+    // "listening", not "socket": the transport is a unix socket on unix and a
+    // named pipe on Windows, and this line is the first thing a user sees.
     println!(
-        "socket  {}  ({} volume(s), {} nodes)",
+        "listening  {}  ({} volume(s), {} nodes)",
         ep.display(),
         volumes.len(),
         num(total_nodes as u64)
