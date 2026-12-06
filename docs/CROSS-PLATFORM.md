@@ -11,7 +11,7 @@
 | 枚举实测 | **34.7k–64k 节点/秒** | 未测（同一套走树代码） | 未测（不同机制） |
 | 每节点内存 | **71–91 B** | **52.3 B**（同一份合成语料，见 §3） | **52.3 B**（同上，逐字节相同） |
 | 查询延迟 | 见 §3 | 见 §3 | 见 §3 |
-| size / mtime 两列 | 有 | 有 | **没有**，见 §4.1 |
+| size / mtime 两列 | 有 | 有 | 有（解析 `$MFT` 的 FILE 记录，见 §4.1） |
 | 变更流 | FSEvents | inotify | USN journal |
 | 守护进程 | ✅ unix socket | ✅ unix socket | ✅ named pipe（见 §3.1） |
 
@@ -127,19 +127,35 @@ bytes ≈ nodes × 55.3          (46 列 + 5.3 frn map + 4 by_name_ids)
 
 ## 4. 三个平台各自的坑
 
-### 4.1 Windows 的索引没有大小和时间
+### 4.1 Windows 的索引没有大小和时间（已补）
 
-`USN_RECORD` 里没有 size，也没有时间戳 —— 这是格式决定的，不是实现偷懒。所以 Windows 上这两列全是 `SIZE_UNKNOWN` / `TIME_UNKNOWN`。
+`USN_RECORD` 里没有 size，也没有时间戳 —— 这是格式决定的，不是实现偷懒。所以最初 Windows 上这两列全是 `SIZE_UNKNOWN` / `TIME_UNKNOWN`。
 
 而 `eval.rs` 把未知值排除在**所有**比较之外（`s != SIZE_UNKNOWN && s > want`），因此：
 
-| 查询 | macOS / Linux | Windows |
+| 查询 | macOS / Linux | Windows（补之前） |
 |---|---|---|
 | `size:>1MB` | 正常 | **恒为空** |
 | `modified:<7d` | 正常 | **恒为空** |
 | `ext:` / `type:` / `path:` / `name:` | 正常 | 正常（都基于名字） |
 
-这不是「慢」，是「没有」。补法只有两条：解析原始 `$MFT` 里的 `$STANDARD_INFORMATION`，或者对要显示的那几行惰性 `stat`。前者是正确解，后者只能救 UI 列表。
+这不是「慢」，是「没有」。数据在下一层：MFT 的 `FILE` 记录里有 `$STANDARD_INFORMATION`（创建 / 修改 / 访问时间、属性）和 `$DATA`（分配大小、真实大小，驻留或非驻留）。所以枚举现在合并两条流：名字来自 `FSCTL_ENUM_USN_DATA`，大小和时间来自 `$MFT`。两条流都按记录号升序，所以合并是「一条记录的前瞻」而不是 `HashMap` —— 300 万条记录用 `HashMap<u64, FileMeta>` 是 ~100 MB 的临时分配，而这份数据本来就是有序的。
+
+落到真卷上有三个坑，都是 CI 上测出来的，不是想出来的：
+
+**一、`$MFT` 打不开。** `CreateFileW(r"\\.\C:\$MFT", GENERIC_READ)` 在**已提权**的 runner 上仍然 `Access is denied`，即使先打开 `SeBackupPrivilege` 并加 `FILE_FLAG_BACKUP_SEMANTICS`。注意 `AdjustTokenPrivileges` 在令牌根本没有该特权时**也报成功**，只有 `ERROR_NOT_ALL_ASSIGNED` 能区分 —— 但这跟本问题无关，因为特权确实拿到了，文件还是打不开。`open_mft` 和那段特权代码已经删掉，不留一个不可能工作的函数。
+
+绕法是 Everything 用的那一条：记录 0 在 boot sector 指定的簇上（全盘唯一的固定点），它的 `$DATA` 属性带一串 mapping pairs，按这串 run 直接读卷句柄。`MftRecords` 现在持有 `Volume` 而不是 `File`。
+
+**二、ioctl 返回的记录已经做过 fixup。** 退路本来是 `FSCTL_GET_NTFS_FILE_RECORD`（一条记录一次 ioctl，不需要绕过 ACL）。它能用，但返回的是 NTFS **缓存里**的形态：update sequence fixup 已经还原，所以每个扇区末两字节不再等于 USA 里那个序号。第一版解析器只认磁盘形态，于是**真卷上的每一条记录都被拒绝**。现在由 fixup 自己判断：全部匹配 = 磁盘形态，照原样还原；全不匹配 = 缓存形态，什么都不做；部分匹配 = 撕裂，拒绝。
+
+**三、同一条记录，两种读法给出不同的 size。** 同一个文件、同一瞬间，卷直读说 300000 字节，ioctl 说 0。ioctl 是唯一拿到完整 64 位 FRN 的读取方（高位是槽位复用时的序号），而记录 0 和记录 5 因为序号为 0 所以都对 —— 刚创建的文件有非零序号。这是**假设**，不是测量；测到的是「其中一条通道对非零序号的文件返回了别的记录的大小」。而 ioctl 只有一个调用方：那条对比测试。`scan_volume` 本来就读卷，live 路径走文件系统 API，产品里没有任何地方按记录号问一条记录。所以 ioctl 整条路径删掉，`MftRecords` 长出了 `record_at` / `meta_at`：记录在 `$MFT` 里的偏移就是 `index * record_size`，找到包含它的 run 读一条即可。**一条读取路径**，测试也就没法靠「另一条恰好错了的意见」通过。
+
+`mft_record.rs` 因此多了两块格式知识，都编译在所有平台上、都有单测（合成字节），跟这个模块其余部分一样：boot sector 的几何（扇区 / 簇 / 记录大小 / `$MFT` 起始簇），以及 mapping pairs 的 runlist 解码。run 的偏移是**相对上一个 run 且有符号**的，符号扩展是那种「不写也能跑，直到文件有三个 run 才炸」的细节 —— 少了它，任何一次向后跳的 run 都会落到几 TB 之外，而用过一段时间的卷一定有向后跳。偏移字段宽度为 0 的 run 是空洞，`$MFT` 不会有；把它读成「和上一个 run 同一位置」会把记录号数错，所以直接拒绝。
+
+`tests/ntfs_live.rs` 的 7 条真卷测试在 `windows-latest` 上全绿：300 KB 文件的大小精确、mtime 误差 ≤2 s、记录 5 是目录、记录 0 是 `$MFT`、目录不报大小、越界记录号不猜、顺序读和随机读一致。
+
+顺带一个只在这种测试里出现的坑：所有测试在同一个进程里并行跑，`ff-mft-{pid}.bin` 是**同一个路径**，谁先结束谁把别人还在读的文件删了。现在文件名按测试区分。
 
 ### 4.2 macOS 的 Unicode 归一化
 
@@ -164,7 +180,8 @@ Linux 文件名是 `&[u8]`，不是 UTF-8。`walk.rs` 用 `to_string_lossy()`，
 ## 5. 还没做的
 
 - **加载峰值 2.2×。** mmap 或流式解析，峰值降到 ~1.1×。这是内存上最后一块大的，且平台无关。
-- **Windows 的 size/mtime。** 解析 `$STANDARD_INFORMATION`，否则那两个查询面在 Windows 上是空的。
+- **`$MFT` 流的吞吐没测。** 正确性由 §4.1 的 7 条真卷测试钉住了，但一条记录 1024 字节、一次读 1 MB，300 万条记录要读 ~3 GB 元数据 —— 那是磁盘的事，CI 的 runner 盘说明不了用户机器。
+- **`$MFT` 的扩展记录没并进来。** 属性多到装不下一条记录的文件（`$ATTRIBUTE_LIST` 拆开的 `$DATA`）只解析基记录，大小可能是 0 而不是真实值。名字仍然对，因为名字来自 USN 流。
 - **macOS 的 NFC/NFD。** 建索引时归一化到 NFC（或查询时试两种形态），代价是名字 arena 会变。
 - **管道往返的耗时。** 功能性已经由 CI 证明（§3.1），延迟还没测。
 - **Linux 和 Windows 的枚举实测。** 需要机器。CI 现在能测查询内核（§3），测不了枚举吞吐 —— 那取决于磁盘。
