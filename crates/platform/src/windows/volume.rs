@@ -224,13 +224,35 @@ impl Volume {
             ));
         }
         let len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        if len == 0 || HEADER + len > n {
+        if len == 0 || len > n {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("record length {len} does not fit in {n} bytes"),
             ));
         }
-        Ok((HEADER, len))
+        // The header is documented as 12 bytes (`u64` FRN, `u32` length), but
+        // `sizeof` the struct is 16 because it is 8-aligned, and it is not
+        // worth betting the whole parse on which of the two the driver used.
+        // `n - len` is exact whenever the driver returns only what it wrote;
+        // the magic then confirms it, and 12 is the documented fallback.
+        let start = n - len;
+        let magic = |at: usize| buf.get(at..at + 4) == Some(&b"FILE"[..]);
+        let start = if (8..=64).contains(&start) && magic(start) {
+            start
+        } else if magic(HEADER) {
+            HEADER
+        } else {
+            let head: String = buf[..n.min(32)]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no FILE record in {n} bytes (length {len}, first bytes {head})"),
+            ));
+        };
+        Ok((start, len))
     }
 
     /// A handle to the `$MFT` file itself, for reading raw FILE records.
