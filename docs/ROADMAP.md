@@ -127,7 +127,7 @@ FSEvents ✓ → 菜单栏常驻 → 两字符 bigram → 量 NFC/NFD 与内容 
 | | 做什么 | 状态 |
 |---|---|---|
 | B1 | ~~FSEvents 重放：把 O(目录) 变成 O(变更)~~ | **已完成** —— 17.04 s → 0.32 s，`walk` 16.65 s → 12 ms。降级路径、marker 推进、5 条集成测试见 `CROSS-PLATFORM.md` §5 |
-| A7 | 菜单栏常驻：`NSStatusItem` + `Accessory` 激活策略 | 待做。设成 `Accessory` 之后就没有 Dock 图标，原来规划的「点 Dock 唤出窗口」那一项随之作废 |
+| A7 | ~~菜单栏常驻：`NSStatusItem` + `Accessory` 激活策略~~ | **已完成** —— 菜单栏一个放大镜（SF Symbol，模板渲染），点开两项：Show FastFind / Quit。`Accessory` 让 Dock 图标消失（`lsappinfo` 报 `ApplicationType=UIElement`），所以原来规划的「点 Dock 唤出窗口」随之作废 —— 菜单栏项是唯一的退路 |
 | B2 | 两字符查询建 bigram 倒排 | 待做。68 ms 全是线性扫 136 万个名字 |
 | C1 | 量 NFC/NFD 与内容索引 GC | 待做。两项都是**先量再决定**，不是先做 |
 | — | 验收：A3 的滚动、A4 的重启 | 待做。见 §2A 验收里那两条没有证据的 |

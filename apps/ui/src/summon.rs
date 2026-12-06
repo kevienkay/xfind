@@ -40,6 +40,15 @@ pub fn show(window: &mut gpui_kit::Window) {
     imp::show(window)
 }
 
+/// Put the window on screen and activate, without a GPUI handle to pass.
+///
+/// The menu bar item is an AppKit callback, so it has no `&mut Window` to hand
+/// over. It does not need one: the window is found by title, and [`show`]
+/// ignores its argument anyway.
+pub fn show_front() {
+    imp::show_front()
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::MainThreadMarker;
@@ -76,8 +85,12 @@ mod imp {
         with_window(|w| w.orderOut(None));
     }
 
-    #[allow(deprecated)]
     pub fn show(_window: &mut gpui_kit::Window) {
+        show_front();
+    }
+
+    #[allow(deprecated)]
+    pub fn show_front() {
         with_window(|w| w.makeKeyAndOrderFront(None));
         // `makeKeyAndOrderFront:` orders the window but does not activate the
         // app; without this the window appears behind whatever had focus.
@@ -109,5 +122,10 @@ mod imp {
     pub fn show(window: &mut gpui_kit::Window) {
         HIDDEN.store(false, Ordering::Relaxed);
         window.activate_window();
+    }
+
+    pub fn show_front() {
+        // Nothing to reach for: there is no window handle here. The menu bar
+        // item does not exist on these platforms yet either.
     }
 }

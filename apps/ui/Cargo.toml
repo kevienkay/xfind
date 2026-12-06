@@ -42,8 +42,20 @@ schemars = "1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    # `NSApplicationActivationPolicy`, which is where `Accessory` lives — the
+    # policy that removes the Dock icon.
     "NSRunningApplication",
+    # The menu bar item: the bar, the item, the button on it, and the menu.
+    "NSStatusBar",
+    "NSStatusItem",
+    "NSStatusBarButton",
+    "NSMenu",
+    "NSMenuItem",
+    # The icon is an SF Symbol, so it template-renders in either menu bar.
+    "NSImage",
+    "NSButton",
 ] }
+objc2-foundation = { version = "0.3", features = ["NSString"] }
 
 [dev-dependencies]
 # Headless windows with real pointer dispatch, so the row menu is tested by

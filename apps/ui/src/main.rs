@@ -43,6 +43,7 @@
 
 mod hotkey;
 mod summon;
+mod tray;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -163,6 +164,14 @@ fn main() {
             // Components read colours from the theme; without this the input
             // renders in the light palette on our dark background.
             Theme::change(ThemeMode::Dark, None, cx);
+
+            // Before the window opens, so the Dock icon never flashes. This is
+            // also the only piece of UI that survives the window being hidden,
+            // which is why it comes before anything that can fail: an app with
+            // no Dock icon and no menu bar item cannot be quit.
+            if !tray::install() {
+                eprintln!("fastfind-ui: no menu bar item; quitting needs a terminal");
+            }
 
             // The input binds up/down/escape/tab in its own `Input` context,
             // and GPUI resolves key bindings *before* dispatching the key to
