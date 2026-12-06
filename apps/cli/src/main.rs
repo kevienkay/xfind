@@ -131,6 +131,7 @@ serve options:
   --save-interval <s>  how often to write the snapshot (default 10)
   -n <iterations>   bench iterations (default 200)
   --once            watch: apply one batch, then exit (used by CI)
+  --timings         catchup/serve: print where the startup time went
   --deep            catchup/watch: ignore the fast path and rescan everything
   --no-catchup      watch: start without reconciling downtime first
   --timeout <secs>  watch: exit when idle this long (default 30)
@@ -369,6 +370,21 @@ struct Resumed {
     visited_dirs: usize,
     took: Duration,
     rebuilt: bool,
+    /// Where the time went, in the order it was spent. Measured always — four
+    /// `Instant` reads against a 15-second operation — and printed only when
+    /// asked for, because the summary line is what people read.
+    phases: [(&'static str, Duration); 4],
+}
+
+impl Resumed {
+    fn timings(&self) -> String {
+        let mut out = String::from("  ");
+        for (name, d) in self.phases {
+            out.push_str(&format!("{name} {} · ", ms(d)));
+        }
+        out.push_str(&format!("total {}", ms(self.took)));
+        out
+    }
 }
 
 impl Resumed {
@@ -420,9 +436,11 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
             visited_dirs: 0,
             took: started.elapsed(),
             rebuilt,
+            phases: [("load", Duration::ZERO); 4],
         })
     };
 
+    let t = Instant::now();
     let snap = match snapshot::load(&snap_path) {
         Ok(s) if s.describes(root_bytes.as_bytes()) => s,
         // Which of the two it was matters: a snapshot that will not load is a
@@ -445,12 +463,14 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
         return fresh_build(true, Strategy::FullScan);
     }
     let nodes = snap.table.len();
+    let load = t.elapsed();
 
     let mut changes: Vec<Change> = Vec::new();
     #[allow(unused_mut)]
     let mut strategy = Strategy::PrunedWalk;
     let mut pruned_dirs = 0usize;
     let mut visited_dirs = 0usize;
+    let t = Instant::now();
 
     #[cfg(windows)]
     let replayed = match usn_catch_up(root, &dir, &snap) {
@@ -488,6 +508,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
 
     // Past a certain amount of drift the replay is more expensive than a scan,
     // and much harder to be sure about.
+    let walk = t.elapsed();
     let budget = (nodes / 8).max(8192);
     if changes.len() > budget {
         // Say why. Without this the report is "full rescan", which is
@@ -507,12 +528,18 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
         .count();
     let removes = changes.len() - upserts;
     let live = Arc::new(LiveIndex::new(snap));
+    let t = Instant::now();
     if !changes.is_empty() {
         live.apply(&changes);
+    }
+    let apply = t.elapsed();
+    let t = Instant::now();
+    if !changes.is_empty() {
         if let Err(e) = live.save(&snap_path) {
             eprintln!("cannot persist catch-up: {e}");
         }
     }
+    let save = t.elapsed();
     // Written even when nothing changed: `saved_at` is what lets the *next*
     // start skip these directories instead of re-reading them.
     write_checkpoint(&dir, &live);
@@ -526,6 +553,12 @@ fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
         visited_dirs,
         took: started.elapsed(),
         rebuilt: false,
+        phases: [
+            ("load", load),
+            ("walk", walk),
+            ("apply", apply),
+            ("save", save),
+        ],
     })
 }
 
@@ -646,6 +679,9 @@ fn cmd_catchup(argv: &[String]) -> i32 {
     match resume_index(&root, &db, args.has("deep")) {
         Some(r) => {
             println!("{}", r.describe());
+            if args.has("timings") {
+                println!("{}", r.timings());
+            }
             if r.changes > 0 && !r.rebuilt {
                 println!(
                     "  applied {} change(s): {} insert/update, {} removal",
@@ -896,6 +932,11 @@ fn cmd_serve(argv: &[String]) -> i32 {
             Some(r) => r,
             None => return 1,
         };
+        // The window's startup cost is this number, so it is worth being able
+        // to see it without a profiler.
+        if args.has("timings") {
+            println!("{}", resumed.timings());
+        }
         let live = resumed.live;
         let nodes = live.node_count();
         total_nodes += nodes;
@@ -1811,6 +1852,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
                 visited_dirs: 0,
                 took: Duration::ZERO,
                 rebuilt: false,
+                phases: [("load", Duration::ZERO); 4],
             },
             _ => match build_index(&root, &db, true) {
                 Some(s) => Resumed {
@@ -1823,6 +1865,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
                     visited_dirs: 0,
                     took: Duration::ZERO,
                     rebuilt: true,
+                    phases: [("load", Duration::ZERO); 4],
                 },
                 None => return 1,
             },
