@@ -31,6 +31,7 @@
 //! assert_eq!(resp.results.len(), 1);
 //! ```
 
+pub mod config;
 pub mod ipc;
 pub mod login;
 pub mod paths;

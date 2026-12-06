@@ -81,33 +81,72 @@ impl Hotkey {
     }
 
     /// How the key is written in the status bar: ⌘⇧Space, not meta+shift+space.
+    ///
+    /// Two things are fixed here rather than printed as given. The order is the
+    /// platform's — `HotKey`'s `into_string` emits shift, control, alt, meta,
+    /// which on a Mac reads backwards (the convention is ⌃⌥⇧⌘). And the key is
+    /// named the way the keycap is: the crate calls it `KeyK` and `Digit1`,
+    /// which is the X11 spelling of a key, not something to show a person.
     pub fn label(&self) -> String {
-        let mut out = String::new();
+        let mac = cfg!(target_os = "macos");
+        let (mut control, mut alt, mut shift, mut meta) = (false, false, false, false);
+        let mut key = String::new();
         for part in self.spec.split('+') {
             match part {
-                "meta" if cfg!(target_os = "macos") => out.push('⌘'),
-                "meta" => out.push_str("Cmd+"),
-                "shift" if cfg!(target_os = "macos") => out.push('⇧'),
-                "shift" => out.push_str("Shift+"),
-                "alt" if cfg!(target_os = "macos") => out.push('⌥'),
-                "alt" => out.push_str("Alt+"),
-                "control" if cfg!(target_os = "macos") => out.push('⌃'),
-                "control" => out.push_str("Ctrl+"),
-                "space" => out.push_str("Space"),
-                other => {
-                    let mut chars = other.chars();
-                    if let Some(first) = chars.next() {
-                        out.extend(first.to_uppercase());
-                        out.push_str(chars.as_str());
-                    }
-                }
+                "control" => control = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                "meta" => meta = true,
+                other => key = key_name(other),
             }
         }
+        let mut out = String::new();
+        for (present, mac_glyph, name) in [
+            (control, "⌃", "Ctrl+"),
+            (alt, "⌥", "Alt+"),
+            (shift, "⇧", "Shift+"),
+            (meta, "⌘", "Cmd+"),
+        ] {
+            if present {
+                out.push_str(if mac { mac_glyph } else { name });
+            }
+        }
+        out.push_str(&key);
         out
     }
 
     /// Wait for the next press. Resolves only when the app is quitting.
     pub async fn next_press(&self) {
         let _ = self.pressed.recv().await;
+    }
+}
+
+/// The key's name as it is printed on the keycap.
+fn key_name(code: &str) -> String {
+    let trimmed = code
+        .strip_prefix("Key")
+        .or_else(|| code.strip_prefix("Digit"))
+        .unwrap_or(code);
+    if trimmed.eq_ignore_ascii_case("space") {
+        return "Space".to_string();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_name;
+
+    #[test]
+    fn keys_are_named_the_way_the_keycap_is() {
+        assert_eq!(key_name("KeyK"), "K");
+        assert_eq!(key_name("Digit1"), "1");
+        assert_eq!(key_name("space"), "Space");
+        assert_eq!(key_name("F5"), "F5");
+        assert_eq!(key_name("ArrowUp"), "ArrowUp");
     }
 }

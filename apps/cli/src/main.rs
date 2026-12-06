@@ -54,6 +54,7 @@ fn main() {
         "serve" => cmd_serve(&argv[1..]),
         "catchup" => cmd_catchup(&argv[1..]),
         "login" => cmd_login(&argv[1..]),
+        "config" => cmd_config(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0
@@ -111,6 +112,7 @@ USAGE
   fastfind verify                   check index invariants
   fastfind watch [path]             keep the index live, query it interactively
   fastfind login [on|off|status]    start the window at login (default: status)
+  fastfind config [key [value]]     read or write the settings file
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
@@ -2174,6 +2176,56 @@ fn cmd_login(argv: &[String]) -> i32 {
         other => {
             eprintln!("login: expected on, off or status, got {other:?}");
             2
+        }
+    }
+}
+
+fn cmd_config(argv: &[String]) -> i32 {
+    use fastfind_app::config;
+    let args = Args::parse(argv);
+    let db = args.db_dir();
+    let path = config::path(&db);
+
+    match args.pos.len() {
+        // Read: the file, then every setting it holds, then what is wrong with
+        // it. Printing the path first is the point — half of "where do I change
+        // the hotkey" is "where is the file".
+        0 => {
+            let cfg = config::Config::load(&db);
+            println!("{}", path.display());
+            if !path.exists() {
+                println!("  (absent — defaults apply)");
+            }
+            match &cfg.hotkey {
+                Some(h) => println!("  hotkey = {h}"),
+                None => println!("  hotkey = (default)"),
+            }
+            for key in &cfg.unknown {
+                println!("  unknown setting {key:?} (known: hotkey)");
+            }
+            0
+        }
+        1 => {
+            eprintln!("config: expected a value — `fastfind config hotkey cmd+alt+f`");
+            2
+        }
+        _ => {
+            let key = &args.pos[0];
+            let value = args.pos[1..].join(" ");
+            match config::set(&db, key, &value) {
+                Ok(path) => {
+                    println!("{key} = {value} · {}", path.display());
+                    // The running window registered the old key at startup and
+                    // has no way to be told about a file that changed; saying
+                    // so is cheaper than a reload path nobody asked for.
+                    println!("  restart the window for it to take effect");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
         }
     }
 }

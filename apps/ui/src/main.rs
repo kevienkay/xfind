@@ -134,7 +134,13 @@ struct CopyName {
 }
 
 fn main() {
-    let (db, query, hotkey_spec, hidden) = parse_args();
+    let Startup {
+        db,
+        query,
+        hotkey: hotkey_spec,
+        hidden,
+        unknown_settings,
+    } = parse_args();
 
     // Before GPUI is even initialised: a second launch must not build a window
     // it cannot make reachable. `crates/app/src/single.rs` explains why this is
@@ -179,6 +185,21 @@ fn main() {
             let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
                 Ok(h) => (Some(h), None),
                 Err(e) => (None, Some(e)),
+            };
+            // A misspelled setting is a startup problem, not a query warning:
+            // it will still be true after the tenth search, and it explains
+            // why the key the user edited did nothing.
+            let hotkey_error = match (hotkey_error, unknown_settings.is_empty()) {
+                (Some(e), _) => Some(e),
+                (None, false) => Some(format!(
+                    "config: unknown setting {} (known: hotkey)",
+                    unknown_settings
+                        .iter()
+                        .map(|k| format!("{k:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                (None, true) => None,
             };
             let hotkey_label = hotkey.as_ref().map(|h| h.label());
 
@@ -313,10 +334,23 @@ fn main() {
         });
 }
 
-fn parse_args() -> (PathBuf, String, String, bool) {
+/// What the command line and the settings file together asked for.
+struct Startup {
+    db: PathBuf,
+    query: String,
+    hotkey: String,
+    /// Started by the login item: off screen, and not taking focus.
+    hidden: bool,
+    /// Settings in the file that this build does not have. Reported in the
+    /// window rather than swallowed — a misspelled key is otherwise
+    /// indistinguishable from a setting that did not take effect.
+    unknown_settings: Vec<String>,
+}
+
+fn parse_args() -> Startup {
     let mut db = None;
     let mut query = String::new();
-    let mut hotkey = hotkey::default_spec().to_string();
+    let mut hotkey: Option<String> = None;
     let mut hidden = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -333,7 +367,7 @@ fn parse_args() -> (PathBuf, String, String, bool) {
             }
             "--hotkey" => {
                 if let Some(v) = args.next() {
-                    hotkey = v;
+                    hotkey = Some(v);
                 }
             }
             // Passed by the login item. A launcher that appears at login has
@@ -343,7 +377,8 @@ fn parse_args() -> (PathBuf, String, String, bool) {
             "-h" | "--help" => {
                 println!(
                     "fastfind-ui [--db DIR] [--query TEXT] [--hotkey SPEC] [--hidden]\n\n\
-                     --hotkey   system-wide key, e.g. cmd+shift+space (default: {})\n\
+                     --hotkey   system-wide key, e.g. cmd+shift+space (default: {};\n\
+                     \x20          the file <db>/config wins over this default)\n\
                      --hidden   start with the window off screen, and do not take focus",
                     hotkey::default_spec()
                 );
@@ -352,7 +387,22 @@ fn parse_args() -> (PathBuf, String, String, bool) {
             _ => {}
         }
     }
-    (db.unwrap_or_else(default_db), query, hotkey, hidden)
+    let db = db.unwrap_or_else(default_db);
+    let settings = fastfind_app::config::Config::load(&db);
+    // Flag, then file, then default. The file is in the middle on purpose: a
+    // one-off `--hotkey` has to be able to override what is configured, and
+    // the login item runs with no arguments at all, so the file is the only
+    // way it can be configured.
+    let hotkey = hotkey
+        .or(settings.hotkey)
+        .unwrap_or_else(|| hotkey::default_spec().to_string());
+    Startup {
+        db,
+        query,
+        hotkey,
+        hidden,
+        unknown_settings: settings.unknown,
+    }
 }
 
 struct FastFind {
