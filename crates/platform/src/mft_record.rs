@@ -219,6 +219,53 @@ fn apply_fixups(record: &mut [u8], usa_off: usize, usa_count: usize) -> bool {
     true
 }
 
+/// A one-line dump of a record's header, for when `parse` says no.
+///
+/// The only way to tell "this is not a FILE record at all" from "this is one
+/// whose update sequence array has already been applied" is to look at the
+/// numbers: a valid on-disk record has `usa_count` equal to its sector count
+/// plus one, and every sector trailer equal to the number at `usa_off`.
+pub fn diagnose(record: &[u8]) -> String {
+    if record.len() < 0x30 {
+        return format!("{} bytes, shorter than a header", record.len());
+    }
+    let u16at = |o: usize| u16::from_le_bytes([record[o], record[o + 1]]);
+    let u32at = |o: usize| u32::from_le_bytes(record[o..o + 4].try_into().unwrap());
+    let u64at = |o: usize| u64::from_le_bytes(record[o..o + 8].try_into().unwrap());
+
+    let usa_off = u16at(4) as usize;
+    let usa_count = u16at(6) as usize;
+    let usn = if usa_off + 2 <= record.len() {
+        u16at(usa_off)
+    } else {
+        0
+    };
+    let sectors = usa_count.saturating_sub(1).max(1);
+    let sector = record.len() / sectors;
+    let trailers: Vec<String> = (1..=sectors)
+        .filter_map(|i| {
+            let t = i * sector;
+            (t <= record.len() && t >= 2).then(|| format!("{:04x}", u16at(t - 2)))
+        })
+        .collect();
+    let head: String = record[..record.len().min(48)]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    format!(
+        "len {} magic {:?} usa_off {usa_off:#x} usa_count {usa_count} usn {usn:#06x} \
+         trailers {trailers:?} flags {:#06x} base {} used {} first_attr {:#x} head {head}",
+        record.len(),
+        String::from_utf8_lossy(&record[0..4]),
+        u16at(0x16),
+        u64at(0x20),
+        u32at(0x18),
+        u16at(0x14),
+    )
+}
+
 fn resident_value(attr: &[u8]) -> Option<&[u8]> {
     if attr.len() < 0x18 {
         return None;
@@ -374,7 +421,7 @@ mod tests {
                 resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
                 // Resident data has to fit inside the record, which is why any
                 // file over a few hundred bytes is non-resident.
-                resident(ATTR_DATA, &vec![0u8; 200]),
+                resident(ATTR_DATA, &[0u8; 200]),
             ],
         );
         let m = parse(&mut r).unwrap();
@@ -413,7 +460,7 @@ mod tests {
             0,
             &[
                 resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
-                resident(ATTR_DATA, &vec![0u8; 64]),
+                resident(ATTR_DATA, &[0u8; 64]),
                 non_resident(ATTR_DATA, 26, "Zone.Identifier"),
             ],
         );
@@ -481,7 +528,7 @@ mod tests {
         bad[0..4].copy_from_slice(b"BAAD");
         assert!(parse(&mut bad).is_none());
         assert!(parse(&mut []).is_none());
-        assert!(parse(&mut vec![0u8; 8]).is_none());
+        assert!(parse(&mut [0u8; 8]).is_none());
     }
 
     /// A deleted record still has its old attributes. The enumerator never

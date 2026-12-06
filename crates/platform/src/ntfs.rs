@@ -176,7 +176,10 @@ impl<'a> Iterator for RecordIter<'a> {
     type Item = UsnRecord<'a>;
 
     fn next(&mut self) -> Option<UsnRecord<'a>> {
-        while self.pos + 8 <= self.buf.len() {
+        // Not a loop: one step either yields a record or ends the stream, so
+        // there is never a second iteration. Written as `if` because clippy
+        // treats `never_loop` as a correctness bug, and it is right to.
+        if self.pos + 8 <= self.buf.len() {
             match parse_one(&self.buf[self.pos..]) {
                 Some((rec, len)) if len > 0 => {
                     self.pos += len;
