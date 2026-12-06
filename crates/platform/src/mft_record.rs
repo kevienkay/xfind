@@ -73,6 +73,7 @@ const FLAG_IN_USE: u16 = 0x0001;
 const FLAG_DIRECTORY: u16 = 0x0002;
 
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
+const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
@@ -165,21 +166,28 @@ pub fn parse_full(record: &mut [u8], name: &mut String) -> Option<RecordInfo> {
 /// that compares the two readers needs the whole set to tell a bug from a
 /// different pick.
 ///
-/// Returns how many names were written.
-pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> usize {
+/// `None` when the set is not the whole set: the record is unreadable, or it
+/// carries an `$ATTRIBUTE_LIST`, which means some of its names live in an
+/// extension record this parser does not follow. `AppPackage*` resources are
+/// the case that found this — one file with a dozen hard links, and the base
+/// record holding only some of them. A caller must not read `Some` as "these
+/// are all the names" without checking, but may read it as "these are the ones
+/// this record holds".
+pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> Option<usize> {
     out.clear();
     if record.len() < 0x30 || record[0..4] != MAGIC {
-        return 0;
+        return None;
     }
     let usa_off = u16::from_le_bytes([record[4], record[5]]) as usize;
     let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
     if apply_fixups(record, usa_off, usa_count).is_none() {
-        return 0;
+        return None;
     }
     let used = u32::from_le_bytes(record[0x18..0x1C].try_into().unwrap_or([0; 4])) as usize;
     let first = u16::from_le_bytes([record[0x14], record[0x15]]) as usize;
     let end = used.min(record.len());
 
+    let mut has_list = false;
     let mut off = first;
     while off + 8 <= end {
         let ty = u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or([0; 4]));
@@ -192,6 +200,9 @@ pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> usize {
             break;
         }
         let attr = &record[off..off + len];
+        if ty == ATTR_ATTRIBUTE_LIST {
+            has_list = true;
+        }
         if ty == ATTR_FILE_NAME && attr[0x08] == 0 {
             if let Some((at, at_len)) = resident_range(attr) {
                 if at_len >= 0x42 {
@@ -208,7 +219,10 @@ pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> usize {
         }
         off += len;
     }
-    out.len()
+    if has_list {
+        return None;
+    }
+    Some(out.len())
 }
 
 /// A base record's file, with the parent that places it in the tree.
@@ -853,6 +867,47 @@ mod tests {
         let info = parse_full(&mut r, &mut name).expect("record");
         assert_eq!(name, "first.txt");
         assert_eq!(info.parent_frn, 42);
+    }
+
+    /// The set of names a record holds is checkable — unless the record says
+    /// there is more of it elsewhere.
+    ///
+    /// An `$ATTRIBUTE_LIST` means the base record holds only some of the file's
+    /// attributes; the rest are in an extension record this parser never opens.
+    /// Reporting the names it did find as if they were all of them is what made
+    /// a comparison against the USN stream fail on 704 `AppPackage*` resources:
+    /// the base record named some of a dozen hard links, the kernel named
+    /// another, and both were right.
+    #[test]
+    fn a_record_that_points_elsewhere_does_not_claim_to_hold_every_name() {
+        let mut out = Vec::new();
+
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "first.txt", 1, 0),
+                file_name(99, "second.txt", 1, 0),
+            ],
+        );
+        assert_eq!(all_names(&mut r, &mut out), Some(2));
+        assert_eq!(out, ["first.txt", "second.txt"]);
+
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                resident(ATTR_ATTRIBUTE_LIST, &[0u8; 8]),
+                file_name(42, "first.txt", 1, 0),
+            ],
+        );
+        assert_eq!(
+            all_names(&mut r, &mut out),
+            None,
+            "a record with an attribute list cannot answer for its names"
+        );
     }
 
     /// No `$FILE_NAME` means no name, and a file without a name does not exist.

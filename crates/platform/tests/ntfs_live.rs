@@ -272,6 +272,7 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     let mut ambiguous = 0usize;
     let mut changing = 0usize;
     let mut extension_only = 0usize;
+    let mut alias_only = 0usize;
     let mut extra = 0usize;
     let (mut i, mut j) = (0usize, 0usize);
 
@@ -334,24 +335,25 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
                 // this parser each return one name, and returning different
                 // ones is not a bug — returning a name the record does not
                 // contain would be.
-                let names = names_of(&scan, frn);
-                if names.is_empty() {
-                    // The base record holds only the alias; the real name is in
-                    // an extension record that `$ATTRIBUTE_LIST` split off, and
-                    // this parser reads base records only. There is nothing to
-                    // check against — the alias fallback is doing exactly what
-                    // it says it does.
-                    extension_only += 1;
-                } else if names.iter().any(|n| n == b_name) {
-                    ambiguous += 1;
-                } else {
-                    differing += 1;
-                    if differing_sample.len() < 5 {
-                        differing_sample.push(format!(
-                            "  record {frn}: the USN name is not in the record\n\
-                             \x20   one-pass {:?}\n    two-pass {:?}\n    record has {names:?}",
-                            single[i], two[j]
-                        ));
+                match names_of(&scan, frn) {
+                    // The record has an `$ATTRIBUTE_LIST`, so the names it holds
+                    // are not all of them: `AppPackage*` resources are one file
+                    // with a dozen hard links, and the rest are in an extension
+                    // record. There is nothing to check against.
+                    None => extension_only += 1,
+                    // Only the alias survived in the base record; the real name
+                    // is in an extension record too.
+                    Some(names) if names.is_empty() => alias_only += 1,
+                    Some(names) if names.iter().any(|n| n == b_name) => ambiguous += 1,
+                    Some(names) => {
+                        differing += 1;
+                        if differing_sample.len() < 5 {
+                            differing_sample.push(format!(
+                                "  record {frn}: the USN name is not in the record\n\
+                                 \x20   one-pass {:?}\n    two-pass {:?}\n    record has {names:?}",
+                                single[i], two[j]
+                            ));
+                        }
                     }
                 }
             } else if (b_size == SIZE_UNKNOWN && a_size != SIZE_UNKNOWN)
@@ -387,21 +389,24 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
          {missing} only in the two-pass walk, {improved} with a value the \
          two-pass walk called unknown, {changing} written between the walks, \
          {ambiguous} with a different name the record also carries, \
-         {extension_only} whose real name is in an extension record",
+         {extension_only} whose names are partly in an extension record, \
+         {alias_only} whose only base-record name is an 8.3 alias",
         single.len(),
         two.len()
     );
 }
 
 /// Every name a record carries, 8.3 aliases excluded.
-fn names_of(scan: &MftRecords, frn: u64) -> Vec<String> {
+///
+/// `None` when the record has an `$ATTRIBUTE_LIST`, because then the names in
+/// it are not all of them.
+fn names_of(scan: &MftRecords, frn: u64) -> Option<Vec<String>> {
     let mut rec = scan
         .record_at(frn)
         .unwrap_or_else(|e| panic!("record {frn}: {e}"))
         .unwrap_or_else(|| panic!("record {frn} is past the end of $MFT"));
     let mut out = Vec::new();
-    mft_record::all_names(&mut rec, &mut out);
-    out
+    mft_record::all_names(&mut rec, &mut out).map(|_| out)
 }
 
 /// One pass: names and metadata both out of `FILE` records.
