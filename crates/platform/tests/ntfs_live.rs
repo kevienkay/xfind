@@ -315,10 +315,23 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
             let mtime_differs = b_mtime != TIME_UNKNOWN && a_mtime != b_mtime;
             if size_differs || mtime_differs {
                 // A file written between the two walks — an event log, a
-                // database — has a different size and time in each. Only a
-                // record that was already settled when the first walk began is
-                // required to match.
-                if a_mtime.max(b_mtime) >= started - 5 {
+                // database, a trace buffer — has a different size in each. So
+                // does a record the second reader resolved to the wrong slot.
+                //
+                // The timestamp only catches the first kind. `Diagtrack-
+                // Listener.etl.006` grew by 128 KiB between the walks and its
+                // mtime did not move at all, because NTFS updates that field
+                // lazily while a handle is still writing through it. So the
+                // rule is: ask the record once more, after both walks. If it
+                // still says what the one-pass walk said, the second reader was
+                // looking at something else — a bug. If it says anything else,
+                // the file moved while we looked.
+                let settled = scan
+                    .meta_at(frn)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.size == a_size && m.mtime == a_mtime);
+                if !settled || a_mtime.max(b_mtime) >= started - 5 {
                     changing += 1;
                 } else {
                     differing += 1;
@@ -387,8 +400,8 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
     println!(
         "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
          {missing} only in the two-pass walk, {improved} with a value the \
-         two-pass walk called unknown, {changing} written between the walks, \
-         {ambiguous} with a different name the record also carries, \
+         two-pass walk called unknown, {changing} that moved while the walks \
+         ran, {ambiguous} with a different name the record also carries, \
          {extension_only} whose names are partly in an extension record, \
          {alias_only} whose only base-record name is an 8.3 alias",
         single.len(),
