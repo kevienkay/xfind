@@ -32,6 +32,7 @@
 //! ```
 
 pub mod ipc;
+pub mod login;
 pub mod paths;
 pub mod single;
 

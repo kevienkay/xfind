@@ -134,7 +134,7 @@ struct CopyName {
 }
 
 fn main() {
-    let (db, query, hotkey_spec) = parse_args();
+    let (db, query, hotkey_spec, hidden) = parse_args();
 
     // Before GPUI is even initialised: a second launch must not build a window
     // it cannot make reachable. `crates/app/src/single.rs` explains why this is
@@ -187,6 +187,13 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(560.), px(320.))),
+                    // `--hidden` is what the login item passes. Both halves
+                    // matter: `show: false` keeps the window off screen, and
+                    // `focus: false` keeps the app from stealing the keyboard
+                    // from whatever the user is doing at login — which, at
+                    // login, is often typing a password.
+                    show: !hidden,
+                    focus: !hidden,
                     ..Default::default()
                 },
                 cx,
@@ -297,14 +304,20 @@ fn main() {
                 .detach();
             }
 
-            cx.activate(true);
+            // The app does not raise itself when the login item started it.
+            // `activate` is what puts the window in front of the eyes that
+            // asked for it — and at login nobody asked.
+            if !hidden {
+                cx.activate(true);
+            }
         });
 }
 
-fn parse_args() -> (PathBuf, String, String) {
+fn parse_args() -> (PathBuf, String, String, bool) {
     let mut db = None;
     let mut query = String::new();
     let mut hotkey = hotkey::default_spec().to_string();
+    let mut hidden = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -323,10 +336,15 @@ fn parse_args() -> (PathBuf, String, String) {
                     hotkey = v;
                 }
             }
+            // Passed by the login item. A launcher that appears at login has
+            // to appear *behind* whatever the user is doing, which is the
+            // whole of `docs/ROADMAP.md`'s A6.
+            "--hidden" => hidden = true,
             "-h" | "--help" => {
                 println!(
-                    "fastfind-ui [--db DIR] [--query TEXT] [--hotkey SPEC]\n\n\
-                     --hotkey   system-wide key, e.g. cmd+shift+space (default: {})",
+                    "fastfind-ui [--db DIR] [--query TEXT] [--hotkey SPEC] [--hidden]\n\n\
+                     --hotkey   system-wide key, e.g. cmd+shift+space (default: {})\n\
+                     --hidden   start with the window off screen, and do not take focus",
                     hotkey::default_spec()
                 );
                 std::process::exit(0);
@@ -334,7 +352,7 @@ fn parse_args() -> (PathBuf, String, String) {
             _ => {}
         }
     }
-    (db.unwrap_or_else(default_db), query, hotkey)
+    (db.unwrap_or_else(default_db), query, hotkey, hidden)
 }
 
 struct FastFind {

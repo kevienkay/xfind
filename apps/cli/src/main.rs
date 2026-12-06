@@ -53,6 +53,7 @@ fn main() {
         "watch" => cmd_watch(&argv[1..]),
         "serve" => cmd_serve(&argv[1..]),
         "catchup" => cmd_catchup(&argv[1..]),
+        "login" => cmd_login(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0
@@ -109,6 +110,7 @@ USAGE
   fastfind bench                    latency benchmark suite
   fastfind verify                   check index invariants
   fastfind watch [path]             keep the index live, query it interactively
+  fastfind login [on|off|status]    start the window at login (default: status)
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
@@ -2069,6 +2071,68 @@ fn reconcile_batch(live: &LiveIndex, root: &Path, paths: &[PathBuf]) -> Vec<Chan
         out.extend(upserts.into_iter().map(|(_, c)| c));
         out
     })
+}
+
+fn cmd_login(argv: &[String]) -> i32 {
+    use fastfind_app::login;
+    let what = argv.first().map(|s| s.as_str()).unwrap_or("status");
+    match what {
+        "status" => {
+            let st = login::status();
+            if st.installed {
+                println!("on · {}", st.path.display());
+                match &st.program {
+                    Some(p) if st.program_exists() => println!("  runs {p} --hidden"),
+                    // The failure that looks like success: the entry is there,
+                    // the binary it names is not, and login starts nothing.
+                    Some(p) => println!("  runs {p} --hidden — which no longer exists"),
+                    None => println!("  the entry names no program"),
+                }
+                0
+            } else {
+                println!("off · nothing at {}", st.path.display());
+                1
+            }
+        }
+        "on" => match login::enable() {
+            Ok(done) => {
+                println!("on · {}", done.path.display());
+                match done.load_error {
+                    None => println!(
+                        "  running now and at every login, with the window hidden — \
+                         press the hotkey, not the Dock"
+                    ),
+                    Some(why) => println!(
+                        "  written, and it will start at the next login; loading it \
+                         into this session failed: {why}"
+                    ),
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        "off" => match login::disable() {
+            Ok(true) => {
+                println!("off · removed {}", login::status().path.display());
+                0
+            }
+            Ok(false) => {
+                println!("off · there was nothing to remove");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("login: expected on, off or status, got {other:?}");
+            2
+        }
+    }
 }
 
 fn clock() -> String {
