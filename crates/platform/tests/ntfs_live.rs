@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fastfind_core::model::SIZE_UNKNOWN;
+use fastfind_core::model::{SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_platform::mft_record::{self, FileMeta};
 use fastfind_platform::ntfs::UsnRecord;
 use fastfind_platform::windows::{
@@ -221,13 +221,15 @@ fn a_record_past_the_end_is_not_guessed() {
 ///
 /// This is what makes dropping the USN stream safe rather than merely faster.
 /// The new reader is not a rewrite of the rules — it is the same rules applied
-/// to a different representation of the same record — so any disagreement here
-/// is a bug in the new reader, not a judgement call about what belongs in the
-/// index.
+/// to a different representation of the same record — so a disagreement on a
+/// record that both readers returned is a bug in the new reader.
 ///
-/// The four compared fields are the four a result row shows, and the four the
-/// two streams each supplied part of: the USN summary had the name, `$MFT` had
-/// the size and the time, and neither had the other's half.
+/// The comparison is one-way on purpose. `FSCTL_ENUM_USN_DATA` does not return
+/// the system records at all — that is why the old index had no root directory
+/// and every path it built was a level short — so the single pass legitimately
+/// has entries the two-pass walk never saw. Those are counted, not compared.
+/// The assertion is that everything the old path found is still found, with the
+/// same name, size and time.
 #[test]
 fn one_pass_over_the_table_finds_what_two_passes_found() {
     let dir = std::env::temp_dir();
@@ -242,26 +244,86 @@ fn one_pass_over_the_table_finds_what_two_passes_found() {
         single.len()
     );
 
-    let mut report = Vec::new();
-    for (i, (a, b)) in single.iter().zip(two.iter()).enumerate() {
-        if a != b {
-            report.push(format!("  #{i}: one-pass {a:?}\n        two-pass {b:?}"));
-            if report.len() == 5 {
-                break;
+    // Both walks are in record-number order, so this is a merge and not a
+    // lookup table — 1.3 million entries would be ~100 MB as a map.
+    let key = |e: &(u64, String, u64, i64)| e.0 & 0x0000_FFFF_FFFF_FFFF;
+    let mut missing = 0usize;
+    let mut missing_sample = Vec::new();
+    let mut differing = 0usize;
+    let mut differing_sample = Vec::new();
+    let mut improved = 0usize;
+    let mut extra = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+
+    while j < two.len() {
+        if i >= single.len() {
+            missing += 1;
+            if missing_sample.len() < 5 {
+                missing_sample.push(format!("  {:?}", two[j]));
             }
+            j += 1;
+            continue;
+        }
+        let (a, b) = (key(&single[i]), key(&two[j]));
+        if a < b {
+            // In the single pass only — a record the USN walk never returned.
+            extra += 1;
+            i += 1;
+        } else if a > b {
+            missing += 1;
+            if missing_sample.len() < 5 {
+                missing_sample.push(format!("  {:?}", two[j]));
+            }
+            j += 1;
+        } else {
+            let (_, ref a_name, a_size, a_mtime) = single[i];
+            let (_, ref b_name, b_size, b_mtime) = two[j];
+            // A name is a name. A size or a time may be *unknown* in the old
+            // walk and known in the new one — that is the `$FILE_NAME` fallback
+            // doing its job, and counting it as a disagreement would make the
+            // test refuse an improvement.
+            let name_differs = a_name != b_name;
+            let size_differs = b_size != SIZE_UNKNOWN && a_size != b_size;
+            let mtime_differs = b_mtime != TIME_UNKNOWN && a_mtime != b_mtime;
+            if name_differs || size_differs || mtime_differs {
+                differing += 1;
+                if differing_sample.len() < 5 {
+                    differing_sample.push(format!(
+                        "  record {a}:\n    one-pass {:?}\n    two-pass {:?}",
+                        single[i], two[j]
+                    ));
+                }
+            } else if (b_size == SIZE_UNKNOWN && a_size != SIZE_UNKNOWN)
+                || (b_mtime == TIME_UNKNOWN && a_mtime != TIME_UNKNOWN)
+            {
+                improved += 1;
+            }
+            i += 1;
+            j += 1;
         }
     }
-    if single.len() != two.len() {
-        report.push(format!(
-            "  count: one-pass {} vs two-pass {}",
-            single.len(),
-            two.len()
-        ));
-    }
-    assert!(
-        report.is_empty(),
-        "the two enumerations disagree:\n{}",
-        report.join("\n")
+    extra += single.len() - i;
+
+    assert_eq!(
+        missing,
+        0,
+        "{missing} records the two-pass walk found are missing from the single pass:\n{}",
+        missing_sample.join("\n")
+    );
+    assert_eq!(
+        differing,
+        0,
+        "{differing} records decode differently:\n{}",
+        differing_sample.join("\n")
+    );
+    // Not an assertion, just the numbers worth seeing in the log: how much the
+    // USN stream was leaving out, and how many files the `$FILE_NAME` fallback
+    // gave a size or a time that the two-pass walk could not.
+    println!(
+        "one-pass {} entries, two-pass {}: {extra} only in the single pass, \
+         {improved} with a value the two-pass walk called unknown",
+        single.len(),
+        two.len()
     );
 }
 
@@ -299,7 +361,7 @@ fn two_pass(letter: char) -> Vec<(u64, String, u64, i64)> {
         if !meta.in_use {
             return true;
         }
-        let display = if rec.frn == 5 && name == "." {
+        let display = if rec.frn & 0x0000_FFFF_FFFF_FFFF == 5 && name == "." {
             root.as_str()
         } else {
             name.as_str()

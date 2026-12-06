@@ -115,7 +115,7 @@ impl MftRecords {
             })
             .collect();
 
-        let mut r = MftRecords {
+        Ok(MftRecords {
             vol,
             runs,
             run: 0,
@@ -128,9 +128,7 @@ impl MftRecords {
             next_recno: 0,
             cur: None,
             name: String::with_capacity(260),
-        };
-        r.cur = r.next()?;
-        Ok(r)
+        })
     }
 
     /// How many runs `$MFT` is in, and how many bytes they cover.
@@ -228,6 +226,12 @@ impl MftRecords {
     pub fn meta_for(&mut self, frn: u64) -> Option<FileMeta> {
         let want = frn & RECORD_MASK;
         loop {
+            // Read the first record on demand rather than in `open`: `open`
+            // pulling one would mean every caller that walks the stream from
+            // the start never sees record 0, which is `$MFT` itself.
+            if self.cur.is_none() {
+                self.cur = self.next().ok().flatten();
+            }
             let (recno, info) = self.cur?;
             if recno == want {
                 return info.map(|i| i.meta);
@@ -340,8 +344,11 @@ pub fn scan_volume(letter: char, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<S
         // directory that contains it.
         let frn = (info.sequence as u64) << 48 | recno;
         // The root record is named "."; render it as "C:" so reconstructed
-        // paths look like `C:\Users\...` rather than `.\Users\...`.
-        let display: &str = if frn == 5 && name == "." {
+        // paths look like `C:\Users\...` rather than `.\Users\...`. Keyed on the
+        // record number, not the FRN: a formatted volume gives record 5 a
+        // sequence number of 5, so its FRN is 0x0005_0000_0000_0005 and
+        // `frn == 5` never matched.
+        let display: &str = if recno == 5 && name == "." {
             root_label.as_str()
         } else {
             name
