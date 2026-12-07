@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use fastfind_app::ipc;
 use fastfind_app::paths::{
-    content_dir, default_db, find_index_dir, has_native, indexed_volumes, native_dir, volume_dir,
+    content_dir, default_db, find_index_dir, has_native, indexed_volumes, native_dir, read_root,
+    volume_dir,
 };
 use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest, SearchResponse};
 use fastfind_content::extract::ExtractConfig;
@@ -1242,6 +1243,31 @@ fn cmd_content(argv: &[String]) -> i32 {
         }
     };
 
+    // A snapshot can load and still not be an index of the tree it sits under.
+    // An older build wrote one whose root node a mount point had renamed (every
+    // volume's root is inode 2, so the entry for `/Volumes/x` matched `/` and
+    // overwrote its name), which left every path in it relative to that name —
+    // so no absolute path resolved, and `resolve_path` below had no way to say
+    // why. Checking the recorded root first turns "your path is wrong" into
+    // "this index is wrong", which is the difference between a user re-reading
+    // their spelling and a user rebuilding.
+    if let Some(root) = read_root(&dir) {
+        let recorded = root.to_string_lossy();
+        if !snap.describes(recorded.as_bytes()) {
+            let actual = snap
+                .root_path()
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .unwrap_or_else(|| "?".into());
+            eprintln!(
+                "content: this is the index for {recorded:?}, but the snapshot inside it \
+                 says its root is {actual:?}\n  every path in it is relative to {actual:?}, \
+                 so nothing absolute resolves\n  run: fastfind index {}",
+                root.display()
+            );
+            return 2;
+        }
+    }
+
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
@@ -1275,7 +1301,15 @@ fn cmd_content(argv: &[String]) -> i32 {
                     (r.start, r.end)
                 }
                 None => {
-                    eprintln!("content: {root} is not inside the indexed tree");
+                    // Naming the root is the whole message: "not inside the
+                    // indexed tree" is true and useless, and the common case is
+                    // a path that is inside a *different* index.
+                    eprintln!(
+                        "content: {root} is not inside the indexed tree ({})",
+                        snap.root_path()
+                            .map(|r| String::from_utf8_lossy(r).into_owned())
+                            .unwrap_or_else(|| "?".into())
+                    );
                     return 2;
                 }
             }
