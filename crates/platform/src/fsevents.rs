@@ -40,6 +40,8 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+use crate::walk::is_alternate_view;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -454,14 +456,6 @@ fn explain_drop(flags: u32) -> String {
         why.push("the watched root moved");
     }
     format!("the journal lost events ({})", why.join(", "))
-}
-
-/// `/System/Volumes` is a firmlink: the same files, reachable twice.
-///
-/// Kept in step with `walk::is_alternate_view`, which is private; the two must
-/// agree or a replay and a walk disagree about what the index contains.
-fn is_alternate_view(path: &Path) -> bool {
-    path.starts_with("/System/Volumes")
 }
 
 // ----------------------------------------------------------- the pieces ----

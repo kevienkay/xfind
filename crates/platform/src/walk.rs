@@ -55,13 +55,28 @@ fn device_of(_md: &fs::Metadata) -> u64 {
 /// walked last. `/System/Volumes/{Preboot,VM,Update}` hold the OS image, the
 /// swapfile and update staging: nobody searches them.
 #[cfg(target_os = "macos")]
-fn is_alternate_view(path: &Path) -> bool {
+pub fn is_alternate_view(path: &Path) -> bool {
     path.starts_with("/System/Volumes")
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_alternate_view(_path: &Path) -> bool {
+pub fn is_alternate_view(_path: &Path) -> bool {
     false
+}
+
+/// `true` when `path` does not belong in an index of a volume with `root_dev`.
+///
+/// Two ways to be foreign: living on another device (a mounted disk image,
+/// `/Volumes/*`, a network share), or being a second view of content this volume
+/// already has (`/System/Volumes/Data`, which reports the *same* device as `/`).
+///
+/// This is the walk's rule, and it is public because the live reconcile has to
+/// apply exactly the same one. It did not, and spent a day folding an external
+/// volume's inodes into the root index: every volume's root is inode 2, so the
+/// event for a mount point matched `/` by FRN and renamed it, and every file
+/// below it became a root of its own. See `path_id`.
+pub fn is_foreign(dev: u64, path: &Path, root_dev: u64) -> bool {
+    dev != root_dev || is_alternate_view(path)
 }
 
 #[cfg(windows)]
@@ -187,7 +202,7 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
             // independently" is exactly the problem — every volume's root is
             // inode 2, so the entry for a mount point can carry the same
             // number as our own root.
-            let foreign = device_of(&md) != root_dev || is_alternate_view(&path);
+            let foreign = is_foreign(device_of(&md), &path, root_dev);
             let (id, _) = if foreign {
                 (path_id(&path), 0)
             } else {
@@ -474,7 +489,7 @@ pub fn catch_up(
                 Some(n) => n.to_string_lossy().into_owned(),
                 None => continue,
             };
-            let foreign = device_of(&md) != root_dev || is_alternate_view(&path);
+            let foreign = is_foreign(device_of(&md), &path, root_dev);
             let (id, _) = if foreign {
                 (path_id(&path), 0)
             } else {
@@ -579,6 +594,9 @@ pub struct OwnedEntry {
     pub mtime: i64,
     pub ctime: i64,
     pub attrs: u32,
+    /// The device this path lives on, so a caller can tell whether it belongs to
+    /// the tree it is reconciling. Zero where the platform has no such notion.
+    pub dev: u64,
 }
 
 /// Resolve one path to an indexable record, without walking anything.
@@ -587,7 +605,7 @@ pub struct OwnedEntry {
 /// file and its parent, for the parent's identity) and no directory listing.
 pub fn stat_path(path: &Path) -> io::Result<OwnedEntry> {
     let md = fs::symlink_metadata(path)?;
-    let (frn, _dev) = identity(&md, path);
+    let (frn, dev) = identity(&md, path);
     let parent_frn = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => match fs::symlink_metadata(p) {
             Ok(pmd) => identity(&pmd, p).0,
@@ -619,6 +637,7 @@ pub fn stat_path(path: &Path) -> io::Result<OwnedEntry> {
         mtime: mtime_of(&md),
         ctime: ctime_of(&md),
         attrs,
+        dev,
     })
 }
 
@@ -632,6 +651,20 @@ pub mod posix_ext {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// The rule as a function, because two callers now depend on it agreeing
+    /// with itself: the walk, and the live reconcile. They disagreed for a day,
+    /// and the index ended up with 1,147 roots.
+    #[test]
+    fn foreign_is_device_or_alternate_view() {
+        let here = std::env::temp_dir();
+        let dev = device_of(&fs::symlink_metadata(&here).unwrap());
+        assert!(!is_foreign(dev, &here, dev));
+        assert!(is_foreign(dev.wrapping_add(1), &here, dev));
+
+        let firmlink = Path::new("/System/Volumes/Data");
+        assert_eq!(is_foreign(dev, firmlink, dev), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn walks_a_temp_tree() {

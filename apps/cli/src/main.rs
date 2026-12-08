@@ -2435,9 +2435,35 @@ fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Cha
     let mut removes: Vec<Change> = Vec::new();
     let mut upserts: Vec<(usize, Change)> = Vec::new();
 
+    // One `lstat` for the whole batch, and the rule the walk applies when it
+    // decides not to descend: a path on another device, or a second view of this
+    // one, is not part of this tree.
+    //
+    // This function used to take every path it was handed. The live watcher
+    // listens on `/` and FSEvents matches by path, not by mount boundary, so the
+    // events for a mounted disk image arrived here with inode 2 — which is what
+    // `/` is — and `upsert` matched the root by FRN and renamed it. Every file
+    // below the mount point then had a parent that was never indexed, so each one
+    // became a root of its own. A day of that left the index with 1,147 roots and
+    // a root node named after the volume; `walk.rs` has refused these paths since
+    // `6e99b6c`, and this is the same rule, in the place that was missing it.
+    //
+    // `None` when the root itself cannot be stat-ed: then there is nothing to
+    // compare against, and the batch has to be applied as-is — its removals are
+    // still real.
+    let root_dev = fastfind_platform::stat_path(root).ok().map(|e| e.dev);
+
     for path in paths {
         match fastfind_platform::stat_path(path) {
             Ok(e) => {
+                if root_dev.is_some_and(|dev| {
+                    fastfind_platform::walk::is_foreign(e.dev, path.as_path(), dev)
+                }) {
+                    // Not ours. The walk records a mount point itself with a
+                    // path-derived id and never descends; skipping it here leaves
+                    // that entry alone, which is the same index.
+                    continue;
+                }
                 // The scan root is its own parent; every backend marks a
                 // root that way.
                 let parent_frn = if path.as_path() == root {
@@ -3163,6 +3189,38 @@ mod tests {
         // map never stores it.
         let d = duplicate_frns(&[0, 0, 0, 4]);
         assert!(d.is_empty());
+    }
+
+    /// The firmlink is on the same device as `/` and its inode is 2 — the same
+    /// number `/` has. The walk refuses it; the live reconcile used to take it,
+    /// and `upsert` matches on FRN, so the entry renamed the root.
+    ///
+    /// `/System/Volumes/Data` is a real path on every APFS Mac, so this is the
+    /// input the watcher actually delivers, not a synthetic one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_firmlink_is_not_reconciled_into_the_tree() {
+        let firmlink = Path::new("/System/Volumes/Data");
+        assert!(
+            fastfind_platform::stat_path(firmlink).is_ok(),
+            "this test needs /System/Volumes/Data to exist"
+        );
+
+        let mut b = IndexBuilder::new(16, 1, b'/');
+        b.upsert(2, 2, "/", 0, 0, 0, fastfind_core::ATTR_DIRECTORY);
+        b.upsert(5, 2, "Users", 0, 0, 0, fastfind_core::ATTR_DIRECTORY);
+        let snap = b.finish();
+
+        let changes = reconcile_against(&snap, Path::new("/"), &[firmlink.to_path_buf()]);
+        assert!(
+            changes.is_empty(),
+            "the firmlink was reconciled into the tree: {changes:?}"
+        );
+
+        // The control: a path that is ours still reconciles, so the filter is
+        // not "ignore the whole batch".
+        let changes = reconcile_against(&snap, Path::new("/"), &[PathBuf::from("/Users")]);
+        assert_eq!(changes.len(), 1, "{changes:?}");
     }
 
     #[test]
