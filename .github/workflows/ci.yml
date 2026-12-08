@@ -294,10 +294,17 @@ jobs:
           }
           cat "$OUT"
           ./"$BIN" stats --db "$DB" | sed -n '1,8p' 
-          # Windows without an admin token cannot open the volume, so it must
-          # fall back to the walk rather than fail — hence this exact string.
-          grep -q "re-walked changed directories only" "$OUT" || {
-            echo "catch-up did not take the fast path"; exit 1;
+          # Catch-up must not fall back to a full rescan. *Which* fast path it
+          # takes is the platform's business — Windows and Linux prune the walk,
+          # macOS replays the FSEvents journal — so asserting only the walk's
+          # sentence made this step fail on the first macOS run after the journal
+          # landed. Nothing noticed for a round, because this job does not run on
+          # push (see the note at the top of this file).
+          if grep -q "full rescan" "$OUT"; then
+            cat "$OUT"; echo "catch-up fell back to a full rescan"; exit 1
+          fi
+          grep -qE "re-walked changed directories only|replayed the change journal" "$OUT" || {
+            cat "$OUT"; echo "catch-up did not take a fast path"; exit 1
           }
 
           for q in new.txt renamed deep; do
