@@ -34,8 +34,13 @@ env:
 # (the NTFS backend cannot even compile natively on macOS, only type-check via
 # `cargo check --target x86_64-pc-windows-msvc`). The corollary is that a push
 # should not spend a scarce macOS runner on code Linux and Windows already run.
+#
 # Skipping it on unrelated pushes is safe only because the nightly run is the
-# backstop: a path the filter misses is still covered within a day.
+# backstop: a path the filter misses is covered within a day. The nightly is not
+# a guarantee — on 2026-12-08 it queued for fifteen minutes, never got a runner,
+# and was cancelled with zero steps run — but every macOS job that does not
+# queue makes the ones that do more likely to start, which is the other reason
+# to skip.
 jobs:
   # Decides whether the macOS job is worth a runner. Deliberately a separate job
   # rather than a `paths:` filter on the workflow: that would skip Linux and
