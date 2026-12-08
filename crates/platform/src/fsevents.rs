@@ -147,7 +147,11 @@ extern "C" {
 extern "C" {
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
     fn dispatch_release(obj: *mut c_void);
+    fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
 }
+
+/// The work item `dispatch_sync_f` needs in order to be a barrier.
+extern "C" fn nothing(_: *mut c_void) {}
 
 // ------------------------------------------------------------- the API ----
 
@@ -177,6 +181,48 @@ pub fn current_event_id() -> u64 {
     unsafe { FSEventsGetCurrentEventId() }
 }
 
+/// How long to wait between passes while `fseventsd` catches up.
+///
+/// Measured, not guessed: twenty writes in a burst, replayed in a loop, showed
+/// eighteen paths at 13.7 ms and all twenty at 29.8 ms. The journal is written
+/// by `fseventsd` *after* the change, and a pass ends at `HistoryDone`, which
+/// means "the end of what is written" rather than "the end of what happened".
+const SETTLE_POLL: Duration = Duration::from_millis(15);
+
+/// How many extra passes a replay will spend waiting for `fseventsd`.
+///
+/// The gap these close was found by CI, not by reading the docs: six writes and a
+/// rename issued immediately before a replay delivered two of them. The marker
+/// was correct — the next replay found the rest — but this one had already
+/// reported "here is what changed", and a prefix of the changes is
+/// indistinguishable from all of them.
+///
+/// What it costs, measured on `/` with the loop and without it: a replay 200 ids
+/// behind is 7.5 ms → 52 ms, 5,000 behind is 16.7 ms → 54 ms, 50,000 behind is
+/// 139 ms → 311 ms. Each extra pass re-reads the journal from the last matching
+/// id, because the stream's own cursor is not observable — so the price is one
+/// more scan, paid only while a pass is still turning up paths. A replay that
+/// finds nothing costs what it always did.
+///
+/// Six rounds is a ceiling, not a target: the loop stops as soon as a pass comes
+/// back empty, which is normally the second one. A machine writing fast enough to
+/// outlast it still gets a correct marker, so the next catch-up collects the
+/// remainder; what it must not get is a silent prefix.
+///
+/// There is no cheaper signal. `FSEventStreamGetLatestEventId` was the obvious
+/// candidate and does not work: it counts only the events the path filter let
+/// through, so it sits at the last delivered id and never shows the gap.
+const SETTLE_ROUNDS: u32 = 6;
+
+/// One pass over the journal: a stream at `since`, read to `HistoryDone`.
+struct Pass {
+    paths: Vec<PathBuf>,
+    /// The highest id delivered. This, and only this, may be persisted.
+    last_event_id: u64,
+    events: usize,
+    untrusted: Option<String>,
+}
+
 /// Replay everything that happened under `root` after `since`.
 ///
 /// `timeout` bounds the whole replay: a machine that was off for a month has a
@@ -204,9 +250,6 @@ pub fn replay(root: &Path, since: u64, timeout: Duration) -> Replay {
         }
     };
 
-    let (tx, rx) = channel::<Msg>();
-    let sink = Box::into_raw(Box::new(Sink { tx: Mutex::new(tx) }));
-
     // A marker ahead of the journal is not "nothing changed" — it is a journal
     // that was reset, or a checkpoint from a volume that is not this one.
     // FSEvents answers a future id with an immediate `HistoryDone` and no
@@ -225,6 +268,88 @@ pub fn replay(root: &Path, since: u64, timeout: Duration) -> Replay {
         ));
         return out;
     }
+
+    let deadline = Instant::now() + timeout;
+    // What the journal looked like when the replay began: the settle loop only
+    // waits for activity that arrived after this point.
+    let began = current;
+    let mut cursor = since;
+    let mut rounds = 0;
+    loop {
+        let pass = one_pass(root, cursor, deadline, timeout);
+        out.events += pass.events;
+        out.last_event_id = out.last_event_id.max(pass.last_event_id);
+        // `HistoryDone` says the stream reached the end of what `fseventsd` has
+        // written. Whether the pass found anything is the only signal that more
+        // may still be on its way — so a quiet pass ends the replay, and a pass
+        // that found paths is worth repeating after a pause.
+        let found = !pass.paths.is_empty();
+        out.paths.extend(pass.paths);
+        if let Some(why) = pass.untrusted {
+            out.untrusted = Some(why);
+            break;
+        }
+        // Restart from the last *delivered* id. Starting behind it is safe —
+        // reconciling a path twice is a no-op — but starting ahead would skip
+        // the events in between, which is the one mistake that cannot be undone.
+        cursor = out.last_event_id;
+        if !found {
+            // Nothing reached the journal in time for this pass. If nothing at
+            // all was generated since the replay began, that is the answer and
+            // the loop is done. If ids did move, the changes are still in
+            // `fseventsd` and one more look is worth fifteen milliseconds —
+            // "nothing changed" for a burst written a moment ago is exactly the
+            // failure this loop exists to prevent.
+            if rounds > 0 || current_event_id() == began {
+                break;
+            }
+        }
+        rounds += 1;
+        if rounds >= SETTLE_ROUNDS || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(SETTLE_POLL);
+    }
+
+    // A replay is a whole volume's history; `/System/Volumes/Data` is a second
+    // view of files that are already indexed under `/Users`, and `/Volumes/x`
+    // belongs to someone else's numbering space. `walk.rs` refuses to descend
+    // into both for the same reason, and the events arrive here without that
+    // filter — so apply it, once, before anything stats these paths.
+    out.paths.retain(|p| {
+        if is_alternate_view(p) {
+            return false;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(md) => {
+                use std::os::unix::fs::MetadataExt;
+                md.dev() == root_dev
+            }
+            // Gone already: that is a deletion event, and the caller resolves
+            // it through the index. Keep it.
+            Err(_) => true,
+        }
+    });
+    out.paths.sort();
+    out.paths.dedup();
+    out
+}
+
+/// One stream, from `since` to `HistoryDone`, then torn down.
+///
+/// Separate from [`replay`] because the stream has to be created and released in
+/// one place (see [`create_stream`]) and because a replay may need more than one
+/// of them.
+fn one_pass(root: &Path, since: u64, deadline: Instant, timeout: Duration) -> Pass {
+    let mut out = Pass {
+        paths: Vec::new(),
+        last_event_id: since,
+        events: 0,
+        untrusted: None,
+    };
+
+    let (tx, rx) = channel::<Msg>();
+    let sink = Box::into_raw(Box::new(Sink { tx: Mutex::new(tx) }));
 
     // SAFETY: every pointer below is either from a C constructor whose failure
     // is checked, or the boxed sink, which outlives the stream (it is reclaimed
@@ -256,7 +381,6 @@ pub fn replay(root: &Path, since: u64, timeout: Duration) -> Replay {
             return out;
         }
 
-        let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -297,31 +421,18 @@ pub fn replay(root: &Path, since: u64, timeout: Duration) -> Replay {
         FSEventStreamStop(stream);
         FSEventStreamInvalidate(stream);
         FSEventStreamRelease(stream);
+
+        // `FSEventStreamStop` does not wait for a callback that is already
+        // running, and the sink is the next thing freed. Syncing an empty work
+        // item onto the queue waits for everything dispatched so far — the only
+        // barrier available short of leaking the sink. This is not theoretical:
+        // two replays in one process segfaulted on the second, because the first
+        // one's callback landed after its `Sink` was dropped.
+        dispatch_sync_f(queue, std::ptr::null_mut(), nothing);
         dispatch_release(queue);
         drop(Box::from_raw(sink));
     }
 
-    // A replay is a whole volume's history; `/System/Volumes/Data` is a second
-    // view of files that are already indexed under `/Users`, and `/Volumes/x`
-    // belongs to someone else's numbering space. `walk.rs` refuses to descend
-    // into both for the same reason, and the events arrive here without that
-    // filter — so apply it, once, before anything stats these paths.
-    out.paths.retain(|p| {
-        if is_alternate_view(p) {
-            return false;
-        }
-        match std::fs::symlink_metadata(p) {
-            Ok(md) => {
-                use std::os::unix::fs::MetadataExt;
-                md.dev() == root_dev
-            }
-            // Gone already: that is a deletion event, and the caller resolves
-            // it through the index. Keep it.
-            Err(_) => true,
-        }
-    });
-    out.paths.sort();
-    out.paths.dedup();
     out
 }
 
@@ -529,5 +640,33 @@ mod tests {
     fn the_firmlink_view_is_filtered_out() {
         assert!(is_alternate_view(Path::new("/System/Volumes/Data/Users")));
         assert!(!is_alternate_view(Path::new("/Users")));
+    }
+
+    /// Two replays in one process, which is what the settle loop does.
+    ///
+    /// This segfaulted on the second one before the dispatch queue was drained:
+    /// `FSEventStreamStop` does not wait for a callback that is already running,
+    /// and the sink is freed right after the stream is released. The CLI only
+    /// ever called `replay` once per process, so nothing had noticed.
+    #[test]
+    fn a_second_replay_in_the_same_process_is_not_a_use_after_free() {
+        let dir = temp_dir("twice");
+        fs::write(dir.join("a.txt"), b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let marker = current_event_id();
+        std::thread::sleep(Duration::from_millis(100));
+        fs::write(dir.join("b.txt"), b"y").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+
+        for _ in 0..3 {
+            let r = replay(&dir, marker, Duration::from_secs(5));
+            assert!(r.untrusted.is_none(), "{:?}", r.untrusted);
+            assert!(
+                r.paths.iter().any(|p| p.ends_with("b.txt")),
+                "{:?}",
+                r.paths
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

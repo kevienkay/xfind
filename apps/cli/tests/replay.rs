@@ -232,3 +232,45 @@ fn a_missing_root_is_not_mistaken_for_an_empty_journal() {
 /// Keeps `Path` in scope for the helper signatures above.
 #[allow(dead_code)]
 fn _unused(_: &Path) {}
+
+/// A burst of changes immediately before the catch-up must all be there.
+///
+/// `fseventsd` writes the journal a few milliseconds after the change, so one
+/// pass ends at `HistoryDone` holding only what had reached disk — and returns
+/// it as if it were everything. This is the CI failure of 2026-12-07: six writes
+/// and a rename, two events replayed, then an assertion about the seventh file.
+///
+/// No sleep before the catch-up, which is the whole point. `with_one_change`
+/// sleeps 900 ms and every other test needs it; that sleep is also exactly what
+/// hides this.
+#[test]
+fn changes_made_just_before_the_catch_up_are_all_replayed() {
+    let s = Sandbox::new("burst");
+    fs::write(s.root().join("a").join("seed.txt"), b"seed").unwrap();
+    s.index();
+    std::thread::sleep(Duration::from_millis(200));
+
+    for i in 0..5 {
+        fs::write(s.root().join("a").join(format!("burst{i}.txt")), b"y").unwrap();
+    }
+    fs::create_dir_all(s.root().join("later")).unwrap();
+    fs::write(s.root().join("later").join("deep.txt"), b"z").unwrap();
+
+    let (out, err) = s.catchup();
+    assert!(
+        out.contains("replayed the change journal"),
+        "expected the journal:\n{out}\n{err}"
+    );
+
+    for i in 0..5 {
+        let name = format!("burst{i}.txt");
+        assert!(
+            s.search(&format!("burst{i}")).contains(&name),
+            "{name} was not replayed:\n{out}"
+        );
+    }
+    assert!(
+        s.search("deep").contains("deep.txt"),
+        "the last write was not replayed:\n{out}"
+    );
+}
