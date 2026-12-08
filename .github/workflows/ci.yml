@@ -18,7 +18,8 @@ env:
   # ever has to be removed, the engine has quietly become nightly-only.
   RUSTUP_TOOLCHAIN: stable
 
-# Linux and Windows run on every push. macOS runs nightly and on demand.
+# Linux and Windows run on every push. macOS runs nightly, on demand, and on a
+# push that touches code only macOS can exercise — the `changes` job below.
 #
 # This repository is only intermittently granted a macOS runner: a queued macOS
 # job is cancelled after fifteen minutes, and a cancelled job fails the whole
@@ -31,8 +32,92 @@ env:
 # macOS is the machine this is developed on, so it is exercised on every local
 # `cargo test`; CI's job is to catch what local runs cannot, and that is Windows
 # (the NTFS backend cannot even compile natively on macOS, only type-check via
-# `cargo check --target x86_64-pc-windows-msvc`).
+# `cargo check --target x86_64-pc-windows-msvc`). The corollary is that a push
+# should not spend a scarce macOS runner on code Linux and Windows already run.
+# Skipping it on unrelated pushes is safe only because the nightly run is the
+# backstop: a path the filter misses is still covered within a day.
 jobs:
+  # Decides whether the macOS job is worth a runner. Deliberately a separate job
+  # rather than a `paths:` filter on the workflow: that would skip Linux and
+  # Windows too, and they are the platforms this cannot be tested on locally.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # `git diff` needs both ends of the range; the default depth of 1 has
+          # only the tip.
+          fetch-depth: 0
+
+      - id: filter
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          # Anything that is not a push may as well run macOS: a schedule or a
+          # manual dispatch is a deliberate request, and a pull request has not
+          # been merged yet.
+          case "$EVENT" in
+            schedule|workflow_dispatch|pull_request)
+              echo "macos=true" >> "$GITHUB_OUTPUT"
+              echo "$EVENT: running macOS"
+              exit 0
+              ;;
+          esac
+
+          # A new branch has no `before`; there is nothing to compare against,
+          # so assume the worst rather than silently skipping.
+          if [ -z "${BEFORE:-}" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            echo "no previous commit to compare against: running macOS"
+            exit 0
+          fi
+
+          # Code only macOS can exercise. A regex rather than a `case` list
+          # because a comment cannot sit between the `|`-continued patterns:
+          # the backslash joins the line first, so the `#` lands mid-word and
+          # is read as part of the pattern, backticks and all.
+          #
+          #   crates/platform/src/*  — the FSEvents backend and the unix walk
+          #                            underneath it. Everything else in
+          #                            `crates/` is run by the other two jobs.
+          #   apps/cli/tests/replay  — the one test gated on `target_os`.
+          #   apps/ui/*              — GPUI builds Metal shaders; no Linux or
+          #                            Windows runner can.
+          #   ci.yml                 — a change to the macOS job has to be
+          #                            observed by it.
+          macos_re='^(crates/platform/src/(fsevents|walk|posix|volumes|watch|lib)\.rs|apps/cli/tests/replay\.rs|apps/ui/.*|\.github/workflows/ci\.yml)$'
+
+          macos=false
+          # A range that does not resolve (a force-push onto a rewritten
+          # branch, a `before` this clone never fetched) must not read as
+          # "nothing changed" — that would skip macOS silently, and the failure
+          # would look like a green run.
+          if ! changed="$(git diff --name-only "$BEFORE"..HEAD 2>/dev/null)"; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            echo "cannot diff $BEFORE..HEAD: running macOS"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if [[ "$file" =~ $macos_re ]]; then
+              macos=true
+              echo "macOS-relevant: $file"
+            fi
+          done <<< "$changed"
+
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "macOS job: $macos"
+
   ci:
     name: ci / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -399,5 +484,6 @@ jobs:
     name: ci / macos-latest
     runs-on: macos-latest
     timeout-minutes: 30
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     steps: *steps
