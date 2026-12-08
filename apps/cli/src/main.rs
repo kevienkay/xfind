@@ -2513,6 +2513,36 @@ fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Cha
         })
         .collect();
     fastfind_core::catchup::drop_reused_removals(&mut removes, &alive);
+
+    // A node whose directory is not in the index cannot be reached by any path,
+    // and storing it makes it a root of its own. The walk skips directories it
+    // cannot read — `/private/var/folders/.../C`, parts of `/private/var/db` —
+    // but the watcher is handed their children anyway, and each one became a new
+    // top of the tree. That is where the 1,147 roots came from, and the four
+    // that reappeared within seconds of the last rebuild were
+    // `evt_v12_journalAttr_*.processed` files whose directory is not indexed.
+    //
+    // A parent in this same batch counts: `mkdir -p a/b` arrives as two paths and
+    // they are applied shallow-first. Only upserts count — a removed FRN is about
+    // to stop existing.
+    let incoming: std::collections::HashSet<u64> = upserts
+        .iter()
+        .filter_map(|(_, c)| match c {
+            Change::Upsert { frn, .. } => Some(*frn),
+            Change::Remove { .. } => None,
+        })
+        .collect();
+    upserts.retain(|(_, c)| match c {
+        Change::Upsert { parent_frn, .. } => {
+            incoming.contains(parent_frn)
+                || snap
+                    .table
+                    .frn_map
+                    .get(&snap.table.frn, *parent_frn)
+                    .is_some()
+        }
+        Change::Remove { .. } => true,
+    });
     upserts.sort_by_key(|(depth, _)| *depth);
     let mut out = removes;
     out.extend(upserts.into_iter().map(|(_, c)| c));
@@ -3221,6 +3251,57 @@ mod tests {
         // not "ignore the whole batch".
         let changes = reconcile_against(&snap, Path::new("/"), &[PathBuf::from("/Users")]);
         assert_eq!(changes.len(), 1, "{changes:?}");
+    }
+
+    /// A file whose directory is not in the index cannot be reached by any path.
+    /// Storing it makes it a root, and the walk skips directories it cannot read
+    /// while the watcher is still handed their children — that is where the
+    /// 1,147 roots came from.
+    #[test]
+    fn a_file_whose_directory_is_not_indexed_does_not_become_a_root() {
+        let base = std::env::temp_dir().join(format!("ff-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/x.txt"), b"x").unwrap();
+
+        let root = fastfind_platform::stat_path(&base).unwrap();
+        let mut b = IndexBuilder::new(16, 1, b'/');
+        b.upsert(
+            root.frn,
+            root.frn,
+            base.to_str().unwrap(),
+            0,
+            0,
+            0,
+            fastfind_core::ATTR_DIRECTORY,
+        );
+        let snap = b.finish();
+
+        let file = base.join("sub/x.txt");
+        let changes = reconcile_against(&snap, &base, std::slice::from_ref(&file));
+        assert!(
+            changes.is_empty(),
+            "a node with no parent in the table became a root: {changes:?}"
+        );
+
+        // The control: once the directory is indexed, the same file is kept, so
+        // this is a filter and not a blanket skip.
+        let sub = fastfind_platform::stat_path(&base.join("sub")).unwrap();
+        let mut b = IndexBuilder::from_snapshot(&snap);
+        b.upsert(
+            sub.frn,
+            root.frn,
+            "sub",
+            0,
+            0,
+            0,
+            fastfind_core::ATTR_DIRECTORY,
+        );
+        let snap = b.finish();
+        let changes = reconcile_against(&snap, &base, &[file]);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
