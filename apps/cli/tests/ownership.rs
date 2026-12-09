@@ -165,9 +165,14 @@ fn a_rebuild_is_refused_while_the_daemon_holds_the_index() {
         "index must fail while the daemon runs:\n{stdout}\n{stderr}"
     );
     // Not just "failed": the message has to name the process to quit. Every
-    // writer here is the same binary, so the subcommand is the useful part.
+    // writer here is the same binary, so the subcommand is the useful part —
+    // checked as two substrings rather than one because Windows names it
+    // `fastfind.exe`.
     assert!(
-        stderr.contains("being written by") && stderr.contains("fastfind serve"),
+        stderr.contains("being written by")
+            && stderr.contains("fastfind")
+            && stderr.contains("serve")
+            && stderr.contains("pid"),
         "the refusal must name the holder:\n{stderr}"
     );
     assert!(
