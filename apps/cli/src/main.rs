@@ -125,6 +125,8 @@ OPTIONS
                     path:src  modified:<7d  type:image  is:dir|file|hidden
   --max-bytes <n>   content: skip files larger than this (default 20MB)
   --max-text <n>    content: keep at most this much text per file (default 2MB)
+  --limit <n>       content: stop after n text files (default 50000; a whole
+                    disk needs an explicit larger value — see the output)
   --snippets        include a text snippet per content hit
   --no-daemon       ignore a running daemon and load the snapshot here
   --stat            fill size/mtime by stat-ing the result files
@@ -1294,6 +1296,40 @@ fn spawn_writer(
 
 /// Build the content index for a subtree, using the native index to enumerate
 /// files instead of walking the disk again.
+/// Text-file candidates in `from..hi` that a pass stopped by `--limit` never
+/// reached.
+///
+/// Deliberately shares the pass's rules (deleted nodes, noise directories,
+/// text extensions) so the two numbers add up: `considered + this` is the size
+/// of the corpus the user asked about. It reads no file and builds no path.
+fn count_unreached_text(snap: &Snapshot, from: u32, hi: u32) -> usize {
+    let mut n = from;
+    let mut count = 0;
+    while n < hi {
+        let i = n as usize;
+        if snap.table.is_deleted(n) {
+            n += 1;
+            continue;
+        }
+        if is_dir(snap.table.attrs[i]) {
+            if is_noise_dir(snap.names.get(snap.table.name[i])) {
+                n = snap.subtree_end(n);
+                continue;
+            }
+            n += 1;
+            continue;
+        }
+        let name = snap.names.get_str(snap.table.name[i]);
+        if fastfind_content::extract::is_text_ext(&fastfind_content::extract::ext_of(Path::new(
+            name,
+        ))) {
+            count += 1;
+        }
+        n += 1;
+    }
+    count
+}
+
 fn cmd_content(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
@@ -1346,10 +1382,15 @@ fn cmd_content(argv: &[String]) -> i32 {
         }
     }
 
+    // 50,000 covers a `~/Documents`-sized subtree (35,156 text files here, 205 MB
+    // read, ~100 MB of index) in seconds. It does not cover a whole disk: that is
+    // ~8 GB of text by the same estimate, so `content /` still needs an explicit
+    // `--limit`. The default used to be 2,000, which quietly covered 5.7% of one
+    // Documents folder and said "2,000 docs total" as if that were the corpus.
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(2_000);
+        .unwrap_or(50_000);
     let mut cfg = ExtractConfig::default();
     if let Some(v) = args.flag("max-bytes").and_then(|s| s.parse().ok()) {
         cfg.max_file_bytes = v;
@@ -1418,7 +1459,11 @@ fn cmd_content(argv: &[String]) -> i32 {
             node += 1;
             continue;
         }
-        let ext = fastfind_content::extract::ext_of(Path::new(&snap.path_of(node)));
+        // The extension comes from the name, not from `path_of`: building a path
+        // allocates and walks the parent chain for every file, and only the last
+        // component can carry an extension.
+        let name = snap.names.get_str(snap.table.name[i]);
+        let ext = fastfind_content::extract::ext_of(Path::new(name));
         if !fastfind_content::extract::is_text_ext(&ext) {
             node += 1;
             continue;
@@ -1454,6 +1499,16 @@ fn cmd_content(argv: &[String]) -> i32 {
         }
         node += 1;
     }
+    // Stopping at `--limit` and having no matches are the same output today:
+    // a count and a blank. Anyone who indexes `~/Documents` and then searches
+    // their notes gets `No matches.` from files that were never read. Counting
+    // the tail is cheap — no paths, no IO, just the extension of each remaining
+    // name — so the number that was silently dropped can be stated.
+    let unreached = if considered >= limit {
+        count_unreached_text(&snap, node, hi)
+    } else {
+        0
+    };
     match engine.commit() {
         Ok(_) => {}
         Err(e) => {
@@ -1473,6 +1528,27 @@ fn cmd_content(argv: &[String]) -> i32 {
         human_bytes(bytes_indexed),
         started.elapsed()
     );
+    // The coverage line. `covered` is what this pass looked at — indexed or
+    // already present — and `not indexed` is what the limit cut off. Both are
+    // needed: one number alone is what made "2,000 docs total" look like a
+    // corpus size.
+    println!(
+        "{} text files · {} covered · {} not indexed{}",
+        num((considered + unreached) as u64),
+        num(considered as u64),
+        num(unreached as u64),
+        if unreached > 0 {
+            format!("  (stopped at --limit {})", num(limit as u64))
+        } else {
+            String::new()
+        }
+    );
+    if unreached > 0 {
+        println!(
+            "  re-run with --limit {} or larger to cover the rest",
+            num((considered + unreached) as u64)
+        );
+    }
     0
 }
 
@@ -3394,6 +3470,36 @@ mod tests {
             d.samples.len(),
             3,
             "the message names three and counts the rest"
+        );
+    }
+
+    /// The number that `--limit` used to swallow has to be the same number the
+    /// pass would have considered: same noise rule, same extension rule. If the
+    /// two disagree, `covered + not indexed` stops being the size of the corpus
+    /// and the new line is worse than no line.
+    #[test]
+    fn the_unreached_count_uses_the_pass_rules() {
+        let mut b = IndexBuilder::new(16, 1, b'/');
+        b.upsert(2, 2, "/", 0, 0, 0, fastfind_core::ATTR_DIRECTORY);
+        b.upsert(3, 2, "docs", 0, 0, 0, fastfind_core::ATTR_DIRECTORY);
+        b.upsert(4, 3, "a.txt", 10, 0, 0, 0);
+        b.upsert(5, 3, "b.md", 10, 0, 0, 0);
+        b.upsert(6, 3, "c.bin", 10, 0, 0, 0);
+        // A noise directory: its subtree is skipped, not walked.
+        b.upsert(7, 2, ".git", 0, 0, 0, fastfind_core::ATTR_DIRECTORY);
+        b.upsert(8, 7, "HEAD.txt", 10, 0, 0, 0);
+        let snap = b.finish();
+
+        assert_eq!(
+            count_unreached_text(&snap, 0, snap.table.len() as u32),
+            2,
+            "a.txt and b.md only: .bin is not text, .git is skipped"
+        );
+        // Starting past a.txt counts what a pass that stopped there would leave.
+        assert_eq!(count_unreached_text(&snap, 3, snap.table.len() as u32), 1);
+        assert_eq!(
+            count_unreached_text(&snap, snap.table.len() as u32, snap.table.len() as u32),
+            0
         );
     }
 }
