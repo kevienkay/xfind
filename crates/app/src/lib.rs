@@ -56,6 +56,17 @@ use fastfind_core::{
 /// without letting rank 1 swamp the agreement of ranks 2–10.
 pub const RRF_K: f32 = 60.0;
 
+/// A content hit that has been resolved to a node in the snapshot and passed
+/// the structured filters.
+///
+/// Resolving before the caller's `limit` is what makes the limit mean "rows the
+/// user can see" rather than "documents Tantivy happened to return".
+struct ContentRow {
+    node: NodeId,
+    frn: u64,
+    score: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchMode {
@@ -340,16 +351,25 @@ impl Engine {
             (Vec::new(), 0)
         };
 
+        // Filters are applied to the native query (so they narrow the
+        // candidate set) *and* to every content-derived row, because a content
+        // hit never went through the native evaluator. One expression, one
+        // meaning — see `eval_node`.
+        let now = fastfind_core::model::now_unix();
+        let filter = self.filter_expr(req);
+
         let content = match req.mode {
             SearchMode::Filename => None,
             SearchMode::FullText | SearchMode::Combined => match content {
-                Some(engine) => match engine.search_page(&req.query, keep, 0) {
-                    Ok(hits) => Some(hits),
-                    Err(e) => {
-                        warnings.push(format!("content search failed: {e}"));
-                        None
+                Some(engine) => {
+                    match self.content_rows(snap, engine, &req.query, keep, &filter, now) {
+                        Ok(rows) => Some(rows),
+                        Err(e) => {
+                            warnings.push(format!("content search failed: {e}"));
+                            None
+                        }
                     }
-                },
+                }
                 None => {
                     warnings.push(match req.mode {
                         SearchMode::FullText => {
@@ -362,20 +382,12 @@ impl Engine {
             },
         };
 
-        // Filters are applied to the native query (so they narrow the
-        // candidate set) *and* to every content-derived row, because a content
-        // hit never went through the native evaluator. One expression, one
-        // meaning — see `eval_node`.
-        let now = fastfind_core::model::now_unix();
-        let filter = self.filter_expr(req);
         let results = match (req.mode, content) {
             (SearchMode::Filename, _) => self.rows_from_native(snap, &native.0, &filter, now),
-            (SearchMode::FullText, Some(hits)) => {
-                self.rows_from_content(snap, hits, req, &filter, now)
-            }
+            (SearchMode::FullText, Some(rows)) => self.rows_from_content(snap, rows, req),
             (SearchMode::FullText, None) => Vec::new(),
-            (SearchMode::Combined, Some(hits)) => {
-                self.fuse(snap, &native.0, &hits, req, &filter, now)
+            (SearchMode::Combined, Some(rows)) => {
+                self.fuse(snap, &native.0, &rows, req, &filter, now)
             }
             (SearchMode::Combined, None) => self.rows_from_native(snap, &native.0, &filter, now),
         };
@@ -479,41 +491,90 @@ impl Engine {
             .collect()
     }
 
+    /// Content hits, resolved to snapshot nodes and filtered, `want` of them.
+    ///
+    /// Paging rather than one call is the fix for a silent shortfall: the index
+    /// can hold documents the snapshot no longer has (nothing deletes them
+    /// unless `content` runs a collection pass), and each one used to consume a
+    /// slot in `keep` before being dropped here. Ask for 50, get 9 — with
+    /// nothing saying why. Now the page is filled from further down the result
+    /// list, so `limit` counts rows the caller can actually see.
+    ///
+    /// The batch doubles so a mostly-stale index costs O(log n) round trips
+    /// rather than one per row; `SCAN_CAP` bounds the pathological case where
+    /// the whole index is stale.
+    fn content_rows(
+        &self,
+        snap: &Snapshot,
+        engine: &ContentEngine,
+        query: &str,
+        want: usize,
+        filter: &Option<Expr>,
+        now: i64,
+    ) -> Result<Vec<ContentRow>, fastfind_content::ContentError> {
+        const SCAN_CAP: usize = 100_000;
+        let mut out: Vec<ContentRow> = Vec::with_capacity(want.min(4096));
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut offset = 0usize;
+        let mut batch = want.max(64);
+        loop {
+            let hits = engine.search_page(query, batch, offset)?;
+            let got = hits.len();
+            for h in hits {
+                let Some(node) = snap
+                    .node_by_identity(fastfind_core::FileIdentity::new(snap.volume_id, h.file_id))
+                else {
+                    // The content index still has a document for a file the
+                    // native index no longer knows. Drop it: a ghost row with
+                    // no path is worse than one fewer result.
+                    continue;
+                };
+                if !seen.insert(h.file_id) {
+                    continue;
+                }
+                if !self.passes(snap, filter, node, now) {
+                    continue;
+                }
+                out.push(ContentRow {
+                    node,
+                    frn: h.file_id,
+                    score: h.score,
+                });
+                if out.len() >= want {
+                    return Ok(out);
+                }
+            }
+            offset += got;
+            if got < batch || offset >= SCAN_CAP {
+                break;
+            }
+            batch = (batch * 2).min(8_192);
+        }
+        Ok(out)
+    }
+
     fn rows_from_content(
         &self,
         snap: &Snapshot,
-        hits: Vec<fastfind_content::ContentHit>,
+        rows: Vec<ContentRow>,
         req: &SearchRequest,
-        filter: &Option<Expr>,
-        now: i64,
     ) -> Vec<SearchResult> {
         let needles = if req.snippets {
             tokenize_needles(&req.query)
         } else {
             Vec::new()
         };
-        let mut out = Vec::with_capacity(hits.len());
-        for h in hits {
-            let Some(node) =
-                snap.node_by_identity(fastfind_core::FileIdentity::new(snap.volume_id, h.file_id))
-            else {
-                // The content index still has a document for a file the native
-                // index no longer knows. Drop it: showing a ghost row with no
-                // path is worse than showing one fewer result.
-                continue;
-            };
-            if !self.passes(snap, filter, node, now) {
-                continue;
-            }
-            // Content-only: no native score, so a cross-volume merge puts it
-            // after every name match rather than inventing a rank for it.
-            let mut row = self.row(snap, node, h.score, None, vec![MatchedField::Content]);
-            if req.snippets {
-                row.snippet = self.make_snippet(&row.path, &needles);
-            }
-            out.push(row);
-        }
-        out
+        rows.into_iter()
+            .map(|r| {
+                // Content-only: no native score, so a cross-volume merge puts it
+                // after every name match rather than inventing a rank for it.
+                let mut row = self.row(snap, r.node, r.score, None, vec![MatchedField::Content]);
+                if req.snippets {
+                    row.snippet = self.make_snippet(&row.path, &needles);
+                }
+                row
+            })
+            .collect()
     }
 
     /// Reciprocal rank fusion.
@@ -527,7 +588,7 @@ impl Engine {
         &self,
         snap: &Snapshot,
         native: &[Hit],
-        content_hits: &[fastfind_content::ContentHit],
+        content: &[ContentRow],
         req: &SearchRequest,
         filter: &Option<Expr>,
         now: i64,
@@ -542,15 +603,10 @@ impl Engine {
             e.1 = true;
             e.4 = Some(h.score);
         }
-        for (rank, h) in content_hits.iter().enumerate() {
-            let Some(node) =
-                snap.node_by_identity(fastfind_core::FileIdentity::new(snap.volume_id, h.file_id))
-            else {
-                continue;
-            };
+        for (rank, r) in content.iter().enumerate() {
             let e = fused
-                .entry(h.file_id)
-                .or_insert((0.0, false, false, node, None));
+                .entry(r.frn)
+                .or_insert((0.0, false, false, r.node, None));
             e.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
             e.2 = true;
         }

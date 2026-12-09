@@ -1509,6 +1509,29 @@ fn cmd_content(argv: &[String]) -> i32 {
     } else {
         0
     };
+    // Collect documents for files the snapshot no longer has. Nothing else
+    // deletes from the content index, so a file removed while `content` was not
+    // running stays there for good — and it does not just waste space, it takes
+    // a slot in every `limit` and is dropped afterwards by the caller.
+    //
+    // The snapshot is whole-volume even when the pass is restricted to a
+    // subtree, so an identity missing from it is missing from the volume: this
+    // is safe to run on a subtree pass too. A file too new for the daemon to
+    // have saved yet reads as missing, which costs at most a re-extraction on
+    // the next pass — the document could not have existed yet.
+    let volume = snap.volume_id;
+    let collected = match engine.retain(|id| {
+        snap.node_by_identity(fastfind_core::FileIdentity::new(volume, id))
+            .is_some()
+    }) {
+        Ok(n) => n,
+        Err(e) => {
+            // Not fatal: the index is still correct, only larger than it needs
+            // to be. Saying so is better than a silent 9-of-50 result later.
+            eprintln!("content: could not collect stale documents: {e}");
+            0
+        }
+    };
     match engine.commit() {
         Ok(_) => {}
         Err(e) => {
@@ -1547,6 +1570,12 @@ fn cmd_content(argv: &[String]) -> i32 {
         println!(
             "  re-run with --limit {} or larger to cover the rest",
             num((considered + unreached) as u64)
+        );
+    }
+    if collected > 0 {
+        println!(
+            "{} stale documents collected (files the index no longer has)",
+            num(collected as u64)
         );
     }
     0

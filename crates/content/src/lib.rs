@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
+use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, TextFieldIndexing,
     TextOptions, Value,
@@ -359,6 +359,59 @@ impl ContentEngine {
     /// Documents visible to search (last commit).
     pub fn doc_count(&self) -> u64 {
         self.reader.searcher().num_docs()
+    }
+
+    /// Every `file_id` the index still holds a document for.
+    ///
+    /// Not a public search: this is for the one caller that needs to compare
+    /// the index against the native snapshot. `TopDocs` over `AllQuery` rather
+    /// than a segment walk because the reader already knows how to materialise
+    /// a document by address, and the ordering of equal scores does not matter
+    /// when every hit is collected.
+    pub fn all_file_ids(&self) -> Result<Vec<u64>> {
+        self.reader.reload()?;
+        let searcher = self.reader.searcher();
+        let n = searcher.num_docs() as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let top = searcher.search(&AllQuery, &TopDocs::with_limit(n).order_by_score())?;
+        let mut out = Vec::with_capacity(top.len());
+        for (_score, addr) in top {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            if let Some(id) = doc.get_first(self.fields.file_id).and_then(|v| v.as_u64()) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete every document whose `file_id` the predicate rejects.
+    ///
+    /// Nothing else ever removes a document. A file deleted while `content` was
+    /// not running therefore stays in the index forever, and those documents
+    /// are not merely dead weight: they occupy slots in `limit` and are dropped
+    /// afterwards by the caller, which is how a query for 50 results returned 9.
+    ///
+    /// The caller must be able to answer for *every* identity in the index — a
+    /// pass over one subtree cannot, because it cannot tell a file that was
+    /// deleted from one it simply was not asked about. Hence the predicate
+    /// rather than a list of ids.
+    pub fn retain(&mut self, keep: impl Fn(u64) -> bool) -> Result<usize> {
+        let ids = self.all_file_ids()?;
+        let mut removed = 0;
+        for id in ids {
+            if keep(id) {
+                continue;
+            }
+            let fields = self.fields;
+            self.writer_mut()?
+                .delete_term(Term::from_field_u64(fields.file_id, id));
+            self.state.remove(id);
+            self.uncommitted += 1;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// Delete-then-add, so re-indexing the same identity replaces its document
@@ -869,5 +922,50 @@ mod tests {
             Err(ContentError::NoIndex(_))
         ));
         assert!(!dir.join(INDEX_DIR).exists(), "it created the index anyway");
+    }
+
+    /// Nothing else deletes a document. A file removed while `content` was not
+    /// running leaves its document behind, and it stays until something
+    /// compares the index against the tree — which is `retain`.
+    #[test]
+    fn retain_removes_only_what_the_caller_rejects() {
+        let dir = tmpdir("retain");
+        let mut e = ContentEngine::open(&dir, 1, 16 << 20).unwrap();
+        for id in 1..=5u64 {
+            e.upsert(&doc(id, "n.txt", "lighthouse")).unwrap();
+        }
+        e.commit().unwrap();
+        assert_eq!(e.doc_count(), 5);
+
+        let mut ids = e.all_file_ids().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5], "every identity, sorted");
+
+        // 1, 2 and 5 are gone from the tree; 3 and 4 remain.
+        let removed = e.retain(|id| id == 3 || id == 4).unwrap();
+        assert_eq!(removed, 3);
+        e.commit().unwrap();
+        assert_eq!(e.doc_count(), 2);
+        assert_eq!(e.search("lighthouse", 10).unwrap().len(), 2);
+        assert_eq!(e.all_file_ids().unwrap().len(), 2, "and not just hidden");
+        // The state table follows, or the next pass would skip re-extraction.
+        assert!(e.state().get(1).is_none());
+
+        // A predicate that keeps everything is a no-op, not a rebuild.
+        assert_eq!(e.retain(|_| true).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retain_needs_a_writer() {
+        let dir = tmpdir("retain-ro");
+        let mut w = ContentEngine::open(&dir, 1, 16 << 20).unwrap();
+        w.upsert(&doc(1, "a.txt", "alpha")).unwrap();
+        w.commit().unwrap();
+        drop(w);
+
+        let mut r = ContentEngine::open_read_only(&dir, 1).unwrap();
+        assert!(matches!(r.retain(|_| false), Err(ContentError::ReadOnly)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

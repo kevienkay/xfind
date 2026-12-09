@@ -277,3 +277,57 @@ fn filters_apply_to_content_hits_too() {
     assert_eq!(resp.results[0].name, "bridge.txt");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The content index can hold documents for files the native snapshot no longer
+/// has. Nothing deletes them unless `content` runs a collection pass, and they
+/// used to consume the caller's `limit` before being dropped: asking for three
+/// results returned none, with no warning and nothing on screen to explain it.
+#[test]
+fn stale_documents_do_not_consume_the_limit() {
+    let dir = tmpdir("stale");
+    let mut content = ContentEngine::open(&dir, VOLUME, 16 << 20).unwrap();
+    // Forty documents for files that do not exist. Short bodies, so BM25 ranks
+    // them above the three real ones — which is what made the shortfall appear.
+    for i in 0..40u64 {
+        content
+            .upsert(&ContentDoc {
+                file_id: 1_000 + i,
+                name: "gone.txt",
+                ext: "txt",
+                content: "lighthouse",
+                modified_at: 0,
+                file_size: 10,
+            })
+            .unwrap();
+    }
+    for (id, name) in [(3u64, "report.md"), (4, "bridge.txt"), (5, "other.rs")] {
+        content
+            .upsert(&ContentDoc {
+                file_id: id,
+                name,
+                ext: "txt",
+                content: "lighthouse, and then enough further words to make this \
+                          document rank below the short ones that no longer exist",
+                modified_at: 0,
+                file_size: 120,
+            })
+            .unwrap();
+    }
+    content.commit().unwrap();
+
+    let engine = Engine::with_content(fixture(), content);
+    let resp = engine.search(
+        &SearchRequest::new("lighthouse")
+            .mode(SearchMode::FullText)
+            .limit(3),
+    );
+
+    let names: Vec<&str> = resp.results.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), 3, "the page must be full: {names:?}");
+    assert_eq!(
+        names,
+        vec!["report.md", "bridge.txt", "other.rs"],
+        "and full of rows that exist"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
