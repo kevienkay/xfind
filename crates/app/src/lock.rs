@@ -24,11 +24,23 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The lock file's name inside `<volume>/native-index/`.
 pub const LOCK_FILE: &str = "lock";
+
+/// Who holds it, as `"<pid> <command>"`.
+///
+/// A second file, which is not the obvious design and is here for one reason:
+/// on Windows `try_lock` takes a `LockFileEx` on the *whole* file, and a read of
+/// a locked range fails — so the pid cannot live in the file it describes. The
+/// first Windows CI run of this module is how that was found; on unix a second
+/// open would have read the text happily, so nothing local could have caught it.
+///
+/// A stale `lock.pid` is harmless: it is only read while `lock` is held, and the
+/// process that holds `lock` wrote it on the way in.
+const HOLDER_FILE: &str = "lock.pid";
 
 /// A held claim on one volume's native index. Dropping it releases the lock.
 #[derive(Debug)]
@@ -94,7 +106,7 @@ impl VolumeLock {
     pub fn acquire(native_dir: &Path) -> Result<Self, LockError> {
         std::fs::create_dir_all(native_dir).map_err(LockError::Io)?;
         let path = native_dir.join(LOCK_FILE);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -107,7 +119,7 @@ impl VolumeLock {
             Err(TryLockError::WouldBlock) => {
                 // Read the pid *after* failing, so it belongs to the process
                 // that is actually holding it rather than to the last one.
-                let holder = read_holder(&path);
+                let holder = read_holder(&native_dir.join(HOLDER_FILE));
                 return Err(LockError::Busy { path, holder });
             }
             Err(TryLockError::Error(e)) => return Err(LockError::Io(e)),
@@ -116,10 +128,10 @@ impl VolumeLock {
         // Say who we are, for the message the next process will print. Failure
         // here is not worth failing the command over: the lock is already held,
         // and the only loss is a less specific message.
-        let _ = file.set_len(0);
-        let _ = file.seek(SeekFrom::Start(0));
-        let _ = writeln!(file, "{} {}", std::process::id(), command_name());
-        let _ = file.flush();
+        let _ = std::fs::write(
+            native_dir.join(HOLDER_FILE),
+            format!("{} {}", std::process::id(), command_name()),
+        );
 
         Ok(Self { _file: file, path })
     }
