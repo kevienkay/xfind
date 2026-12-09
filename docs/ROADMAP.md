@@ -9,7 +9,7 @@
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。231 项测试绿，CI 绿（`48185630500`）。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。241 项测试绿。
 
 **CI 的 macOS job 不再在每次 push 上跳过了。** 上一版这里写的是「CI 绿」，但那个绿是「macOS 被 `if:` 写死跳过」换来的 —— 12-07 的定时任务一跑，catch-up 的断言立刻挂了，在 `main` 上躺了一天没人知道。现在由一个 `changes` job 判断这次 push 有没有动到只有 macOS 能验的东西（`fsevents.rs`、`walk.rs`、`apps/ui`、macOS 专属的集成测试、以及 `ci.yml` 自己），有才跑。这也只是降低概率：12-08 的定时任务在队列里等了 15 分钟、0 步执行就被取消 —— **「定时跑」不等于「跑过」**，和这一轮的主结论是同一句话。
 
@@ -18,7 +18,9 @@
 - **内容检索上线了。** 窗口里按 Tab 在 `filename` ↔ `content` 之间切；`content` 是纯内容命中，不是融合。本机 `~/.fastfind/root/content-index/` 里有 **2,000 个文档**（`content ~/Documents` 的默认上限），`search quick --mode fulltext` 3.83 ms。
 - **索引刚重建过。** 12-06 那份快照带着 `mnt1` 这个坏根（见 §2E），昨天整份重建：3,075,358 节点、85 秒、`roots 1`、`describes("/") true`。
 
-> **但这两样都只完成了一半。** 内容索引覆盖 `~/Documents` 的 **5.7%**（2,000 / 35,156），而输出里没有一句说它停了；`content` 在 app 运行时根本打不开索引（Tantivy 独占锁）。详见 §1d 和 §2F —— 这一轮的头两条都是从这里来的。
+> **这一轮把「索引归谁写」这件事做完了（E1/E2/E3）。** `index`/`catchup`/`serve` 现在在 `native-index/lock` 上抢一把 `flock`：守护进程持锁到退出，重建拿不到就明确失败并说出是谁持着（`fastfind serve` (pid 4711)），不再打印「重建成功」然后十秒后被写回。守护进程改为**只读**打开内容索引，`fastfind content` 因此在 app 运行时可用（之前是 `LockBusy`，0.21 秒退出、一个文档没进）；查询前 `reader.reload()` 让新文档**下一次查询**就可见，不用重启。
+>
+> **剩下的一半没变。** 内容索引覆盖 `~/Documents` 的 **5.7%**（2,000 / 35,156），而输出里没有一句说它停了（F1，未做）。详见 §1d 和 §2F。
 
 > 上一版这一段写的是「要手动从终端启动，没有登录启动，没有托盘」—— 三句现在全是假的。留这一行是因为它说明了一件比它自己更重要的事：**这份文档的「现状」段是最容易过期的一段**，而它一旦过期，后面所有取舍的立论都跟着假。第 3 轮开头先改这一段，不是文档洁癖，是因为下面每一条的优先级都建立在「已经有什么」之上。
 
@@ -265,6 +267,9 @@ this means there is already an `IndexWriter` working on this `Directory`...")
 
 **3. 就算修了第 2 条，守护进程也看不到新文档。** `ReloadPolicy::Manual`，而 `reload()` 只在 `commit()` 里调用（第 339 行）—— 守护进程从不 commit，所以它的 reader 冻结在 `open` 那一刻。先开 app 再补索引，新文档要重启才可见。
 
+**4. 修了第 2、3 条之后才露出来的第三个：内容索引看不见守护进程新加的文件。**
+`subtree` 返回的是**连续区间**，而活索引把新插入的节点追加到表尾 —— 落在所有区间之外，靠 `Snapshot::delta` 补（查询已经这么做了）。`cmd_content` 是按区间切片遍历的，于是「守护进程跑起来之后新建的文件」在快照里、`search` 按名字能找到、`content` 却永远不索引它。修法是 `cmd_content` 加载后若 `delta` 非空先 `rebuild_index()`（3M 节点 110 ms，对一次 280 MB 的快照读取是噪声）。**这一条是 E3 的验收卡住时才发现的** —— 补了索引、查询也 reload 了，却什么都搜不到，因为文档根本没进去。
+
 **修法**（从一行到四十行不等）：
 
 | | 做什么 | 效果 |
@@ -275,11 +280,11 @@ this means there is already an `IndexWriter` working on this `Directory`...")
 
 E1 也可以做成「保存前比对文件 generation」，但那只是把窗口缩小，不是消除；`flock` 是唯一能同时挡住「两个 daemon」和「daemon 对 CLI」的机制。
 
-**验收**：
+**验收**（三条都过了，见 §3 第 4 轮表里的提交与测试名）：
 
-- 守护进程在跑时 `fastfind index /` **必须**以非零退出码失败并说明原因，不能打印「重建成功」
-- 守护进程在跑时 `fastfind content ~/Documents` 成功，且**同一个**守护进程的下一次 `combined` 查询能看到新文档
-- 上面那段 `built_at` 实验变成集成测试（B1 → B2 → B2）
+- ~~守护进程在跑时 `fastfind index /` **必须**以非零退出码失败并说明原因，不能打印「重建成功」~~ —— `a_rebuild_is_refused_while_the_daemon_holds_the_index`
+- ~~守护进程在跑时 `fastfind content ~/Documents` 成功，且**同一个**守护进程的下一次 `combined` 查询能看到新文档~~ —— `a_running_daemon_neither_blocks_content_nor_misses_what_it_adds`
+- ~~上面那段 `built_at` 实验变成集成测试（B1 → B2 → B2）~~ —— 实验变成了 `a_daemon_does_not_write_back_the_tree_it_loaded_before_a_rebuild`。**但它不再是原来那个实验**：重建在守护进程持锁时已经不可能发生，所以 B2 只能由「守护进程已退出」的那次重建产生。这条测试守的是不变量（重启后的守护进程不把旧树写回），不是当初的复现 —— 复现已经被锁堵死了，堵死它的证据在第一条
 
 ### F. 内容索引的覆盖 — **新证据**
 
@@ -377,9 +382,9 @@ E1 锁 → E2 只读打开 → E3 reload → F1 limit 不再沉默 → D1 保存
 
 | | 做什么 | 依据 | 状态 |
 |---|---|---|---|
-| E1 | `flock` + 重建时明确失败 | §1d：`built_at` B1 → B2 → B1 | 待做 |
-| E2 | 守护进程只读打开内容索引 | §1d：`LockBusy` | 待做 |
-| E3 | 查询前 `reader.reload()` | §2E：reader 冻结在 open | 待做 |
+| E1 | `flock` + 重建时明确失败 | §1d：`built_at` B1 → B2 → B1 | **已完成** —— `native-index/lock` 上一把 `std::fs::File::try_lock`（advisory、进程死即释放，没有 stale lock 要清）。`serve`/`watch` 持锁到退出，`index`/`catchup` 拿不到就以退出码 1 失败并说出持有者：`the index is being written by \`fastfind serve\` (pid 69481)`。锁作为 `&VolumeLock` 传进 `build_index`/`resume_index`，新调用路径不传就编译不过 —— 这是唯一能让「忘了加锁」变成编译错误的形式。3 个集成测试（拒绝、退出后释放、守护进程不写回旧树） |
+| E2 | 守护进程只读打开内容索引 | §1d：`LockBusy` | **已完成** —— `writer: Option<IndexWriter>` + `open_read_only`（不建目录、不建 writer、索引不存在就报 `NoIndex` 而不是造一个）。守护进程和 `fastfind search --mode fulltext` 都改用它：搜索本来也不写，之前却和 `content` 抢同一把锁 |
+| E3 | 查询前 `reader.reload()` | §2E：reader 冻结在 open | **已完成** —— 在 `search_page` 里、取 searcher 之前。实测代价 **37 µs/次**（2000 文档 4 段，release），而这条路径的查询本身是 27 µs —— **reload 比查询还贵**，但它是「新文档下一次查询可见」的全部实现，而且只在内容查询路径上付 |
 | F1 | `limit` 停下时说清楚 + 默认 50,000 | §1d：2,000 / 35,156 | 待做 |
 | D1 | 保存闸门改成「变更数 + 间隔」双条件 | §2D：21 秒 3 次重写 | 待做（第 3 轮就有） |
 | B3 | `contains_fold` 换成按字比较 | §1c：`"q"` 47.9 → 19.0 ms | 待做（原型已在 `fastfind bench` 里） |

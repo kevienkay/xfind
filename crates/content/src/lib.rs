@@ -80,6 +80,17 @@ pub enum ContentError {
     },
     /// The user's query could not be parsed even after escaping.
     Query(String),
+    /// A read-only engine was asked to write.
+    ///
+    /// Tantivy's `IndexWriter` is an exclusive lock on the directory, so the
+    /// daemon — which only ever queries — used to hold it from `open` until it
+    /// exited. That made `fastfind content` fail with `LockBusy` for as long as
+    /// the app was up, which is always, because login startup is on. The writer
+    /// is now optional, and this is what the mutating methods say when it is
+    /// absent: loudly, rather than pretending the write happened.
+    ReadOnly,
+    /// `open_read_only` was pointed at a directory with no index in it.
+    NoIndex(std::path::PathBuf),
 }
 
 impl std::fmt::Display for ContentError {
@@ -91,6 +102,8 @@ impl std::fmt::Display for ContentError {
                 write!(f, "content index belongs to volume {found}, not {expected}")
             }
             ContentError::Query(q) => write!(f, "bad query: {q}"),
+            ContentError::ReadOnly => write!(f, "this content index is open for reading only"),
+            ContentError::NoIndex(p) => write!(f, "no content index at {}", p.display()),
         }
     }
 }
@@ -178,7 +191,10 @@ pub enum IndexOutcome {
 pub struct ContentEngine {
     index: Index,
     reader: IndexReader,
-    writer: IndexWriter,
+    /// `None` when the index was opened for reading. Tantivy's writer is an
+    /// exclusive lock on the directory, so a process that only queries must not
+    /// hold one — see [`ContentError::ReadOnly`].
+    writer: Option<IndexWriter>,
     fields: Fields,
     volume: VolumeId,
     state: StateTable,
@@ -190,9 +206,25 @@ pub struct ContentEngine {
 }
 
 impl ContentEngine {
-    /// Open (or create) a content index for `volume`.
+    /// Open (or create) a content index for `volume`, ready to index.
     pub fn open(dir: impl AsRef<Path>, volume: VolumeId, budget: usize) -> Result<Self> {
         Self::open_with(dir, volume, budget, CommitPolicy::default())
+    }
+
+    /// Open an existing content index for querying only.
+    ///
+    /// No writer is created, so the directory is not locked and another process
+    /// may index into it while this one answers. Nothing is created either: a
+    /// read-only open of a directory that has no index is an error, not a
+    /// reason to make one.
+    pub fn open_read_only(dir: impl AsRef<Path>, volume: VolumeId) -> Result<Self> {
+        Self::open_inner(
+            dir.as_ref(),
+            volume,
+            DEFAULT_WRITER_BUDGET,
+            CommitPolicy::default(),
+            false,
+        )
     }
 
     pub fn open_with(
@@ -201,8 +233,20 @@ impl ContentEngine {
         budget: usize,
         policy: CommitPolicy,
     ) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        Self::open_inner(dir.as_ref(), volume, budget, policy, true)
+    }
+
+    fn open_inner(
+        dir: &Path,
+        volume: VolumeId,
+        budget: usize,
+        policy: CommitPolicy,
+        writable: bool,
+    ) -> Result<Self> {
+        let dir = dir.to_path_buf();
+        if writable {
+            std::fs::create_dir_all(&dir)?;
+        }
         let index_dir = dir.join(INDEX_DIR);
 
         // A content index is single-volume by construction. Refuse to mix.
@@ -215,12 +259,13 @@ impl ContentEngine {
                     expected: volume,
                 });
             }
-        } else {
+        } else if writable {
             std::fs::write(&vol_path, volume.to_le_bytes())?;
         }
 
         let schema = build_schema();
-        let index = if index_dir.join("meta.json").exists() {
+        let exists = index_dir.join("meta.json").exists();
+        let index = if exists {
             let index = Index::open_in_dir(&index_dir)?;
             // The schema in the directory is authoritative; if it disagrees with
             // the one compiled in, the layout changed and the index must be
@@ -231,10 +276,12 @@ impl ContentEngine {
                 )));
             }
             index
-        } else {
+        } else if writable {
             std::fs::create_dir_all(&index_dir)?;
             let index = Index::create_in_dir(&index_dir, schema.clone())?;
             index
+        } else {
+            return Err(ContentError::NoIndex(index_dir));
         };
 
         // Both indexing and query parsing must use the same analyzer. Registering
@@ -250,7 +297,11 @@ impl ContentEngine {
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
-        let writer: IndexWriter = index.writer(budget.max(DEFAULT_WRITER_BUDGET / 8))?;
+        let writer: Option<IndexWriter> = if writable {
+            Some(index.writer(budget.max(DEFAULT_WRITER_BUDGET / 8))?)
+        } else {
+            None
+        };
         let fields = resolve_fields(&schema);
 
         let state = match StateTable::load(&dir.join(STATE_FILE)) {
@@ -273,6 +324,15 @@ impl ContentEngine {
             dir,
             extract_cfg: ExtractConfig::default(),
         })
+    }
+
+    /// Is this engine allowed to index?
+    pub fn is_writable(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    fn writer_mut(&mut self) -> Result<&mut IndexWriter> {
+        self.writer.as_mut().ok_or(ContentError::ReadOnly)
     }
 
     /// The underlying Tantivy index, for callers that need a custom collector.
@@ -304,23 +364,25 @@ impl ContentEngine {
     /// Delete-then-add, so re-indexing the same identity replaces its document
     /// instead of duplicating it.
     pub fn upsert(&mut self, d: &ContentDoc<'_>) -> Result<()> {
-        self.writer
-            .delete_term(Term::from_field_u64(self.fields.file_id, d.file_id));
+        let fields = self.fields;
+        let writer = self.writer_mut()?;
+        writer.delete_term(Term::from_field_u64(fields.file_id, d.file_id));
         let mut doc = TantivyDocument::default();
-        doc.add_u64(self.fields.file_id, d.file_id);
-        doc.add_text(self.fields.name, d.name);
-        doc.add_text(self.fields.ext, d.ext);
-        doc.add_text(self.fields.content, d.content);
-        doc.add_i64(self.fields.modified_at, d.modified_at);
-        doc.add_u64(self.fields.file_size, d.file_size);
-        self.writer.add_document(doc)?;
+        doc.add_u64(fields.file_id, d.file_id);
+        doc.add_text(fields.name, d.name);
+        doc.add_text(fields.ext, d.ext);
+        doc.add_text(fields.content, d.content);
+        doc.add_i64(fields.modified_at, d.modified_at);
+        doc.add_u64(fields.file_size, d.file_size);
+        writer.add_document(doc)?;
         self.uncommitted += 1;
         Ok(())
     }
 
     pub fn remove(&mut self, file_id: u64) -> Result<()> {
-        self.writer
-            .delete_term(Term::from_field_u64(self.fields.file_id, file_id));
+        let fields = self.fields;
+        let writer = self.writer_mut()?;
+        writer.delete_term(Term::from_field_u64(fields.file_id, file_id));
         self.uncommitted += 1;
         Ok(())
     }
@@ -331,11 +393,16 @@ impl ContentEngine {
     /// deterministic: when this returns, the next search sees the documents.
     /// `OnCommitWithDelay` would make tests (and the UI) racy for no benefit —
     /// the only writer is this engine, so it knows exactly when to reload.
+    ///
+    /// Except that the only writer is *not* always this engine: the daemon reads
+    /// an index that `fastfind content` writes in another process. That is why
+    /// [`search_page`](Self::search_page) reloads before every query instead of
+    /// trusting this one.
     pub fn commit(&mut self) -> Result<usize> {
         if self.uncommitted == 0 {
             return Ok(0);
         }
-        self.writer.commit()?;
+        self.writer_mut()?.commit()?;
         self.reader.reload()?;
         let n = self.uncommitted;
         self.uncommitted = 0;
@@ -387,6 +454,17 @@ impl ContentEngine {
         let Some(q) = self.build_query(query) else {
             return Ok(Vec::new());
         };
+        // `ReloadPolicy::Manual` means this reader only sees what was committed
+        // when *it* last reloaded. The daemon never commits — it has no writer —
+        // so without this it would answer from the segment set it opened with,
+        // forever: `fastfind content` could add a document and the running app
+        // would keep saying there is no match until it was restarted. With it,
+        // the next query sees the new segment. The cost when nothing changed is
+        // a stat and a parse of a small `meta.json`.
+        //
+        // Before `build_query`, not after: building the query is pure, and the
+        // reload has to have happened by the time the searcher is taken below.
+        self.reader.reload()?;
         let searcher = self.reader.searcher();
         let collector = TopDocs::with_limit(limit.max(1))
             .and_offset(offset)
@@ -730,5 +808,66 @@ mod tests {
         assert_eq!(e.search("foo:bar", 10).unwrap().len(), 1);
         assert_eq!(e.search("(2024)", 10).unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon only queries, and `fastfind content` only writes. Both used to
+    /// open with a writer, and Tantivy's writer is an exclusive lock on the
+    /// directory — so `content` failed with `LockBusy` whenever the app was
+    /// running, which with login startup is always.
+    #[test]
+    fn a_reader_can_open_while_a_writer_holds_the_directory() {
+        let dir = tmpdir("readonly");
+        let mut writer = ContentEngine::open(&dir, 1, 16 << 20).unwrap();
+        writer.upsert(&doc(1, "a.txt", "alpha")).unwrap();
+        writer.commit().unwrap();
+
+        let reader = ContentEngine::open_read_only(&dir, 1).expect("no writer, no lock");
+
+        // And the reader must not be able to write, rather than silently
+        // accepting a document nobody will ever see.
+        let mut reader = reader;
+        assert!(matches!(
+            reader.upsert(&doc(2, "b.txt", "beta")),
+            Err(ContentError::ReadOnly)
+        ));
+        assert!(matches!(reader.commit(), Ok(0)), "nothing was pending");
+        assert_eq!(reader.search("alpha", 10).unwrap().len(), 1);
+    }
+
+    /// E3: a reader that is already open has to see a document another engine
+    /// committed afterwards. `ReloadPolicy::Manual` means the reader's view is
+    /// frozen at its last `reload`, and the daemon never commits — so without a
+    /// reload before each query the app would keep answering from the segments
+    /// it opened with, forever.
+    #[test]
+    fn a_reader_sees_a_document_committed_after_it_opened() {
+        let dir = tmpdir("reload");
+        let mut writer = ContentEngine::open(&dir, 1, 16 << 20).unwrap();
+        writer.upsert(&doc(1, "a.txt", "alpha")).unwrap();
+        writer.commit().unwrap();
+
+        let reader = ContentEngine::open_read_only(&dir, 1).unwrap();
+        assert_eq!(reader.search("zeppelin", 10).unwrap().len(), 0);
+
+        writer.upsert(&doc(2, "b.txt", "a zeppelin")).unwrap();
+        writer.commit().unwrap();
+
+        assert_eq!(
+            reader.search("zeppelin", 10).unwrap().len(),
+            1,
+            "the reader never saw the commit"
+        );
+    }
+
+    /// A read-only open must not create anything: pointing it at a directory
+    /// with no index is an error, not a reason to make one.
+    #[test]
+    fn a_read_only_open_does_not_create_an_index() {
+        let dir = tmpdir("noindex");
+        assert!(matches!(
+            ContentEngine::open_read_only(&dir, 1),
+            Err(ContentError::NoIndex(_))
+        ));
+        assert!(!dir.join(INDEX_DIR).exists(), "it created the index anyway");
     }
 }

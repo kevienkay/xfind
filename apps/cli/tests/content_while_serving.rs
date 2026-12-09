@@ -1,0 +1,168 @@
+//! Content indexing while the daemon is running.
+//!
+//! Two failures, both of which made `fastfind content` useless on a machine
+//! where the app is installed:
+//!
+//! 1. The daemon opened the content index with a writer, and Tantivy's writer is
+//!    an exclusive lock on the directory. Login startup means the daemon is
+//!    always up, so `content` always failed — in 0.21 s, with `LockBusy`, having
+//!    indexed nothing.
+//! 2. Even with that fixed, the daemon's reader was frozen: `ReloadPolicy::Manual`
+//!    and a `reload()` that only ran inside `commit()`, which a read-only daemon
+//!    never calls. Documents added afterwards were invisible until a restart.
+//!
+//! This drives the real binary because both are properties of the process, not
+//! of a function.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_fastfind");
+
+struct Sandbox {
+    base: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("ff-live-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("tree").join("docs")).unwrap();
+        fs::create_dir_all(base.join("db")).unwrap();
+        fs::write(
+            base.join("tree").join("docs").join("notes.txt"),
+            b"the quick brown fox\n",
+        )
+        .unwrap();
+        Self { base, daemon: None }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.base.join("tree")
+    }
+
+    fn db(&self) -> PathBuf {
+        self.base.join("db")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .arg("--db")
+            .arg(self.db())
+            .output()
+            .expect("cannot run fastfind")
+    }
+
+    fn index(&self) {
+        let out = self.run(&["index", self.root().to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "index failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn content(&self) -> String {
+        let out = self.run(&["content", self.root().to_str().unwrap(), "--limit", "50"]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "content failed:\n{text}");
+        text
+    }
+
+    fn serve(&mut self) {
+        let child = Command::new(BIN)
+            .args(["serve", self.root().to_str().unwrap()])
+            .arg("--db")
+            .arg(self.db())
+            // A one-second save interval is what lets the test wait for the
+            // snapshot instead of sleeping for the default ten.
+            .args(["--save-interval", "1", "--idle-exit", "120"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("cannot start the daemon");
+        self.daemon = Some(child);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if fastfind_app::ipc::probe(&fastfind_app::ipc::endpoint(&self.db())).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("daemon did not come up");
+    }
+
+    fn is_serving(&self) -> bool {
+        fastfind_app::ipc::probe(&fastfind_app::ipc::endpoint(&self.db())).is_ok()
+    }
+
+    /// Wait until the daemon has saved, by asking the snapshot on disk.
+    fn wait_for_snapshot(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let out = self.run(&["search", needle, "--no-daemon"]);
+            if String::from_utf8_lossy(&out.stdout).contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{needle} never reached the snapshot");
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// E2 and E3 together, which is how they are experienced: the daemon is up, a
+/// document is added, and the *same* daemon answers for it without a restart.
+#[test]
+fn a_running_daemon_neither_blocks_content_nor_misses_what_it_adds() {
+    let mut s = Sandbox::new("while-serving");
+    s.index();
+    assert!(s.content().contains("1 indexed"));
+
+    s.serve();
+    fs::write(
+        s.root().join("docs").join("airship.txt"),
+        b"a zeppelin over the harbour\n",
+    )
+    .unwrap();
+    s.wait_for_snapshot("airship");
+
+    // E2: this used to be `LockBusy` in 0.21 s, having indexed nothing.
+    let out = s.content();
+    assert!(
+        out.contains("1 indexed"),
+        "the daemon's writer lock is still in the way:\n{out}"
+    );
+
+    // E3: same process, no restart, and the hit has to come from the content
+    // engine — the file name does not contain the query.
+    let out = s.run(&["search", "zeppelin", "--mode", "combined", "--json"]);
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        body.contains("airship.txt"),
+        "the daemon answered from the segments it opened with:\n{body}"
+    );
+    assert!(
+        body.contains("\"content\""),
+        "the hit should be a content hit, not a name match:\n{body}"
+    );
+    assert!(s.is_serving(), "the daemon died during the test");
+}

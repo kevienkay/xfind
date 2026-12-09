@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastfind_app::ipc;
+use fastfind_app::lock::VolumeLock;
 use fastfind_app::paths::{
     content_dir, default_db, find_index_dir, has_native, indexed_volumes, native_dir, read_root,
     volume_dir,
@@ -181,7 +182,11 @@ fn cmd_index(argv: &[String]) -> i32 {
         }
     };
     let root = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
-    match build_index(&root, &db, false) {
+    let dir = volume_dir(&db, &root);
+    let Some(lock) = lock_volume(&dir) else {
+        return 1;
+    };
+    match build_index(&root, &db, false, &lock) {
         Some(_) => 0,
         None => 1,
     }
@@ -198,7 +203,14 @@ fn index_all(db: &Path) -> i32 {
     let mut failed = 0;
     for v in &volumes {
         println!("\n{}  ({})", v.label(), v.fs);
-        match build_index(&v.root, db, false) {
+        // One claim per volume, released before the next one is taken: two
+        // volumes are two snapshots, and holding both would make a daemon on
+        // either of them impossible for the length of an 85-second scan.
+        let Some(lock) = lock_volume(&volume_dir(db, &v.root)) else {
+            failed += 1;
+            continue;
+        };
+        match build_index(&v.root, db, false, &lock) {
             Some(_) => {}
             None => failed += 1,
         }
@@ -266,8 +278,26 @@ fn cmd_volumes(argv: &[String]) -> i32 {
     0
 }
 
+/// Claim a volume's native index for writing, or print who has it.
+///
+/// Taken here rather than inside the writers on purpose: the lock is passed
+/// down as `&VolumeLock`, so a new call path cannot compile without deciding
+/// where the claim comes from. That is the whole bug — `fastfind index` used to
+/// have no idea it was about to be overwritten.
+fn lock_volume(dir: &Path) -> Option<VolumeLock> {
+    match VolumeLock::acquire(&native_dir(dir)) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("{e}");
+            None
+        }
+    }
+}
+
 /// Scan `root`, build a snapshot and persist it with a matching checkpoint.
-fn build_index(root: &Path, db: &Path, quiet: bool) -> Option<Snapshot> {
+///
+/// The caller holds the volume lock; `_lock` exists so that it has to.
+fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Option<Snapshot> {
     let volume_id = fnv32(root.to_string_lossy().as_bytes());
     let mut builder = IndexBuilder::new(1 << 16, volume_id, fastfind_platform::separator());
 
@@ -435,14 +465,14 @@ impl Resumed {
 /// Three strategies, best first: replay the journal (Windows), probe directory
 /// mtimes (POSIX), rescan everything. If the drift is large enough that replaying
 /// it would cost more than rebuilding, rebuild.
-fn resume_index(root: &Path, db: &Path, deep: bool) -> Option<Resumed> {
+fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option<Resumed> {
     let dir = volume_dir(db, root);
     let snap_path = native_dir(&dir).join("snapshot.bin");
     let root_bytes = root.to_string_lossy().into_owned();
     let started = Instant::now();
 
     let fresh_build = |rebuilt: bool, strategy: Strategy| -> Option<Resumed> {
-        build_index(root, db, true)?;
+        build_index(root, db, true, lock)?;
         let snap = snapshot::load(&snap_path).ok()?;
         Some(Resumed {
             live: Arc::new(LiveIndex::new(snap)),
@@ -824,7 +854,10 @@ fn cmd_catchup(argv: &[String]) -> i32 {
     let target = args.pos.first().cloned().unwrap_or_else(|| ".".to_string());
     let root = std::fs::canonicalize(&target).unwrap_or_else(|_| PathBuf::from(&target));
     let db = args.db_dir();
-    match resume_index(&root, &db, args.has("deep")) {
+    let Some(lock) = lock_volume(&volume_dir(&db, &root)) else {
+        return 1;
+    };
+    match resume_index(&root, &db, args.has("deep"), &lock) {
         Some(r) => {
             println!("{}", r.describe());
             if args.has("timings") {
@@ -948,10 +981,13 @@ fn cmd_search(argv: &[String]) -> i32 {
     req.snippets = args.has("snippets");
 
     // Only open the content engine when it exists. Opening it creates the
-    // directory and the volume marker, which a read-only search must not do.
+    // directory and the volume marker, which a read-only search must not do —
+    // and it used to take Tantivy's exclusive writer lock, which meant a search
+    // could not run while `content` was indexing and `content` could not run
+    // while a search was.
     let has_content = content_dir(&dir).join("tantivy").join("meta.json").exists();
     let engine = if mode != SearchMode::Filename && has_content {
-        match ContentEngine::open(content_dir(&dir), snap.volume_id, 64 << 20) {
+        match ContentEngine::open_read_only(content_dir(&dir), snap.volume_id) {
             Ok(c) => Engine::with_content(snap, c),
             Err(e) => {
                 eprintln!("search: content index unusable: {e}");
@@ -1070,16 +1106,44 @@ fn cmd_serve(argv: &[String]) -> i32 {
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut volumes = Vec::with_capacity(roots.len());
     let mut writers = Vec::with_capacity(roots.len());
+    // Held until this function returns, which is what makes "the daemon is
+    // running" and "the index is locked" the same fact.
+    let mut locks = Vec::with_capacity(roots.len());
     let mut total_nodes = 0usize;
 
     for root in &roots {
         let dir = volume_dir(&db, root);
         let snap_path = native_dir(&dir).join("snapshot.bin");
 
-        let resumed = match resume_index(root, &db, deep) {
+        // Before resuming, because resuming writes: a catch-up that ran first
+        // and only then discovered the lock would have already overwritten the
+        // file the other process was about to read.
+        let lock = match VolumeLock::acquire(&native_dir(&dir)) {
+            Ok(l) => l,
+            Err(e) => {
+                // A second `serve` on the same database is not an error — the
+                // first one is answering. Say that, rather than the lock text,
+                // because it is the message a user who double-clicked expects.
+                if ipc::probe(&ipc::endpoint(&db)).is_ok() {
+                    println!(
+                        "a daemon is already serving {} — nothing to do",
+                        db.display()
+                    );
+                    return 0;
+                }
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+
+        let resumed = match resume_index(root, &db, deep, &lock) {
             Some(r) => r,
             None => return 1,
         };
+        // Held until this function returns. Dropping it here would unlock an
+        // index the writer threads below are still saving to.
+        locks.push(lock);
+
         // The window's startup cost is this number, so it is worth being able
         // to see it without a profiler.
         if args.has("timings") {
@@ -1093,7 +1157,10 @@ fn cmd_serve(argv: &[String]) -> i32 {
         // filename queries, and says so when asked for fulltext.
         let content = if content_dir(&dir).join("tantivy").join("meta.json").exists() {
             let volume = live.read(|s| s.volume_id);
-            match ContentEngine::open(content_dir(&dir), volume, 64 << 20) {
+            // Read-only: the daemon never indexes content, and a writer here is
+            // an exclusive lock held from startup to exit — which is why
+            // `fastfind content` could not run while the app was up.
+            match ContentEngine::open_read_only(content_dir(&dir), volume) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     eprintln!(
@@ -1232,7 +1299,7 @@ fn cmd_content(argv: &[String]) -> i32 {
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
-    let snap = match snapshot::load(&snap_path) {
+    let mut snap = match snapshot::load(&snap_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
@@ -1242,6 +1309,17 @@ fn cmd_content(argv: &[String]) -> i32 {
             return 1;
         }
     };
+
+    // A live index appends every node it inserts after the last layout to the
+    // end of the table, outside every subtree range — `Snapshot::delta` is how
+    // queries compensate for that. This command slices the table by range, so
+    // without this it silently skips every file created since the daemon last
+    // rebuilt: present in the snapshot, findable by name, invisible to content
+    // search. Rebuilding restores the invariant for 110 ms at 3M nodes, which
+    // is noise against reading a 280 MB snapshot.
+    if !snap.delta.is_empty() {
+        snap.rebuild_index();
+    }
 
     // A snapshot can load and still not be an index of the tree it sits under.
     // An older build wrote one whose root node a mount point had renamed (every
@@ -2206,6 +2284,9 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let dir = volume_dir(&db, &root);
     let snap_path = native_dir(&dir).join("snapshot.bin");
     let root_bytes = root.to_string_lossy().into_owned();
+    let Some(lock) = lock_volume(&dir) else {
+        return 1;
+    };
 
     // Reconcile whatever happened while we were not running. Without this every
     // restart is a full scan, which at 10M files is minutes.
@@ -2223,7 +2304,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
                 rebuilt: false,
                 phases: [("load", Duration::ZERO); 4],
             },
-            _ => match build_index(&root, &db, true) {
+            _ => match build_index(&root, &db, true, &lock) {
                 Some(s) => Resumed {
                     live: Arc::new(LiveIndex::new(s)),
                     strategy: Strategy::FullScan,
@@ -2240,7 +2321,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
             },
         }
     } else {
-        match resume_index(&root, &db, args.has("deep")) {
+        match resume_index(&root, &db, args.has("deep"), &lock) {
             Some(r) => r,
             None => return 1,
         }
