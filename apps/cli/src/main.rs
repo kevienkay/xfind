@@ -2609,17 +2609,32 @@ fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Cha
                 }
                 // The scan root is its own parent; every backend marks a
                 // root that way.
-                let parent_frn = if path.as_path() == root {
-                    e.frn
+                let at_root = path.as_path() == root;
+                let parent_frn = if at_root { e.frn } else { e.parent_frn };
+                // ...and its name is the *absolute path*, which is what
+                // `walk.rs` writes and what `Snapshot::path_of` rebuilds every
+                // other path from. `stat_path` reports the last component, so
+                // reconciling the root itself would rename it to a bare
+                // directory name — the same failure as the mount point in
+                // `is_foreign` above, one line away from it: `upsert` matches
+                // by FRN, so a root named "tree" is a root named "tree"
+                // forever, and every path below it becomes relative.
+                //
+                // Found by macOS CI: the FSEvents stream reports the watched
+                // root itself when it starts, so the first batch renamed the
+                // root and the snapshot on disk then failed its own
+                // "is this the index of what it claims" check.
+                let name = if at_root {
+                    root.to_string_lossy().into_owned()
                 } else {
-                    e.parent_frn
+                    e.name
                 };
                 upserts.push((
                     path.components().count(),
                     Change::Upsert {
                         frn: e.frn,
                         parent_frn,
-                        name: e.name,
+                        name,
                         size: e.size,
                         mtime: e.mtime,
                         ctime: e.ctime,
@@ -3431,6 +3446,61 @@ mod tests {
         let snap = b.finish();
         let changes = reconcile_against(&snap, &base, &[file]);
         assert_eq!(changes.len(), 1, "{changes:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The root's name is its absolute path — `walk.rs` writes it that way and
+    /// `Snapshot::path_of` rebuilds every other path from it. `stat_path`
+    /// reports the last component, so a batch containing the root path used to
+    /// rename the root to a bare directory name.
+    ///
+    /// macOS delivers the watched root itself to the stream on start-up, which
+    /// is how this surfaced: the daemon renamed the root, saved, and then
+    /// `content` refused the snapshot because it no longer described the tree
+    /// it claimed to.
+    #[test]
+    fn reconciling_the_root_does_not_rename_it() {
+        let base = std::env::temp_dir().join(format!("ff-rootname-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = fastfind_platform::stat_path(&base).unwrap();
+
+        let mut b = IndexBuilder::new(16, 1, b'/');
+        b.upsert(
+            root.frn,
+            root.frn,
+            base.to_str().unwrap(),
+            0,
+            0,
+            0,
+            fastfind_core::ATTR_DIRECTORY,
+        );
+        let snap = b.finish();
+
+        let changes = reconcile_against(&snap, &base, std::slice::from_ref(&base));
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        match &changes[0] {
+            Change::Upsert {
+                name, parent_frn, ..
+            } => {
+                assert_eq!(
+                    name,
+                    base.to_str().unwrap(),
+                    "the root was renamed to its last component"
+                );
+                assert_eq!(*parent_frn, root.frn, "a root is its own parent");
+            }
+            other => panic!("expected an upsert, got {other:?}"),
+        }
+
+        // And a child keeps its own name — the rule is about the root only.
+        std::fs::write(base.join("child.txt"), b"x").unwrap();
+        let changes = reconcile_against(&snap, &base, &[base.join("child.txt")]);
+        match &changes[0] {
+            Change::Upsert { name, .. } => assert_eq!(name, "child.txt"),
+            other => panic!("expected an upsert, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
