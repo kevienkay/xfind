@@ -256,3 +256,37 @@ fn the_claim_is_released_when_the_daemon_exits() {
 /// Keeps `Path` in scope for the helper signatures above.
 #[allow(dead_code)]
 fn _unused(_: &Path) {}
+
+/// The root's name is its absolute path, and the live path must not change it.
+///
+/// `reconcile_against` upserts by FRN with the name `stat_path` reports — the
+/// last component — which is right for every file below the root and wrong for
+/// the root itself: `walk.rs` stores the root as its absolute path, and
+/// `Snapshot::path_of` rebuilds every other path from it. One batch containing
+/// the root renames it, and the whole index becomes relative.
+///
+/// **This is a smoke test, not the reproduction.** Whether the backend delivers
+/// the watched root at all is timing-dependent: CI's macOS runner delivered it
+/// on start-up and failed here, while this machine does not, so this test passes
+/// with and without the fix. The reproduction is
+/// `reconciling_the_root_does_not_rename_it`, which feeds the root path in
+/// directly. What this one adds is the end-to-end shape: a live change, a save,
+/// and a path read back from the snapshot.
+#[test]
+fn the_root_keeps_its_name_when_the_root_itself_changes() {
+    let mut s = Sandbox::new("root-name");
+    s.index();
+    s.serve(1);
+
+    // A file directly in the root: the root's own mtime changes with it, so the
+    // batch contains the root path as well as the file.
+    fs::write(s.root().join("rootchild.txt"), b"rootchild").unwrap();
+    s.wait_for_on_disk("rootchild", "rootchild.txt");
+
+    let out = s.run(&["search", "rootchild", "--no-daemon"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(s.root().to_str().unwrap()),
+        "the snapshot's root was renamed, so every path in it is relative:\n{text}"
+    );
+}
