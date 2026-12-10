@@ -285,8 +285,19 @@ fn the_root_keeps_its_name_when_the_root_itself_changes() {
 
     let out = s.run(&["search", "rootchild", "--no-daemon"]);
     let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.contains("rootchild.txt"))
+        .unwrap_or_else(|| panic!("no row for rootchild.txt:\n{text}"));
+    let path = line.split_whitespace().last().expect("a path on the row");
+    // A renamed root makes every path in the snapshot relative
+    // ("tree/rootchild.txt"), which is the failure this is about. The absolute
+    // form is not comparable across platforms — Windows stores `\\?\C:\...`
+    // and macOS `/private/...` — so the assertion is on the shape.
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     assert!(
-        text.contains(s.root().to_str().unwrap()),
-        "the snapshot's root was renamed, so every path in it is relative:\n{text}"
+        Path::new(path).is_absolute(),
+        "the snapshot's root was renamed, so the path is relative: {path}\n{text}"
     );
+    assert!(path.ends_with("rootchild.txt"), "{path}");
 }
