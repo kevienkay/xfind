@@ -2804,14 +2804,12 @@ fn cmd_config(argv: &[String]) -> i32 {
     }
 }
 
+/// `HH:MM:SS` for the log lines `watch` prints as changes arrive.
 fn clock() -> String {
-    let secs = now_unix().rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
+    let now = now_unix();
+    let t = fastfind_platform::time::local_time(now)
+        .unwrap_or_else(|| fastfind_platform::time::utc_time(now));
+    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
 }
 
 /// FRNs carried by more than one node.
@@ -3248,34 +3246,24 @@ fn ns(n: u128) -> String {
     }
 }
 
+/// A stored timestamp, in the machine's own time zone.
+///
+/// Every number in this project is a Unix timestamp, which is time-zone-free.
+/// The conversion to a calendar date used to be done arithmetically from the
+/// epoch, which printed UTC: on a machine at GMT+8 every file looked eight
+/// hours older than it was, and `stats` reported a freshly rebuilt index as
+/// having been built at 14:46 when it was 22:46. Nothing depended on it, so it
+/// survived until it cost an hour of confusing a new index for an old one.
 fn fmt_time(ts: i64) -> String {
     if ts == TIME_UNKNOWN {
         return "-".to_string();
     }
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
+    let t = fastfind_platform::time::local_time(ts)
+        .unwrap_or_else(|| fastfind_platform::time::utc_time(ts));
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        y,
-        m,
-        d,
-        secs / 3600,
-        (secs % 3600) / 60
+        t.year, t.month, t.day, t.hour, t.minute
     )
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 struct Args {

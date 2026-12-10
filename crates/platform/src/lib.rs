@@ -17,6 +17,8 @@
 use std::io;
 use std::path::Path;
 
+pub mod time;
+
 pub mod walk;
 
 pub mod watch;
