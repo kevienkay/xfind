@@ -134,7 +134,9 @@ OPTIONS
 
 serve options:
   --idle-exit <s>   shut down after s seconds without a query (default: stay up)
-  --save-interval <s>  how often to write the snapshot (default 10)
+  --save-interval <s>  how often to write the snapshot (default 300)
+  --save-min-changes <n>
+                    skip a save until this many files changed (default 512)
   -n <iterations>   bench iterations (default 200)
   --once            watch: apply one batch, then exit (used by CI)
   --timings         catchup/serve: print where the startup time went
@@ -142,7 +144,7 @@ serve options:
   --no-catchup      watch: start without reconciling downtime first
   --timeout <secs>  watch: exit when idle this long (default 30)
   --save-interval <secs>
-                    watch: persist the snapshot this often (0 = never, default 10)
+                    watch: persist the snapshot this often (0 = never, default 300)
 
 QUERY SYNTAX
   chrome                  substring on the file name
@@ -1079,7 +1081,11 @@ fn cmd_serve(argv: &[String]) -> i32 {
     let save_every: u64 = args
         .flag("save-interval")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(10);
+        .unwrap_or(300);
+    let save_min_changes: usize = args
+        .flag("save-min-changes")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(SAVE_MIN_CHANGES);
     let idle_exit = args
         .flag("idle-exit")
         .and_then(|s| s.parse().ok())
@@ -1183,7 +1189,14 @@ fn cmd_serve(argv: &[String]) -> i32 {
             if content.is_some() { ", fulltext" } else { "" }
         );
 
-        if let Some(w) = spawn_writer(root, &live, snap_path, shutdown.clone(), save_every) {
+        if let Some(w) = spawn_writer(
+            root,
+            &live,
+            snap_path,
+            shutdown.clone(),
+            save_every,
+            save_min_changes,
+        ) {
             writers.push(w);
         }
         volumes.push(ipc::Volume { live, content });
@@ -1231,6 +1244,14 @@ fn cmd_serve(argv: &[String]) -> i32 {
     }
 }
 
+/// How many changed nodes make a 296 MB rewrite worth it.
+///
+/// The cost of *not* saving is a journal replay of the same events, which is
+/// tens of milliseconds. Below this many changes the snapshot on disk is left
+/// alone and the change journal carries them; the final save on shutdown writes
+/// everything regardless, and a restart replays whatever the journal still has.
+const SAVE_MIN_CHANGES: usize = 512;
+
 /// Follow one volume's filesystem and persist its snapshot periodically.
 ///
 /// One of these per volume: a watcher is bound to a single root, and a save is
@@ -1241,6 +1262,7 @@ fn spawn_writer(
     snap_path: PathBuf,
     shutdown: Arc<AtomicBool>,
     save_every: u64,
+    min_changes: usize,
 ) -> Option<std::thread::JoinHandle<()>> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
@@ -1250,7 +1272,16 @@ fn spawn_writer(
             // Writing an unchanged 40 MB snapshot every 10 s is 4 MB/s of
             // pointless SSD traffic for a daemon that sits idle most of the
             // day. Save only when a batch actually changed something.
+            //
+            // That was the whole gate when the snapshot was 40 MB and the
+            // alternative to saving was a 16-second rescan. The change journal
+            // changed the alternative to replaying a few hundred events, so the
+            // same sentence now describes 29 MB/s: three 296 MB writes in
+            // twenty-one seconds, for twenty-one changed nodes. A batch is now
+            // worth a save only if there are enough changes in it to be worth
+            // 296 MB, and the journal carries the rest until there are.
             let mut dirty = false;
+            let mut pending = 0usize;
             loop {
                 let batch = watcher.recv_batch(
                     Some(Duration::from_millis(200)),
@@ -1260,6 +1291,7 @@ fn spawn_writer(
                 if let Some(paths) = batch {
                     let changes = reconcile_batch(&live, &root, &paths);
                     if !changes.is_empty() {
+                        pending += changes.len();
                         live.apply(&changes);
                         dirty = true;
                     }
@@ -1267,12 +1299,16 @@ fn spawn_writer(
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                if dirty && last_save.elapsed() >= Duration::from_secs(save_every.max(1)) {
+                if dirty
+                    && pending >= min_changes
+                    && last_save.elapsed() >= Duration::from_secs(save_every.max(1))
+                {
                     if let Err(e) = live.save(&snap_path) {
                         eprintln!("save failed: {e}");
                     }
                     last_save = Instant::now();
                     dirty = false;
+                    pending = 0;
                 }
             }
             // Durability is best-effort on purpose: the snapshot is a cache
@@ -2289,7 +2325,11 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let save_every: u64 = args
         .flag("save-interval")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(10);
+        .unwrap_or(300);
+    let save_min_changes: usize = args
+        .flag("save-min-changes")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(SAVE_MIN_CHANGES);
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
@@ -2376,6 +2416,9 @@ fn cmd_watch(argv: &[String]) -> i32 {
         let mut last_save = Instant::now();
         let mut last_event = Instant::now();
         let mut applied = ApplyStats::default();
+        // Changes since the last save, so the periodic write is only paid when
+        // there is something to pay it for. See `SAVE_MIN_CHANGES`.
+        let mut pending = 0usize;
         loop {
             // A short first timeout keeps shutdown responsive: the loop wakes up
             // 5x a second and checks whether anyone asked it to stop.
@@ -2393,6 +2436,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
                     let st = live_w.apply(&changes);
                     let took = started.elapsed();
                     applied = st;
+                    pending += changes.len();
 
                     print!(
                         "  {}  +{} ~{} -{}  purged {}  delta {}  apply {}",
@@ -2425,11 +2469,15 @@ fn cmd_watch(argv: &[String]) -> i32 {
                 break;
             }
 
-            if save_every > 0 && last_save.elapsed() >= Duration::from_secs(save_every) {
+            if save_every > 0
+                && pending >= save_min_changes
+                && last_save.elapsed() >= Duration::from_secs(save_every)
+            {
                 if let Err(e) = live_w.save(&snap_w) {
                     eprintln!("save failed: {e}");
                 }
                 last_save = Instant::now();
+                pending = 0;
             }
         }
         if let Err(e) = live_w.save(&snap_w) {

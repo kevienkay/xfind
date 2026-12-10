@@ -100,6 +100,10 @@ impl Sandbox {
             .arg("--db")
             .arg(self.db())
             .args(["--save-interval", &save_every.to_string()])
+            // One changed file has to be enough to reach the disk here: this
+            // test is about what the daemon writes, and the production gate
+            // (512 changes) exists to stop it writing at all.
+            .args(["--save-min-changes", "1"])
             .args(["--idle-exit", "60"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

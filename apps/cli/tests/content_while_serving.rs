@@ -83,8 +83,12 @@ impl Sandbox {
             .arg("--db")
             .arg(self.db())
             // A one-second save interval is what lets the test wait for the
-            // snapshot instead of sleeping for the default ten.
-            .args(["--save-interval", "1", "--idle-exit", "120"])
+            // snapshot instead of sleeping for the default five minutes, and
+            // one change has to be enough: the production gate (512 changes)
+            // exists to stop the daemon writing, which is the opposite of what
+            // this test needs.
+            .args(["--save-interval", "1", "--save-min-changes", "1"])
+            .args(["--idle-exit", "120"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
