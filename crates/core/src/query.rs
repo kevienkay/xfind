@@ -197,36 +197,76 @@ pub fn ends_with_fold(hay: &[u8], folded: &[u8]) -> bool {
         .all(|(&a, &b)| fold_byte(a) == b)
 }
 
+/// Case-insensitive substring test: `hay` is raw, `folded` is already folded.
+///
+/// This runs once per candidate name, and a one-character query has no n-gram
+/// to enter through, so it runs over every name in the index: 1.37M here, 16M
+/// bytes. Byte-at-a-time through `fold_byte` that was 30–56 ms — the whole cost
+/// of `q`, `a` and the verification pass of a two-character query.
+///
+/// Folding only maps `A`-`Z` onto `a`-`z`, so for a lowercase first byte the
+/// test `fold(c) == f` is exactly `(c | 0x20) == f`: the only two bytes that
+/// fold to `f` are `f` and `f - 0x20`. That makes the search for the first byte
+/// a word-wide equality test, which the classic zero-byte trick answers in five
+/// instructions per eight bytes. The rest of the needle is still checked one
+/// byte at a time, because it only runs at a candidate position.
 #[inline]
 pub fn contains_fold(hay: &[u8], folded: &[u8]) -> bool {
-    if folded.is_empty() {
+    let n = folded.len();
+    if n == 0 {
         return true;
     }
-    if folded.len() > hay.len() {
+    if n > hay.len() {
         return false;
     }
-    let first = folded[0];
-    let last = hay.len() - folded.len();
+    let f = folded[0];
+    let last = hay.len() - n;
     let mut i = 0;
     while i <= last {
-        // Compare only where the first folded byte matches; avoids folding the
-        // whole haystack for the common miss.
-        match hay[i..=last].iter().position(|&c| fold_byte(c) == first) {
-            Some(off) => {
-                let p = i + off;
-                if hay[p..p + folded.len()]
-                    .iter()
-                    .zip(folded)
-                    .all(|(&a, &b)| fold_byte(a) == b)
-                {
-                    return true;
-                }
-                i = p + 1;
-            }
-            None => return false,
+        let found = if f.is_ascii_lowercase() {
+            find_fold_byte(&hay[i..=last], f)
+        } else {
+            // Nothing folds *to* a non-lowercase byte, so this is an exact
+            // match — including for UTF-8 lead bytes, which never equal a
+            // lowercase ASCII byte anyway.
+            hay[i..=last].iter().position(|&c| c == f)
+        };
+        let Some(off) = found else { return false };
+        let p = i + off;
+        if hay[p..p + n]
+            .iter()
+            .zip(folded)
+            .all(|(&a, &b)| fold_byte(a) == b)
+        {
+            return true;
         }
+        i = p + 1;
     }
     false
+}
+
+/// First index in `hay` whose ASCII fold is `f`, where `f` is a lowercase
+/// letter.
+#[inline]
+fn find_fold_byte(hay: &[u8], f: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let want = f as u64 * LO;
+    let mut i = 0;
+    while i + 8 <= hay.len() {
+        let word = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()) | (0x20 * LO);
+        let x = word ^ want;
+        // Byte is zero iff the eight bytes equal `want` after folding.
+        let hit = x.wrapping_sub(LO) & !x & HI;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    hay[i..]
+        .iter()
+        .position(|&c| fold_byte(c) == f)
+        .map(|p| i + p)
 }
 
 /// Case-insensitive glob: `pat` is folded, `text` is raw.
@@ -780,5 +820,70 @@ mod tests {
         assert!(!contains(b"chrome.exe", b"zzz"));
         assert!(contains(b"abc", b""));
         assert!(!contains(b"ab", b"abc"));
+    }
+
+    /// The word-at-a-time first-byte search must be indistinguishable from the
+    /// byte-at-a-time one it replaced — including at the edges of an eight-byte
+    /// block, where a hand-written SWAR loop is most likely to be wrong.
+    #[test]
+    fn contains_fold_agrees_with_a_naive_scan() {
+        fn naive(hay: &[u8], folded: &[u8]) -> bool {
+            if folded.is_empty() {
+                return true;
+            }
+            if folded.len() > hay.len() {
+                return false;
+            }
+            (0..=hay.len() - folded.len()).any(|i| {
+                hay[i..i + folded.len()]
+                    .iter()
+                    .zip(folded)
+                    .all(|(&a, &b)| crate::model::fold_byte(a) == b)
+            })
+        }
+
+        let hays: [&[u8]; 12] = [
+            b"",
+            b"a",
+            b"q",
+            b"qq",
+            b"QQQ",
+            b"abcdefgh",
+            b"abcdefghi",
+            b"chrome.exe",
+            b"Report-2024.PDF",
+            b"aaaaaaaaaaaaaaaaq",
+            "南京长江大桥.txt".as_bytes(),
+            b"\xff\xfe\x80Q",
+        ];
+        let needles: [&[u8]; 10] = [
+            b"", b"a", b"q", b"Q", b"ab", b"pdf", b"exe", b"gh", b"bridge", b"\xe5",
+        ];
+        for hay in hays {
+            for needle in needles {
+                let folded = crate::model::fold_bytes(needle);
+                assert_eq!(
+                    contains_fold(hay, &folded),
+                    naive(hay, &folded),
+                    "hay {:?} needle {:?}",
+                    String::from_utf8_lossy(hay),
+                    String::from_utf8_lossy(&folded)
+                );
+            }
+        }
+    }
+
+    /// A hit exactly at the end, and one exactly at a block boundary, are the
+    /// two places a SWAR loop loses the tail.
+    #[test]
+    fn contains_fold_finds_the_last_positions() {
+        assert!(contains_fold(b"xxxxxxxq", b"q"));
+        assert!(contains_fold(b"xxxxxxxxq", b"q"));
+        assert!(contains_fold(b"xxxxxxxab", b"ab"));
+        assert!(contains_fold(b"abcdefghijklmnopab", b"ab"));
+        assert!(!contains_fold(b"cdefghijklmnopqr", b"ab"));
+        // The first byte matches eight times and the rest never does.
+        assert!(contains_fold(b"aaaaaaaaq", b"aq"));
+        assert!(!contains_fold(b"aaaaaaaa", b"aq"));
     }
 }
