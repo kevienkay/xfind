@@ -98,6 +98,12 @@ jobs:
           #                            relevant. A platform file is one by
           #                            definition; the other two jobs still
           #                            cover the engine.
+          #   apps/cli/src/*         — `reconcile_against` and the serve/watch
+          #                            loops. The last macOS-only bug (the root
+          #                            renamed to its last component) was in
+          #                            this file, and the filter did not name
+          #                            it, so the fix was verified on the two
+          #                            platforms that cannot reproduce it.
           #   apps/cli/tests/*       — these drive the real binary against the
           #                            real journal, and `ownership.rs` and
           #                            `content_while_serving.rs` both depend on
@@ -106,7 +112,7 @@ jobs:
           #                            Windows runner can.
           #   ci.yml                 — a change to the macOS job has to be
           #                            observed by it.
-          macos_re='^(crates/platform/src/.*\.rs|apps/cli/tests/.*\.rs|apps/ui/.*|\.github/workflows/ci\.yml)$'
+          macos_re='^(crates/platform/src/.*\.rs|apps/cli/src/.*\.rs|apps/cli/tests/.*\.rs|apps/ui/.*|\.github/workflows/ci\.yml)$'
 
           macos=false
           # A range that does not resolve (a force-push onto a rewritten
