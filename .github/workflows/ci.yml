@@ -91,9 +91,13 @@ jobs:
           # the backslash joins the line first, so the `#` lands mid-word and
           # is read as part of the pattern, backticks and all.
           #
-          #   crates/platform/src/*  — the FSEvents backend and the unix walk
-          #                            underneath it. Everything else in
-          #                            `crates/` is run by the other two jobs.
+          #   crates/platform/src/*  — every backend in it. The list used to
+          #                            name the FSEvents files individually,
+          #                            which meant a new `time.rs` with a
+          #                            `localtime_r` in it was not macOS-
+          #                            relevant. A platform file is one by
+          #                            definition; the other two jobs still
+          #                            cover the engine.
           #   apps/cli/tests/*       — these drive the real binary against the
           #                            real journal, and `ownership.rs` and
           #                            `content_while_serving.rs` both depend on
@@ -102,7 +106,7 @@ jobs:
           #                            Windows runner can.
           #   ci.yml                 — a change to the macOS job has to be
           #                            observed by it.
-          macos_re='^(crates/platform/src/(fsevents|walk|posix|volumes|watch|lib)\.rs|apps/cli/tests/.*\.rs|apps/ui/.*|\.github/workflows/ci\.yml)$'
+          macos_re='^(crates/platform/src/.*\.rs|apps/cli/tests/.*\.rs|apps/ui/.*|\.github/workflows/ci\.yml)$'
 
           macos=false
           # A range that does not resolve (a force-push onto a rewritten
