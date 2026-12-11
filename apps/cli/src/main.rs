@@ -1809,15 +1809,19 @@ fn human_age(t: std::time::SystemTime) -> String {
         .duration_since(t)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    match secs {
-        0..=59 => format!("{secs} seconds"),
-        60..=3599 => format!("{} minutes", secs / 60),
-        3600..=86_399 => format!("{} hours", secs / 3600),
-        _ => format!("{} days", secs / 86_400),
-    }
+    let (n, unit) = match secs {
+        0..=59 => (secs, "second"),
+        60..=3599 => (secs / 60, "minute"),
+        3600..=86_399 => (secs / 3600, "hour"),
+        _ => (secs / 86_400, "day"),
+    };
+    // "1 minutes" is the kind of thing that makes a person trust the rest of
+    // the line less.
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Where the posting lists actually go.
+///
 /// The lists are 47.5 MB of delta-encoded name ids, and the only thing that
 /// matters about that number is its shape. A trigram in a third of all names
 /// cannot narrow anything — intersecting with it removes almost nothing while

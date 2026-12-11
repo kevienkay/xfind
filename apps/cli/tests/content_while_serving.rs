@@ -129,6 +129,9 @@ impl Drop for Sandbox {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // SIGKILL skips the daemon's own `unlink`, and the socket file outlives
+        // the process. One per run is how `/tmp` reached 111 of them.
+        let _ = fs::remove_file(fastfind_app::ipc::endpoint(&self.db()));
         let _ = fs::remove_dir_all(&self.base);
     }
 }
