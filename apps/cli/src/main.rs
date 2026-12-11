@@ -1777,18 +1777,23 @@ fn cmd_doctor(argv: &[String]) -> i32 {
 
     // Leftover sockets. Not counted as a problem: nothing is broken, but a
     // number that only grows is a cleanup path that is not running.
-    let (leftovers, oldest) = ipc::leftover_sockets(ipc::socket_dir(), &ep);
-    if leftovers == 0 {
-        println!("tmp      nothing left over");
-    } else {
-        println!(
-            "tmp      {} leftover socket(s), oldest {} — safe to delete",
-            leftovers,
-            match oldest {
-                Some(t) => format!("{} old", human_age(t)),
-                None => "of unknown age".to_string(),
-            }
-        );
+    #[cfg(windows)]
+    println!("tmp      nothing accumulates — a pipe is a name, not a file");
+    #[cfg(not(windows))]
+    {
+        let (leftovers, oldest) = ipc::leftover_sockets(ipc::socket_dir(), &ep);
+        if leftovers == 0 {
+            println!("tmp      nothing left over");
+        } else {
+            println!(
+                "tmp      {} leftover socket(s), oldest {} — safe to delete",
+                leftovers,
+                match oldest {
+                    Some(t) => format!("{} old", human_age(t)),
+                    None => "of unknown age".to_string(),
+                }
+            );
+        }
     }
 
     if problems == 0 {
@@ -1804,6 +1809,7 @@ fn cmd_doctor(argv: &[String]) -> i32 {
 }
 
 /// A duration as "3 days" / "2 hours" / "4 minutes", for one line of output.
+#[cfg(not(windows))]
 fn human_age(t: std::time::SystemTime) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(t)
