@@ -230,6 +230,10 @@ pub fn log_path() -> PathBuf {
 
 /// Paths go into an XML document, so the three characters that would end it
 /// early have to be escaped. `&` first, or the escapes escape each other.
+///
+/// macOS only, because it is the only platform whose entry is XML. `test` keeps
+/// it compiled everywhere so the escaping itself is still checked.
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

@@ -292,9 +292,11 @@ mod tests {
         assert!(window_is_open_at(&lock), "a live owner holds the lock");
 
         // The socket file outlives the process, which is exactly why the probe
-        // must not be asking about it.
+        // must not be asking about it. Windows has no socket file to outlive
+        // anything: `serve` there is a no-op and the lock is the whole story.
         drop(primary);
         assert!(!window_is_open_at(&lock), "the owner is gone");
+        #[cfg(unix)]
         assert!(sock.exists(), "the socket file outlived the process");
     }
 
