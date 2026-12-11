@@ -158,7 +158,11 @@ fn leftover_sockets_are_reported_but_never_fail_the_check() {
     let (out, _) = s.doctor();
     assert!(
         out.contains("tmp      ")
-            && (out.contains("leftover socket") || out.contains("nothing left over")),
+            && (out.contains("leftover socket")
+                || out.contains("nothing left over")
+                // Windows: a pipe is a name in `\\.\pipe\`, so there is no
+                // directory to accumulate anything in.
+                || out.contains("nothing accumulates")),
         "the tmp line has to say one thing or the other:\n{out}"
     );
 }
