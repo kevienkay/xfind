@@ -56,6 +56,7 @@ fn main() {
         "serve" => cmd_serve(&argv[1..]),
         "catchup" => cmd_catchup(&argv[1..]),
         "login" => cmd_login(&argv[1..]),
+        "doctor" => cmd_doctor(&argv[1..]),
         "config" => cmd_config(&argv[1..]),
         "-h" | "--help" | "help" => {
             usage();
@@ -114,11 +115,12 @@ USAGE
   fastfind verify                   check index invariants
   fastfind watch [path]             keep the index live, query it interactively
   fastfind login [on|off|status]    start the window at login (default: status)
+  fastfind doctor                   check that this install can actually run
   fastfind config [key [value]]     read or write the settings file
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
-  --limit <n>       max results (default 20); content: max files (default 2000)
+  --limit <n>       max results (default 20)
   --offset <n>      skip the first n results
   --mode <m>        filename (default) | fulltext | combined
   --filter <k:v>    structured filter, repeatable: ext:rs,py  size:>1mb
@@ -1682,8 +1684,140 @@ fn cmd_stats(argv: &[String]) -> i32 {
     0
 }
 
-/// Where the posting lists actually go.
+/// `fastfind doctor` — whether this installation can do its job, as measured.
 ///
+/// Every line here used to need a different command and an interpretation:
+/// `stats` for the index, `ps` for the daemon, `login status` for the entry,
+/// `ls /tmp` for the sockets. The two that mattered most had no command at all
+/// — "is the window up" and "did launchd actually take the entry" — and both
+/// failures look identical to success from the outside: a file is on disk, a
+/// plist is on disk, nothing is running.
+///
+/// Exit code 0 when nothing is wrong, 1 when something is, so this is also the
+/// check a script can run.
+fn cmd_doctor(argv: &[String]) -> i32 {
+    let args = Args::parse(argv);
+    let db = args.db_dir();
+    let mut problems = 0usize;
+
+    // The index. `snapshot::load` rather than a metadata check: a truncated or
+    // half-written file has the right size and the wrong contents, and the
+    // question is "can this answer a query", not "is there a file".
+    let dir = find_index_dir(&db, args.flag("volume"));
+    let snap_path = native_dir(&dir).join("snapshot.bin");
+    match snapshot::load(&snap_path) {
+        Ok(snap) => {
+            let s = snap.stats();
+            let bytes = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "index    {} nodes · {} · built {}",
+                num(s.nodes as u64),
+                human_bytes(bytes),
+                fmt_time(snap.built_at)
+            );
+            println!("         {}", snap_path.display());
+        }
+        Err(e) => {
+            println!("index    unusable — {e}");
+            println!("         {}", snap_path.display());
+            println!("         build it with `fastfind index --all`");
+            problems += 1;
+        }
+    }
+
+    // The daemon. A real connect, not a socket file: see `single.rs` for why
+    // the file is the answer that is wrong exactly when it matters.
+    let ep = ipc::endpoint(&db);
+    if ipc::probe(&ep).is_ok() {
+        println!("daemon   up · {}", ep.display());
+    } else {
+        println!("daemon   down — every query loads the snapshot itself");
+        println!("         start it with `fastfind serve`");
+        problems += 1;
+    }
+
+    // The window. The lock, for the same reason.
+    if fastfind_app::single::window_is_open(&db) {
+        println!("window   running");
+    } else {
+        println!("window   not running — the hotkey has nothing behind it");
+        println!("         start it with `fastfind-ui --hidden`");
+        problems += 1;
+    }
+
+    // The login entry: installed is one claim, loaded is another.
+    let st = fastfind_app::login::status();
+    if !st.installed {
+        println!("login    off — nothing at {}", st.path.display());
+        println!("         turn it on with `fastfind login on`");
+        problems += 1;
+    } else if !st.program_exists() {
+        println!("login    on · but the binary it names is gone");
+        println!("         `fastfind login on` rewrites the entry");
+        problems += 1;
+    } else {
+        println!("login    on · {}", st.loaded.describe());
+        if st.loaded.is_broken() {
+            // Not a problem on its own. `~/Library/LaunchAgents` is read at the
+            // next login, so an entry this session never loaded is the normal
+            // state until you log out. The window check above is what decides
+            // whether anything is wrong *right now*.
+            println!("         this session has no job; the next login reads the entry");
+        }
+    }
+
+    // The content index, if one was built. Not a problem when absent: content
+    // search is opt-in, and a machine without it is a working machine.
+    let cdir = content_dir(&dir);
+    if cdir.exists() {
+        println!("content  present · {}", cdir.display());
+    } else {
+        println!("content  not built — `fastfind content <path>` builds it");
+    }
+
+    // Leftover sockets. Not counted as a problem: nothing is broken, but a
+    // number that only grows is a cleanup path that is not running.
+    let (leftovers, oldest) = ipc::leftover_sockets(ipc::socket_dir(), &ep);
+    if leftovers == 0 {
+        println!("tmp      nothing left over");
+    } else {
+        println!(
+            "tmp      {} leftover socket(s), oldest {} — safe to delete",
+            leftovers,
+            match oldest {
+                Some(t) => format!("{} old", human_age(t)),
+                None => "of unknown age".to_string(),
+            }
+        );
+    }
+
+    if problems == 0 {
+        println!("\nall checks passed");
+        0
+    } else {
+        println!(
+            "\n{problems} problem{}",
+            if problems == 1 { "" } else { "s" }
+        );
+        1
+    }
+}
+
+/// A duration as "3 days" / "2 hours" / "4 minutes", for one line of output.
+fn human_age(t: std::time::SystemTime) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(t)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match secs {
+        0..=59 => format!("{secs} seconds"),
+        60..=3599 => format!("{} minutes", secs / 60),
+        3600..=86_399 => format!("{} hours", secs / 3600),
+        _ => format!("{} days", secs / 86_400),
+    }
+}
+
+/// Where the posting lists actually go.
 /// The lists are 47.5 MB of delta-encoded name ids, and the only thing that
 /// matters about that number is its shape. A trigram in a third of all names
 /// cannot narrow anything — intersecting with it removes almost nothing while
@@ -2710,6 +2844,9 @@ fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Cha
 fn cmd_login(argv: &[String]) -> i32 {
     use fastfind_app::login;
     let what = argv.first().map(|s| s.as_str()).unwrap_or("status");
+    // Parsed once: the entry records it, and a fallback start has to use the
+    // same one or the two would open different indexes.
+    let db = Args::parse(argv).db_dir();
     match what {
         "status" => {
             let st = login::status();
@@ -2722,26 +2859,51 @@ fn cmd_login(argv: &[String]) -> i32 {
                     Some(p) => println!("  runs {p} --hidden — which no longer exists"),
                     None => println!("  the entry names no program"),
                 }
-                0
+                // The other failure that looks like success: the binary is
+                // there too, and launchd never got the job.
+                println!("  {}", st.loaded.describe());
+                if st.loaded.is_broken() {
+                    println!("  run `fastfind login on` to load it into this session");
+                    1
+                } else {
+                    0
+                }
             } else {
                 println!("off · nothing at {}", st.path.display());
                 1
             }
         }
-        "on" => match login::enable() {
+        "on" => match login::enable(&db) {
             Ok(done) => {
                 println!("on · {}", done.path.display());
                 match done.load_error {
-                    None => println!(
-                        "  running now and at every login, with the window hidden — \
-                         press the hotkey, not the Dock"
-                    ),
-                    Some(why) => println!(
-                        "  written, and it will start at the next login; loading it \
-                         into this session failed: {why}"
-                    ),
+                    None => {
+                        println!(
+                            "  running now and at every login, with the window hidden — \
+                             press the hotkey, not the Dock"
+                        );
+                        0
+                    }
+                    // The entry is right and launchd will read it at the next
+                    // login. What is missing is *this* session, and "on" has to
+                    // mean on: start the window here, then say what happened.
+                    Some(why) => {
+                        println!("  written; launchd would not take it in this session: {why}");
+                        match start_window(&done.ui, &db) {
+                            Ok(pid) => {
+                                println!(
+                                    "  started the window directly (pid {pid}) — \
+                                     from the next login launchd does it"
+                                );
+                                0
+                            }
+                            Err(e) => {
+                                println!("  and starting it directly failed: {e}");
+                                1
+                            }
+                        }
+                    }
                 }
-                0
             }
             Err(e) => {
                 eprintln!("{e}");
@@ -2750,7 +2912,7 @@ fn cmd_login(argv: &[String]) -> i32 {
         },
         "off" => match login::disable() {
             Ok(true) => {
-                println!("off · removed {}", login::status().path.display());
+                println!("off · removed {}", login::entry().display());
                 0
             }
             Ok(false) => {
@@ -2767,6 +2929,54 @@ fn cmd_login(argv: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// Start the window the way the login entry would have.
+///
+/// Only reached when launchd refused the job in this session — which happens
+/// whenever the caller is not in the Aqua login session, and cannot be fixed
+/// from here (see `login::Installed::load_error`). Without this, "on" means
+/// "on at the next login", and until then the hotkey does nothing; that is
+/// indistinguishable from "login on did not work", because for this session it
+/// did not.
+fn start_window(ui: &Path, db: &Path) -> Result<u32, String> {
+    use std::process::{Command, Stdio};
+
+    // The same file launchd would write to, appended: a UI that dies while
+    // starting has to leave the reason somewhere, and this is where a person
+    // will look.
+    let log = fastfind_app::login::log_path();
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|e| format!("cannot open {}: {e}", log.display()))?;
+    let err = out
+        .try_clone()
+        .map_err(|e| format!("cannot duplicate the log handle: {e}"))?;
+
+    let mut cmd = Command::new(ui);
+    cmd.arg("--hidden").arg("--db").arg(db);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", ui.display()))?;
+    let pid = child.id();
+
+    // "Started" is not "running". The lock is the same test `doctor` uses, and
+    // it turns true only once the window has claimed the index.
+    for _ in 0..60 {
+        if fastfind_app::single::window_is_open(db) {
+            return Ok(pid);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "it started (pid {pid}) but no window claimed the index in 3 s — see {}",
+        log.display()
+    ))
 }
 
 fn cmd_config(argv: &[String]) -> i32 {

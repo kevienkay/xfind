@@ -167,6 +167,17 @@ pub fn endpoint_tag(db: &Path) -> String {
     )
 }
 
+/// The directory unix sockets live in.
+///
+/// `/tmp` rather than `$TMPDIR`: a unix socket path is capped at 104 bytes and
+/// `$TMPDIR` on macOS is already ~50 of them. Exposed because a second reader
+/// has to look where `endpoint` writes — `doctor` counts what is left there,
+/// and counting a different directory would report zero forever.
+#[cfg(not(windows))]
+pub fn socket_dir() -> &'static Path {
+    Path::new("/tmp")
+}
+
 /// Where the daemon listens for one index directory.
 pub fn endpoint(db: &Path) -> PathBuf {
     let tag = endpoint_tag(db);
@@ -176,7 +187,7 @@ pub fn endpoint(db: &Path) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        PathBuf::from(format!("/tmp/fastfind-{tag}.sock"))
+        socket_dir().join(format!("fastfind-{tag}.sock"))
     }
 }
 
@@ -508,6 +519,55 @@ pub fn probe(ep: &Path) -> std::io::Result<()> {
     connect(ep).map(|_| ())
 }
 
+/// Socket files in `dir` that nothing is listening on, and the oldest one.
+///
+/// A unix socket file is not removed when the process that bound it dies, so
+/// every hard kill and every test run leaves one behind. `live` is the endpoint
+/// of the daemon that is up right now and is never counted.
+///
+/// `probe` is the test for "nothing is listening": it connects, which is what
+/// `serve` itself does before unlinking a stale endpoint. `dir` is a parameter
+/// rather than `socket_dir()` so this can be tested without depending on what
+/// else on the machine happens to be running.
+#[cfg(not(windows))]
+pub fn leftover_sockets(dir: &Path, live: &Path) -> (usize, Option<std::time::SystemTime>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, None);
+    };
+    let mut count = 0usize;
+    let mut oldest: Option<std::time::SystemTime> = None;
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("fastfind-") || !name.ends_with(".sock") {
+            continue;
+        }
+        let path = ent.path();
+        if path == live {
+            continue;
+        }
+        if probe(&path).is_ok() {
+            // A daemon for some other database, still alive.
+            continue;
+        }
+        count += 1;
+        let when = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if oldest.map(|o| when < o).unwrap_or(true) {
+            oldest = Some(when);
+        }
+    }
+    (count, oldest)
+}
+
+/// A pipe is a name in `\\.\pipe\`, not a file, so nothing accumulates.
+#[cfg(windows)]
+pub fn leftover_sockets(_dir: &Path, _live: &Path) -> (usize, Option<std::time::SystemTime>) {
+    (0, None)
+}
+
 fn is_not_running(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
@@ -829,3 +889,57 @@ mod transport {
 
 pub use transport::Stream;
 use transport::{accept, bind, connect, unlink};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two ways this can be wrong are both silent: counting the daemon that
+    /// is up (so the number never reaches zero) or missing the ones that died
+    /// (so it never grows). One live endpoint, one dead file, and one name that
+    /// is not ours.
+    #[cfg(unix)]
+    #[test]
+    fn leftovers_are_the_sockets_nobody_answers_on() {
+        let dir = std::env::temp_dir().join(format!("ff-ipc-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Alive: a bound listener, which is what a running daemon has.
+        let live = dir.join("fastfind-aaaa.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+
+        // Dead: a socket file whose process is gone. `bind` then drop leaves
+        // exactly that, and connecting to it is refused.
+        let dead = dir.join("fastfind-bbbb.sock");
+        {
+            let _l = std::os::unix::net::UnixListener::bind(&dead).unwrap();
+        }
+
+        // Not ours: same suffix, wrong prefix.
+        std::fs::write(dir.join("other-cccc.sock"), b"").unwrap();
+
+        let (count, oldest) = leftover_sockets(&dir, &live);
+        assert_eq!(count, 1, "only the dead one counts");
+        assert!(oldest.is_some());
+
+        // A live endpoint is not a leftover whether or not it is the one
+        // excluded: the question is "does anything still answer here", not
+        // "is this the daemon I already know about".
+        let (count, _) = leftover_sockets(&dir, Path::new("/nonexistent.sock"));
+        assert_eq!(
+            count, 1,
+            "a socket something answers on is never a leftover"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_directory_is_zero_not_an_error() {
+        let (count, oldest) =
+            leftover_sockets(Path::new("/nonexistent-dir-for-ff"), Path::new("/x"));
+        assert_eq!(count, 0);
+        assert!(oldest.is_none());
+    }
+}

@@ -87,6 +87,36 @@ fn paths(db: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
+/// Is a window open for this database?
+///
+/// The lock, not the socket file: a socket file outlives the process that made
+/// it (see the module note), so "the file is there" is wrong exactly when it
+/// matters — after a crash. `try_lock` answering `WouldBlock` means a live
+/// process holds it, which is the same test `claim` uses to decide whether to
+/// open a second window.
+///
+/// Read-only in the sense that matters: nothing is created, nothing is
+/// unlinked, and the lock is released as soon as this returns.
+pub fn window_is_open(db: &Path) -> bool {
+    let (lock, _) = paths(db);
+    window_is_open_at(&lock)
+}
+
+fn window_is_open_at(lock: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock) else {
+        // No lock file at all: no window has ever been opened for this index.
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        // An error we cannot interpret is not evidence of a window, and
+        // claiming one would send the user looking for a process that may not
+        // exist.
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
 /// Claim the window, or hand the request to whoever already has it.
 ///
 /// `query` travels with the request: a launch that was asked to search for
@@ -246,6 +276,26 @@ mod tests {
             // it can only report that it did not.
             Role::HandedOff | Role::Refused(_) => {}
         }
+    }
+
+    /// `doctor` answers "is the window up" from the lock, not from the socket
+    /// file, and has to say no after a crash without anyone cleaning up.
+    #[test]
+    fn the_window_probe_follows_the_lock_and_not_the_file() {
+        let (lock, sock) = scratch("probe");
+        assert!(!window_is_open_at(&lock), "nothing has claimed it yet");
+
+        let primary = match claim_at(&lock, &sock, "") {
+            Role::Primary(p) => p,
+            _ => panic!("first claim should win"),
+        };
+        assert!(window_is_open_at(&lock), "a live owner holds the lock");
+
+        // The socket file outlives the process, which is exactly why the probe
+        // must not be asking about it.
+        drop(primary);
+        assert!(!window_is_open_at(&lock), "the owner is gone");
+        assert!(sock.exists(), "the socket file outlived the process");
     }
 
     #[test]

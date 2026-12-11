@@ -146,6 +146,10 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         self.stop();
+        // `kill` is SIGKILL: the daemon never reaches its own `unlink`, and the
+        // socket file it bound outlives it. One per run adds up — `doctor`
+        // counted 86 of them in `/tmp` before this line existed.
+        let _ = fs::remove_file(fastfind_app::ipc::endpoint(&self.db()));
         let _ = fs::remove_dir_all(&self.base);
     }
 }

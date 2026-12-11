@@ -35,6 +35,45 @@ use std::path::{Path, PathBuf};
 /// The reverse-DNS name used for the plist label and the registry value.
 pub const LABEL: &str = "dev.fastfind.agent";
 
+/// Whether the session loader has the entry, as opposed to the file being there.
+///
+/// These are different claims and the difference is the whole reason this type
+/// exists. A plist in `~/Library/LaunchAgents` that launchd never bootstrapped
+/// looks exactly like one that it did — same file, same bytes, same `status`
+/// line — and starts nothing at all. `installed` was answering the easy half.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded {
+    /// The loader has the job, and it started a process.
+    Running { pid: Option<u32> },
+    /// The loader has the job, but nothing is running under it right now.
+    Loaded,
+    /// The loader was asked and says there is no such job.
+    NotLoaded,
+    /// The loader could not be asked — no `launchctl`, no access to the
+    /// session domain, or a platform whose autostart has no "now" state.
+    Unknown(String),
+}
+
+impl Loaded {
+    /// One line, written for a person, saying what is true and not more.
+    pub fn describe(&self) -> String {
+        match self {
+            Loaded::Running { pid: Some(pid) } => {
+                format!("loaded by launchd · running (pid {pid})")
+            }
+            Loaded::Running { pid: None } => "loaded by launchd · not running".to_string(),
+            Loaded::Loaded => "loaded by launchd · not running".to_string(),
+            Loaded::NotLoaded => "NOT loaded by launchd — the file is there, no job is".to_string(),
+            Loaded::Unknown(why) => format!("could not ask launchd: {why}"),
+        }
+    }
+
+    /// Whether this is a state that starts nothing at login.
+    pub fn is_broken(&self) -> bool {
+        matches!(self, Loaded::NotLoaded | Loaded::Loaded)
+    }
+}
+
 /// What a login entry looks like right now.
 pub struct Status {
     /// Where the entry lives, whether or not it exists. On Windows this is a
@@ -45,6 +84,8 @@ pub struct Status {
     pub program: Option<String>,
     /// Whether the entry is in place.
     pub installed: bool,
+    /// Whether the loader actually has it.
+    pub loaded: Loaded,
 }
 
 impl Status {
@@ -91,15 +132,29 @@ pub fn status() -> Status {
     let installed = is_installed();
     Status {
         program: if installed { read_program(&path) } else { None },
+        loaded: if installed {
+            loaded()
+        } else {
+            Loaded::NotLoaded
+        },
         path,
         installed,
     }
+}
+
+/// Where the entry lives. Public so callers that only need the path do not pay
+/// for a `launchctl` round trip.
+pub fn entry() -> PathBuf {
+    entry_path()
 }
 
 /// What `enable` did.
 pub struct Installed {
     /// The entry that was written.
     pub path: PathBuf,
+    /// The UI the entry names, so a caller can start it directly when the
+    /// loader will not take the job in this session.
+    pub ui: PathBuf,
     /// Why the entry was not loaded into the current session, if it was not.
     ///
     /// Not an error: the entry is on disk and starts at the next login either
@@ -112,6 +167,11 @@ pub struct Installed {
     /// with a two-line plist that runs `/bin/date`, which is why the message is
     /// passed through verbatim rather than summarised — nothing in it is
     /// redundant, and there is nothing better to say.
+    ///
+    /// The reproduction also ruled out the plist: a process whose session is
+    /// not the Aqua login session cannot register *any* job with launchd, so
+    /// this is a property of the caller, not of the entry. `login on` therefore
+    /// starts the UI itself when this is set — see `cmd_login`.
     pub load_error: Option<String>,
 }
 
@@ -119,7 +179,7 @@ pub struct Installed {
 ///
 /// Replacing rather than merging: the entry is ours, named after us, and a
 /// half-merged one from an older build is not worth preserving.
-pub fn enable() -> Result<Installed, String> {
+pub fn enable(db: &Path) -> Result<Installed, String> {
     let ui = ui_binary()?;
     let path = entry_path();
     if !cfg!(windows) {
@@ -127,10 +187,20 @@ pub fn enable() -> Result<Installed, String> {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
+        // The plist points launchd at this file; launchd will not create the
+        // directory, and a missing one turns every diagnostic into nothing.
+        if let Some(dir) = log_path().parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
     }
-    write_entry(&path, &ui)?;
+    write_entry(&path, &ui, db)?;
     let load_error = load(&path).err();
-    Ok(Installed { path, load_error })
+    Ok(Installed {
+        path,
+        ui,
+        load_error,
+    })
 }
 
 /// Remove the entry. Returns whether there was one.
@@ -146,6 +216,24 @@ fn home() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where launchd sends the UI's stdout and stderr.
+///
+/// Without this the entry has nowhere to write, and a UI that dies during
+/// startup leaves no trace at all. That is not hypothetical: the entry on this
+/// machine pointed at a binary four days older than the index format, and the
+/// only evidence was that nothing was running.
+pub fn log_path() -> PathBuf {
+    home().join(".fastfind/log/agent.log")
+}
+
+/// Paths go into an XML document, so the three characters that would end it
+/// early have to be escaped. `&` first, or the escapes escape each other.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 // ------------------------------------------------------------- macOS ----
@@ -165,9 +253,18 @@ mod imp {
         entry_path().exists()
     }
 
-    pub fn write_entry(path: &Path, ui: &Path) -> Result<(), String> {
+    pub fn write_entry(path: &Path, ui: &Path, db: &Path) -> Result<(), String> {
         // `ProgramArguments` is an array because the UI takes flags; `--hidden`
         // is the first of them and the reason this is not a single `Program`.
+        //
+        // `--db` is here so the entry runs the same command `login on` would
+        // start by hand. Without it a non-default `--db` produces a login item
+        // that silently opens a different index — and the two would look the
+        // same in every message this tool prints.
+        //
+        // `StandardOutPath`/`StandardErrorPath` are not decoration. launchd
+        // discards both by default, so a UI that panics while starting leaves
+        // no file, no dialog, and no line anywhere — it just does not appear.
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -179,6 +276,8 @@ mod imp {
     <array>
         <string>{ui}</string>
         <string>--hidden</string>
+        <string>--db</string>
+        <string>{db}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -186,12 +285,67 @@ mod imp {
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
 </dict>
 </plist>
 "#,
-            ui = ui.display()
+            ui = xml_escape(&ui.display().to_string()),
+            db = xml_escape(&db.display().to_string()),
+            log = xml_escape(&log_path().display().to_string())
         );
         std::fs::write(path, plist).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// Ask launchd whether it has this job, and whether it started anything.
+    ///
+    /// Two calls on purpose. The first asks the domain, which every session
+    /// has; if that fails, the answer to the second would be "not found" for a
+    /// reason that has nothing to do with our entry, and reporting that as
+    /// "not loaded" would be the same lie in the other direction.
+    pub fn loaded() -> Loaded {
+        let domain = format!("gui/{}", uid());
+        match Command::new("launchctl").args(["print", &domain]).output() {
+            Ok(o) if !o.status.success() => {
+                let why = String::from_utf8_lossy(&o.stderr);
+                return Loaded::Unknown(format!("cannot reach {domain}: {}", why.trim()));
+            }
+            Err(e) => return Loaded::Unknown(format!("cannot run launchctl: {e}")),
+            Ok(_) => {}
+        }
+
+        let out = match Command::new("launchctl")
+            .args(["print", &format!("{domain}/{LABEL}")])
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => return Loaded::Unknown(format!("cannot run launchctl: {e}")),
+        };
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return Loaded::Running {
+                pid: parse_pid(&text),
+            };
+        }
+        let why = String::from_utf8_lossy(&out.stderr);
+        // launchd's own words for "no such job in this domain". Anything else
+        // (a permissions failure, an I/O error) is a question we did not get
+        // an answer to, and is reported as such.
+        if why.contains("Could not find service") {
+            Loaded::NotLoaded
+        } else {
+            Loaded::Unknown(why.trim().to_string())
+        }
+    }
+
+    /// `pid = 4711` appears once in `launchctl print`'s output for a running job.
+    fn parse_pid(text: &str) -> Option<u32> {
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("pid = "))?;
+        line.split('=').nth(1)?.trim().parse().ok()
     }
 
     pub fn read_program(path: &Path) -> Option<String> {
@@ -265,16 +419,17 @@ mod imp {
         entry_path().exists()
     }
 
-    pub fn write_entry(path: &Path, ui: &Path) -> Result<(), String> {
+    pub fn write_entry(path: &Path, ui: &Path, db: &Path) -> Result<(), String> {
         let desktop = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=fastFind\n\
              Comment=File search at the end of a hotkey\n\
-             Exec=\"{}\" --hidden\n\
+             Exec=\"{}\" --hidden --db \"{}\"\n\
              Terminal=false\n\
              X-GNOME-Autostart-enabled=true\n",
-            ui.display()
+            ui.display(),
+            db.display()
         );
         std::fs::write(path, desktop).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
@@ -293,6 +448,12 @@ mod imp {
 
     pub fn load(_path: &Path) -> Result<(), String> {
         Ok(())
+    }
+
+    /// An autostart entry is read by the session manager at login. There is no
+    /// "is it loaded now" to ask, and inventing one would be a guess.
+    pub fn loaded() -> Loaded {
+        Loaded::Unknown("autostart is read at the next login; nothing to ask now".to_string())
     }
 }
 
@@ -319,7 +480,7 @@ mod imp {
             .unwrap_or(false)
     }
 
-    pub fn write_entry(_path: &Path, ui: &Path) -> Result<(), String> {
+    pub fn write_entry(_path: &Path, ui: &Path, db: &Path) -> Result<(), String> {
         // `reg add` rather than a registry crate: one value, one command, and
         // no new dependency for a feature that runs once per machine.
         let out = Command::new("reg")
@@ -331,7 +492,7 @@ mod imp {
                 "/t",
                 "REG_SZ",
                 "/d",
-                &format!("\"{}\" --hidden", ui.display()),
+                &format!("\"{}\" --hidden --db \"{}\"", ui.display(), db.display()),
                 "/f",
             ])
             .output()
@@ -367,9 +528,14 @@ mod imp {
     pub fn load(_path: &Path) -> Result<(), String> {
         Ok(())
     }
+
+    /// Same as Linux: the `Run` value is read at the next login.
+    pub fn loaded() -> Loaded {
+        Loaded::Unknown("the Run value is read at the next login; nothing to ask now".to_string())
+    }
 }
 
-use imp::{entry_path, is_installed, load, read_program, remove_entry, write_entry};
+use imp::{entry_path, is_installed, load, loaded, read_program, remove_entry, write_entry};
 
 #[cfg(test)]
 mod tests {
@@ -385,7 +551,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ff-login-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("agent.plist");
-        write_entry(&path, Path::new("/opt/fastfind/fastfind-ui")).unwrap();
+        write_entry(
+            &path,
+            Path::new("/opt/fastfind/fastfind-ui"),
+            Path::new("/opt/fastfind/db"),
+        )
+        .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
 
         assert_eq!(
@@ -393,10 +564,38 @@ mod tests {
             Some("/opt/fastfind/fastfind-ui")
         );
         assert!(text.contains("<string>--hidden</string>"), "{text}");
+        // The entry has to run the same command `login on` starts by hand.
+        assert!(text.contains("<string>--db</string>"), "{text}");
+        assert!(text.contains("/opt/fastfind/db"), "{text}");
         assert!(text.contains("<key>RunAtLoad</key>"), "{text}");
         // Quit has to be possible.
         assert!(!text.contains("KeepAlive"), "{text}");
+        // Without these, a UI that dies while starting leaves nothing behind.
+        assert!(text.contains("<key>StandardErrorPath</key>"), "{text}");
+        assert!(text.contains("agent.log"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A path is not a safe XML string, and a login entry that fails to parse
+    /// is a login entry that starts nothing — silently, because it is launchd
+    /// that does the parsing.
+    #[test]
+    fn a_path_with_xml_syntax_in_it_cannot_end_the_plist_early() {
+        assert_eq!(xml_escape("/a & b/<c>"), "/a &amp; b/&lt;c&gt;");
+        // `&` first, or the escape's own `&` gets escaped again.
+        assert_eq!(xml_escape("&lt;"), "&amp;lt;");
+    }
+
+    /// The distinction this type exists for: the file is there, the job is not.
+    #[test]
+    fn not_loaded_says_so_instead_of_looking_installed() {
+        assert!(Loaded::NotLoaded.is_broken());
+        assert!(Loaded::Loaded.is_broken());
+        assert!(!Loaded::Running { pid: Some(7) }.is_broken());
+        assert!(Loaded::NotLoaded.describe().contains("NOT loaded"));
+        assert!(Loaded::Running { pid: Some(4711) }
+            .describe()
+            .contains("4711"));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -405,13 +604,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ff-login-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fastfind.desktop");
-        write_entry(&path, Path::new("/opt/fastfind/fastfind-ui")).unwrap();
+        write_entry(
+            &path,
+            Path::new("/opt/fastfind/fastfind-ui"),
+            Path::new("/opt/fastfind/db"),
+        )
+        .unwrap();
         assert_eq!(
             read_program(&path).as_deref(),
             Some("/opt/fastfind/fastfind-ui")
         );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("--hidden"), "{text}");
+        assert!(text.contains("--db"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
