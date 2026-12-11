@@ -1,22 +1,40 @@
 # 下一步规划
 
-第 4 轮（已完成，提交 `cf743d1`…`e407a43`）。和上一版一样，这不是功能清单，而是**按证据排序的取舍**：先给测量，再给结论，最后给可验证的验收标准。八项全部落地，§3 的表里每一项都带实测数字。
+第 5 轮（已完成，提交 `3cff12e`）。和上一版一样，这不是功能清单，而是**按证据排序的取舍**：先给测量，再给结论，最后给可验证的验收标准。这一轮只有三件事，因为量到的只有三件。
 
 > 这份文档每轮重写一次，因为每轮的新测量都会推翻上一版的某个结论。第 1 轮推翻了「没有一次查询超过一帧」，第 2 轮推翻了「16 秒是索引重建」（其实是 44 万次 `lstat`），第 3 轮推翻了「单字符的 95 ms 是排序」—— 三次都是同一类错误：**把一个相关性当成了因果**。
 >
 > 第 4 轮推翻的是另一类：**把「跑过一条命令」当成「状态已经变了」**。这一轮量到，`fastfind index /` 在守护进程开着的时候会被静默写回原样（§1d、§2E），而上一轮给出的修复建议正好就是这句话。同一族错误还有一次：第 3 轮的二进制修好了 `mnt1`，但 15:00 起的那个进程一直没重启，于是坏状态又活了 7 个半小时。**改动落地和改动生效是两件事**，这一轮所有条目都要按后者验收。
+>
+> **第 5 轮推翻的是第三类：把「文件在」当成「东西在跑」。** 上一版 §0 写着「登录启动是 on」，那句话来自 `login status`，而它只检查 `~/Library/LaunchAgents/dev.fastfind.agent.plist` 在不在。真实状态是：launchd 从没加载过这个 job，没有任何守护进程，没有窗口，热键按下去什么都不会发生 —— 而每一句话都显示「on」。同一族的第二例更简单：`target/release/fastfind` 比源码旧一小时，`--help` 里还印着 D1 之前的默认值，于是我拿一个四天前的二进制量了半小时「现状」。**这一轮的主结论：一个只检查文件是否存在的状态命令，在它说谎的时候最贵 —— 因为它让人以为自己已经配好了。**
 
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。251 项测试绿（239 + UI 12），三平台 CI 全绿（`48586178353`）。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。262 项测试绿（247 + UI 12），三平台 CI 全绿。
 
-**CI 的 macOS job 不再在每次 push 上跳过了。** 上一版这里写的是「CI 绿」，但那个绿是「macOS 被 `if:` 写死跳过」换来的 —— 12-07 的定时任务一跑，catch-up 的断言立刻挂了，在 `main` 上躺了一天没人知道。现在由一个 `changes` job 判断这次 push 有没有动到只有 macOS 能验的东西（`fsevents.rs`、`walk.rs`、`apps/ui`、macOS 专属的集成测试、以及 `ci.yml` 自己），有才跑。这也只是降低概率：12-08 的定时任务在队列里等了 15 分钟、0 步执行就被取消 —— **「定时跑」不等于「跑过」**，和这一轮的主结论是同一句话。
+**现在有一条命令能回答「这台机器到底能不能用」，而且它的答案是可执行的。** `fastfind doctor` 打六行，每行是一个实测而不是一次文件检查：索引（真 `load` 一次快照，不是看文件在不在）、守护进程（真 `connect` 一次，不是看 socket 文件）、窗口（真抢一次 `flock`，不是看 socket 文件）、登录项（真问一次 launchd）、内容索引、`/tmp` 残留。有问题时退出码 1，所以它也是脚本的入口。这台机器上它的输出是：
 
-**它现在是一个每天能用的东西，而且多了两样第 3 轮没有的东西：**
+```text
+index    3,093,156 nodes · 284.3 MB · built 2026-12-08 22:48
+daemon   down — every query loads the snapshot itself
+window   not running — the hotkey has nothing behind it
+login    on · NOT loaded by launchd — the file is there, no job is
+content  present · /Users/ycy/.fastfind/root/content-index
+tmp      nothing left over
 
-- **内容检索上线了，而且现在覆盖整个 `~/Documents`。** 窗口里按 Tab 在 `filename` ↔ `content` 之间切；`content` 是纯内容命中，不是融合。本机 `~/.fastfind/root/content-index/` 里有 **9,660 个文档**（9,662 个文本文件，2 个是二进制被跳过），`search quick --mode fulltext` 3.83 ms。
-- **索引刚重建过。** 12-06 那份快照带着 `mnt1` 这个坏根（见 §2E），昨天整份重建：3,075,358 节点、85 秒、`roots 1`、`describes("/") true`。
+2 problems
+```
+
+**守护进程在不在，差 40 倍。** 实测同一台机器、同一个查询：没有守护进程时端到端 **161 ms**（每次都要自己 mmap 那 284 MB），有守护进程时 **4 ms**（159/161/162 与 4/4/4/4/5，各取中位数）。上一版写的是「1 ms 本地搜索」，那是引擎内的数字；用户按一次热键到看见结果，中间还有一次进程启动和一次 IPC。
+
+**登录启动这件事，之前是假的，现在是半真的。** `login status` 现在区分三种状态：plist 不存在、plist 在但 launchd 没加载、launchd 加载了并且在跑（报 pid）。这台机器上是第二种 —— 而且这一轮量清楚了为什么：**`launchctl bootstrap` 在任何非 Aqua 登录会话的进程里都失败**，报 `5: Input/output error`。证据不是猜的：换成一个两行的 plist 跑 `/bin/date`，在沙箱内外都同样失败，所以既不是我们的 plist 也不是沙箱。`login on` 因此多了一步：launchd 拒绝时**自己把窗口拉起来**，然后按 `flock` 实测确认它真的在跑（实测 pid 15054，30 秒内稳定，守护进程 10 秒内就绪）。下一次登录时 launchd 会自己读那个 plist —— 那才是它本来该走的路。
+
+> 上一版这里写着「CI 的 macOS job 不再在每次 push 上跳过了」，那句仍然成立；写着「内容检索覆盖整个 `~/Documents`」，也仍然成立。这一轮没有动引擎。
+>
+> 上一版这一段还有一句「它现在是一个每天能用的东西」—— 那句话当时是错的，因为开机之后什么都没有。现在它对了一半：登录项会在下次登录时生效，而这一次登录的窗口是 `login on` 自己拉起来的。
+
+**引擎这一轮没有动，所以上一版的两条仍然成立：** 内容检索覆盖整个 `~/Documents`（9,660 个文档，`search quick --mode fulltext` 3.83 ms）；索引是 12-07 整份重建的（3,075,358 节点、85 秒、`roots 1`、`describes("/") true`）。今天 `doctor` 读到的是 3,093,156 节点 —— 多出来的 13,269 个是守护进程这两天收下的新文件。
 
 > **这一轮把「索引归谁写」这件事做完了（E1/E2/E3）。** `index`/`catchup`/`serve` 现在在 `native-index/lock` 上抢一把 `flock`：守护进程持锁到退出，重建拿不到就明确失败并说出是谁持着（`fastfind serve` (pid 4711)），不再打印「重建成功」然后十秒后被写回。守护进程改为**只读**打开内容索引，`fastfind content` 因此在 app 运行时可用（之前是 `LockBusy`，0.21 秒退出、一个文档没进）；查询前 `reader.reload()` 让新文档**下一次查询**就可见，不用重启。
 >
@@ -395,7 +413,7 @@ D1 保存闸门 → D2 增量落盘 → B3 按字比较 → C2 内容 GC → 验
 | D2 | 增量落盘：`delta.bin` + 启动重放 | §2D：每改一个节点写 14 MB | 待做（已降级） |
 | B3 | `contains_fold` 换成按字比较 | §1c：`"q"` 47.9 → 19.0 ms | **第 4 轮已完成**（47.0 → 21.5 ms） |
 | C2 | 内容索引 GC + `limit` 在过滤之后截断 | §2C：默认查询 50 → 9 | **第 4 轮已完成**（见 §2C） |
-| — | 验收：登录启动 | §2A：`launchctl bootstrap` 要换一个能连上 launchd 的 shell | 卡在环境 |
+| — | 验收：登录启动 | §2A：`launchctl bootstrap` 要换一个能连上 launchd 的 shell | **第 5 轮已查清**：不是「shell 不对」，是**非 Aqua 会话的进程根本不能 bootstrap** —— 两行 plist 跑 `/bin/date` 也报 `5: Input/output error`。所以 `login on` 改成自己拉起窗口，见第 5 轮表 |
 
 ### 第 4 轮（已完成，下面的顺序就是实际顺序）
 
@@ -425,6 +443,28 @@ E1 锁 → E2 只读打开 → E3 reload → F1 limit 不再沉默 → D1 保存
 | C2 | 内容索引 GC + `limit` 在过滤之后截断 | §2C：默认查询 50 → 9 | **已完成** —— `ContentEngine::retain` 删文档**并删状态表记录**（否则下次会当作没变、永远不重抽）；`content` 每次跑都收集，谓词是整卷快照，所以子树遍历也安全。搜索侧 `content_rows` 先解析+过滤再数够不够 `limit`，不够就翻页（批量翻倍、上限 10 万）。实测：删 6/10 个文件后查询返回 4 行而不是 0 行，`content` 收集 6 个 |
 | G | `fmt_time` 走 `localtime_r` | §1d：`built 14:46` vs 22:46 | **已完成** —— `platform::time`：unix `localtime_r`、Windows `SystemTimeToTzSpecificLocalTime`、civil 算术只作兜底；`Win32_System_Time` feature 是这次加的。测试切 `TZ` 到 `America/New_York` 验冬夏 -5/-4。`fmt_time` 与 `clock` 都改，和 `stat` 逐字节一致 |
 | D2 | 增量落盘：`delta.bin` + 启动重放 | §2D：每改一个节点写 14 MB | **降级**：看 D1 之后还剩多少 |
+
+### 第 5 轮（已完成，三件事）
+
+```
+doctor → login 三态 → login on 自己拉起窗口
+(一条命令)  (on 不再说谎)    (on 就是 on)
+```
+
+顺序理由：
+
+- **`doctor` 排第一，因为它是后两件的验收工具。** 这一轮的三个问题都是「状态说不清」，而修法都是「量一次」。先有一条命令能把「索引/守护进程/窗口/登录项」一次说清，后面两项才有地方验证 —— 否则又是「跑一条命令，然后靠猜」。
+- **`login status` 的三态排第二**，因为它是那个说了四天谎的命令本身。`installed` 和 `loaded` 是两个claim，之前只有一个字段。
+- **`login on` 自己拉起窗口排第三**，因为前两件只让谎话停止，这一件才让它开始工作。而它必须排在三态之后：先能分辨「launchd 拒绝了」和「加载了但没跑」，才知道什么时候该自己拉。
+
+| | 做什么 | 依据 | 状态 |
+|---|---|---|---|
+| P0 | `fastfind doctor`：六行实测 + 退出码 | 判断状态要凑四条命令，其中一条在说谎 | **已完成** —— 六项全部是实测：`snapshot::load`（不是看文件大小）、`ipc::probe`（真 connect）、`single::window_is_open`（真抢 `flock`）、`launchctl print`（真问 launchd）、内容目录、`/tmp` 残留。三个集成测试：空安装报 4 个问题并 exit 1；建索引 + 起守护进程后降到 2 个；残留 socket 只报不判失败 |
+| P0 | `login status` 三态 + launchd 日志 | `on` 但 0 个进程 | **已完成** —— `Loaded::{Running{pid}, Loaded, NotLoaded, Unknown}`。问 domain 先问服务：`launchctl print gui/<uid>` 失败时回答「问不到」，而不是把「问不到」说成「没加载」。plist 加 `StandardOutPath`/`StandardErrorPath` 到 `~/.fastfind/log/agent.log`（launchd 默认把两者都丢掉，启动即崩等于零证据）；路径做 XML 转义。`status` 在未加载时退出码 1 |
+| P1 | `login on` 在 launchd 拒绝时自己拉起窗口 | 本会话什么都没跑 | **已完成** —— `launchctl bootstrap` 对**任何**非 Aqua 会话的调用者都报 `5: Input/output error`（两行 plist 跑 `/bin/date`，沙箱内外同样失败 → 既不是我们的 plist 也不是沙箱）。所以 `login on` 写 plist 之后，失败就自己 spawn UI（stdout/stderr 追加到同一个日志），再按 `flock` 轮询确认窗口真的起来了才报成功。plist 同时补上 `--db`，让登录项和手动启动跑的是同一条命令。实测 pid 15054，30 秒稳定，守护进程 10 秒内就绪 |
+| P1 | 有守护进程 vs 没有 | 上一版说「1 ms」 | **已完成（量，不改）** —— 端到端 161 ms → **4 ms**（各取中位数，5 次/3 次）。这个数字是 P1 的验收标准：`doctor` 里 `daemon up` 与 `daemon down` 不是两种措辞，是 40 倍 |
+| — | 测试退出时清理 socket | `/tmp` 里 111 个无主 socket，从 12-07 累积 | **已完成** —— `Sandbox::drop` 里删 `ipc::endpoint(db)`（`kill` 是 SIGKILL，守护进程自己的 `unlink` 跑不到）。存量 111 个已用 probe 逐个确认无主后删除，`doctor` 现在报 `nothing left over` |
+| — | 帮助文本里 `--limit` 出现两次 | F1 加了一行没删旧行，一行说 2000 一行说 50000 | **已完成** —— 删掉旧行，content 的 50,000 由 F1 那行负责 |
 
 ## 4. 明确不做
 
@@ -473,3 +513,15 @@ E1 锁 → E2 只读打开 → E3 reload → F1 limit 不再沉默 → D1 保存
 **选了 (a)，并且把 (c) 一起做了**（§2F 的修法本来就不管选哪个都要做）。实测这台机器上默认覆盖 9,662 个文件 / 49.1 MB / 4.92 s —— 比第 3 轮估的「205 MB 读、索引约 100 MB、十秒级」小一半，因为那个文件数是错的。
 
 这条仍然留在「需要决定」里，只因为它是改默认值：如果你更想要 (b)（不设上限、整盘要二次确认），现在换的代价很小 —— 一句话的差别，其余的输出和 GC 都不用动。
+
+### 第 5 轮留下的两件事
+
+**1. 登录项需要在一次真实登录之后才算验收。** 这一轮能证明的是：plist 内容正确（`plutil -lint` OK、含 `--hidden`/`--db`/日志路径）、`login status` 不再说谎、`login on` 会把窗口拉起来并且实测确认。**不能**在会话内证明的是 launchd 下一次登录会不会加载它 —— 那需要重启，而重启之后要看的只有一行：
+
+```text
+fastfind doctor   →   login    on · loaded by launchd · running (pid N)
+```
+
+如果重启后这一行是 `NOT loaded`，那就是 plist 或 `LimitLoadToSessionType` 的问题，而不是这一轮的代码。
+
+**2. `D2` 增量落盘仍然没做，而且现在更不重要了。** D1 把写入从 100 GB/h 压到 3.5 GB/h，P1 又把「守护进程在不在」的差距量成 161 → 4 ms —— 也就是说，真正贵的不是「每改一个节点写 14 MB」，而是「根本没有守护进程」。D2 的价值要重新量一次才有意义，前提是有人在真实使用中觉得 SSD 写入痛。
