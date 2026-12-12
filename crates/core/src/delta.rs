@@ -87,9 +87,18 @@ impl DeltaLog {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Not `.append(true)`, and the reason is Windows. There, `append`
+        // *replaces* the access mask with `FILE_GENERIC_WRITE & !FILE_WRITE_DATA`
+        // — appending is allowed, and everything else the descriptor could do is
+        // not, including `SetEndOfFile`. Every path below that resets a log
+        // (empty file, torn tail, `clear`) needs exactly that, so on Windows the
+        // first `serve` failed to initialise its log and exited before binding an
+        // endpoint, with nothing on stdout to say why. Opening for write and
+        // seeking to the end is the same thing for the one writer per volume
+        // that the volume lock already guarantees.
         let mut file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
@@ -120,6 +129,11 @@ impl DeltaLog {
             file.write_all(&VERSION.to_le_bytes())?;
             file.flush()?;
         }
+        // The cursor is the append position now, so it has to be the end in
+        // every branch — including the torn-tail one, where reading left it past
+        // the truncation point and a write there would fill the gap with zeros
+        // that `scan` would then have to reject.
+        file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -432,6 +446,28 @@ mod tests {
         log.append(&[upsert(3, "c")]).unwrap();
         drop(log);
         assert_eq!(replay(&path).unwrap().changes, vec![upsert(3, "c")]);
+    }
+
+    #[test]
+    fn a_reopened_log_appends_after_what_is_there() {
+        // The position is the append point now that the file is opened for
+        // writing rather than with `O_APPEND`, so a reopen that forgot to seek
+        // would overwrite the records it just read — and `replay` would report
+        // one record where the daemon wrote two.
+        let path = tmp("reopen");
+        let mut log = DeltaLog::open(&path).unwrap();
+        log.append(&[upsert(1, "a")]).unwrap();
+        drop(log);
+
+        let mut log = DeltaLog::open(&path).unwrap();
+        assert_eq!(log.changes(), 1);
+        log.append(&[upsert(2, "b")]).unwrap();
+        drop(log);
+
+        assert_eq!(
+            replay(&path).unwrap().changes,
+            vec![upsert(1, "a"), upsert(2, "b")]
+        );
     }
 
     #[test]

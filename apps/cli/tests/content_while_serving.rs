@@ -78,6 +78,12 @@ impl Sandbox {
     }
 
     fn serve(&mut self) {
+        // Kept, not discarded: when the daemon does not come up, its own words
+        // are the only evidence — a Windows-only failure in the change log
+        // surfaced here as "daemon did not come up" and cost an hour of reading
+        // code that was not at fault.
+        let out = fs::File::create(self.base.join("daemon.out")).unwrap();
+        let err = fs::File::create(self.base.join("daemon.err")).unwrap();
         let child = Command::new(BIN)
             .args(["serve", self.root().to_str().unwrap()])
             .arg("--db")
@@ -89,8 +95,8 @@ impl Sandbox {
             // this test needs.
             .args(["--save-interval", "1", "--save-min-changes", "1"])
             .args(["--idle-exit", "120"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
             .spawn()
             .expect("cannot start the daemon");
         self.daemon = Some(child);
@@ -102,7 +108,23 @@ impl Sandbox {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("daemon did not come up");
+        panic!("daemon did not come up:\n{}", self.daemon_said());
+    }
+
+    /// Everything the daemon printed, for a failure message.
+    fn daemon_said(&self) -> String {
+        let mut said = String::new();
+        for name in ["daemon.out", "daemon.err"] {
+            let path = self.base.join(name);
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            if !text.trim().is_empty() {
+                said.push_str(&format!("\n--- {name} ---\n{text}"));
+            }
+        }
+        if said.is_empty() {
+            said.push_str("(the daemon printed nothing)");
+        }
+        said
     }
 
     fn is_serving(&self) -> bool {

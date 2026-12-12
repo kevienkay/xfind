@@ -62,14 +62,18 @@ impl Sandbox {
 
     /// Start the daemon with the given gate overrides and wait until it answers.
     fn serve(&mut self, extra: &[&str]) {
+        // Kept rather than discarded: a daemon that exits before binding says
+        // why on stderr, and without that the failure is only "did not come up".
+        let out = fs::File::create(self.base.join("daemon.out")).unwrap();
+        let err = fs::File::create(self.base.join("daemon.err")).unwrap();
         let child = Command::new(BIN)
             .args(["serve", self.root().to_str().unwrap()])
             .arg("--db")
             .arg(self.db())
             .args(extra)
             .args(["--idle-exit", "120"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
             .spawn()
             .expect("cannot start the daemon");
         self.daemon = Some(child);
@@ -81,7 +85,22 @@ impl Sandbox {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("daemon did not come up");
+        panic!("daemon did not come up:\n{}", self.daemon_said());
+    }
+
+    /// Everything the daemon printed, for a failure message.
+    fn daemon_said(&self) -> String {
+        let mut said = String::new();
+        for name in ["daemon.out", "daemon.err"] {
+            let text = fs::read_to_string(self.base.join(name)).unwrap_or_default();
+            if !text.trim().is_empty() {
+                said.push_str(&format!("\n--- {name} ---\n{text}"));
+            }
+        }
+        if said.is_empty() {
+            said.push_str("(the daemon printed nothing)");
+        }
+        said
     }
 
     fn native_file(&self, name: &str) -> PathBuf {
