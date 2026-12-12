@@ -109,8 +109,12 @@ impl Sandbox {
         fastfind_app::ipc::probe(&fastfind_app::ipc::endpoint(&self.db())).is_ok()
     }
 
-    /// Wait until the daemon has saved, by asking the snapshot on disk.
-    fn wait_for_snapshot(&self, needle: &str) {
+    /// Wait until a process that starts *now* can see the change.
+    ///
+    /// Not "until the daemon has saved": since the change log, a save is not
+    /// what makes a change durable, and waiting for one would be waiting for
+    /// something the product deliberately stopped doing on every batch.
+    fn wait_until_a_fresh_process_sees_it(&self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             let out = self.run(&["search", needle, "--no-daemon"]);
@@ -119,7 +123,7 @@ impl Sandbox {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("{needle} never reached the snapshot");
+        panic!("{needle} never reached a fresh process");
     }
 }
 
@@ -150,7 +154,7 @@ fn a_running_daemon_neither_blocks_content_nor_misses_what_it_adds() {
         b"a zeppelin over the harbour\n",
     )
     .unwrap();
-    s.wait_for_snapshot("airship");
+    s.wait_until_a_fresh_process_sees_it("airship");
 
     // E2: this used to be `LockBusy` in 0.21 s, having indexed nothing.
     let out = s.content();

@@ -1875,6 +1875,7 @@ dependencies = [
  "async-channel",
  "fastfind-content",
  "fastfind-core",
+ "libc",
  "serde",
  "serde_json",
  "windows 0.101.0",

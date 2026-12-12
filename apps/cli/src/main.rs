@@ -32,6 +32,7 @@ use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest
 use fastfind_content::extract::ExtractConfig;
 use fastfind_content::ContentEngine;
 use fastfind_core::checkpoint::Checkpoint;
+use fastfind_core::delta::{self, DeltaLog};
 use fastfind_core::model::{is_dir, now_unix, SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_core::{
     search, snapshot, ApplyStats, Change, IndexBuilder, LiveIndex, Query, Snapshot, Strategy,
@@ -96,8 +97,21 @@ fn restore_sigpipe() {
 #[cfg(not(unix))]
 fn restore_sigpipe() {}
 
-fn usage() {
-    eprintln!(
+// The defaults, in one place each. They used to be literals in the help text
+// and other literals in the parsers, and the two drifted: `--limit` was printed
+// as 2,000 for content after the code had moved to 50,000, and `--save-interval`
+// as 10 after the code had moved to 300. A number that appears twice is a number
+// that will disagree with itself, so the help is formatted from these.
+const DEFAULT_LIMIT: usize = 20;
+const DEFAULT_CONTENT_LIMIT: usize = 50_000;
+const DEFAULT_MAX_BYTES: u64 = 20 << 20;
+const DEFAULT_MAX_TEXT: u64 = 2 << 20;
+const DEFAULT_SAVE_INTERVAL: u64 = 300;
+const DEFAULT_WATCH_TIMEOUT: u64 = 30;
+const DEFAULT_BENCH_ITERATIONS: usize = 200;
+
+fn usage_text() -> String {
+    format!(
         "fastfind {} — instant local file search
 
 USAGE
@@ -120,14 +134,14 @@ USAGE
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
-  --limit <n>       max results (default 20)
+  --limit <n>       max results (default {limit})
   --offset <n>      skip the first n results
   --mode <m>        filename (default) | fulltext | combined
   --filter <k:v>    structured filter, repeatable: ext:rs,py  size:>1mb
                     path:src  modified:<7d  type:image  is:dir|file|hidden
-  --max-bytes <n>   content: skip files larger than this (default 20MB)
-  --max-text <n>    content: keep at most this much text per file (default 2MB)
-  --limit <n>       content: stop after n text files (default 50000; a whole
+  --max-bytes <n>   content: skip files larger than this (default {max_bytes}MB)
+  --max-text <n>    content: keep at most this much text per file (default {max_text}MB)
+  --limit <n>       content: stop after n text files (default {content_limit}; a whole
                     disk needs an explicit larger value — see the output)
   --snippets        include a text snippet per content hit
   --no-daemon       ignore a running daemon and load the snapshot here
@@ -136,17 +150,18 @@ OPTIONS
 
 serve options:
   --idle-exit <s>   shut down after s seconds without a query (default: stay up)
-  --save-interval <s>  how often to write the snapshot (default 300)
+  --save-interval <s>  shortest time between snapshot rewrites (default {save_interval})
   --save-min-changes <n>
-                    skip a save until this many files changed (default 512)
-  -n <iterations>   bench iterations (default 200)
+                    rewrite the snapshot after n changes (default: never —
+                    the change log's size decides)
+  -n <iterations>   bench iterations (default {bench_iterations})
   --once            watch: apply one batch, then exit (used by CI)
   --timings         catchup/serve: print where the startup time went
   --deep            catchup/watch: ignore the fast path and rescan everything
   --no-catchup      watch: start without reconciling downtime first
-  --timeout <secs>  watch: exit when idle this long (default 30)
+  --timeout <secs>  watch: exit when idle this long (default {watch_timeout})
   --save-interval <secs>
-                    watch: persist the snapshot this often (0 = never, default 300)
+                    watch: persist the snapshot this often (0 = never, default {save_interval})
 
 QUERY SYNTAX
   chrome                  substring on the file name
@@ -158,8 +173,19 @@ QUERY SYNTAX
   modified:<7d  created:>2024-01-01
   type:image  is:dir  is:hidden
   a b                     AND      a | b   OR      !a  -a   NOT      (a|b) c",
-        env!("CARGO_PKG_VERSION")
-    );
+        env!("CARGO_PKG_VERSION"),
+        limit = DEFAULT_LIMIT,
+        content_limit = DEFAULT_CONTENT_LIMIT,
+        max_bytes = DEFAULT_MAX_BYTES >> 20,
+        max_text = DEFAULT_MAX_TEXT >> 20,
+        save_interval = DEFAULT_SAVE_INTERVAL,
+        watch_timeout = DEFAULT_WATCH_TIMEOUT,
+        bench_iterations = DEFAULT_BENCH_ITERATIONS,
+    )
+}
+
+fn usage() {
+    eprintln!("{}", usage_text());
 }
 
 // ------------------------------------------------------------- commands ----
@@ -259,8 +285,8 @@ fn cmd_volumes(argv: &[String]) -> i32 {
     for v in &volumes {
         let dir = volume_dir(&db, &v.root);
         let index = if has_native(&dir) {
-            match snapshot::load(&native_dir(&dir).join("snapshot.bin")) {
-                Ok(s) => format!("{} nodes", num(s.stats().nodes as u64)),
+            match load_snapshot(&dir) {
+                Ok((s, _)) => format!("{} nodes", num(s.stats().nodes as u64)),
                 Err(_) => "unreadable".to_string(),
             }
         } else {
@@ -295,6 +321,46 @@ fn lock_volume(dir: &Path) -> Option<VolumeLock> {
         Ok(l) => Some(l),
         Err(e) => {
             eprintln!("{e}");
+            None
+        }
+    }
+}
+
+/// The snapshot plus every change applied since it was written.
+///
+/// Every read path goes through here rather than `snapshot::load`, because a
+/// baseline on its own is a *stale* index: the daemon has been appending to the
+/// change log since the last save, and a query that skips the replay answers
+/// from a table that is missing those files. Nothing in the snapshot says how
+/// old it is, so this is not something a caller can decide per site.
+///
+/// Read-only: `delta::replay` never truncates, so this is safe while the daemon
+/// is appending (a torn tail is simply the record that has not landed yet).
+fn load_snapshot(dir: &Path) -> Result<(Snapshot, delta::Replay), fastfind_core::Error> {
+    let native = native_dir(dir);
+    let mut snap = snapshot::load(&native.join("snapshot.bin"))?;
+    let log = match delta::replay(&native.join("delta.bin")) {
+        Ok(r) => r,
+        // A log we cannot read is not a reason to refuse the baseline: the
+        // index is still usable, and it says so rather than quietly answering
+        // from a table that may be missing changes.
+        Err(e) => {
+            eprintln!("note: change log unreadable ({e}); the index may be stale");
+            delta::Replay::default()
+        }
+    };
+    if !log.is_empty() {
+        fastfind_core::live::apply_changes(&mut snap, &log.changes);
+    }
+    Ok((snap, log))
+}
+
+/// Open the change log for appending, or say why not.
+fn open_log(dir: &Path) -> Option<DeltaLog> {
+    match DeltaLog::open(&native_dir(dir).join("delta.bin")) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("cannot open the change log ({e})");
             None
         }
     }
@@ -352,6 +418,12 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
         eprintln!("cannot write snapshot: {e}");
         return None;
     }
+    // The scan just saw the whole tree, so the log describes changes the new
+    // baseline already contains. Replaying them on top would be wrong, not just
+    // redundant: a `Remove` recorded before the scan would delete a file the
+    // scan found. Dropping the file is enough — nothing holds it here, and the
+    // volume lock keeps a writer from opening it mid-delete.
+    let _ = std::fs::remove_file(native_dir(&dir).join("delta.bin"));
     let snap_bytes = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
 
     let mut cp = Checkpoint::new(volume_id);
@@ -416,6 +488,10 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
 /// How this session got its index up to date with the filesystem.
 struct Resumed {
     live: Arc<LiveIndex>,
+    /// The change log this session appends to. Handed to the writer thread, so
+    /// there is exactly one append handle per volume — two would each write at
+    /// their own offset and interleave records.
+    delta: DeltaLog,
     strategy: Strategy,
     changes: usize,
     upserts: usize,
@@ -477,11 +553,14 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     let root_bytes = root.to_string_lossy().into_owned();
     let started = Instant::now();
 
+    let delta_path = native_dir(&dir).join("delta.bin");
     let fresh_build = |rebuilt: bool, strategy: Strategy| -> Option<Resumed> {
         build_index(root, db, true, lock)?;
         let snap = snapshot::load(&snap_path).ok()?;
+        let log = DeltaLog::open(&delta_path).ok()?;
         Some(Resumed {
             live: Arc::new(LiveIndex::new(snap)),
+            delta: log,
             strategy,
             changes: 0,
             upserts: 0,
@@ -495,11 +574,11 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     };
 
     let t = Instant::now();
-    let snap = match snapshot::load(&snap_path) {
-        Ok(s) if s.describes(root_bytes.as_bytes()) => s,
-        // Which of the two it was matters: a snapshot that will not load is a
-        // different problem from one that loads and belongs to another root.
-        Ok(s) => {
+    let (snap, replayed) = match load_snapshot(&dir) {
+        Ok((s, r)) if s.describes(root_bytes.as_bytes()) => (s, r),
+        Ok((s, _)) => {
+            // Which of the two it was matters: a snapshot that will not load is a
+            // different problem from one that loads and belongs to another root.
             eprintln!(
                 "the index here describes {:?}, not {root_bytes:?}; rebuilding",
                 s.root_path()
@@ -512,6 +591,16 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
             return fresh_build(true, Strategy::FullScan);
         }
     };
+    if !replayed.is_empty() {
+        // Worth one line: it is the difference between "the snapshot on disk is
+        // current" and "the snapshot is old and these records made it current",
+        // and only the second one explains a startup that is slower than usual.
+        eprintln!(
+            "  replayed {} change(s) from {} KB of change log",
+            num(replayed.records as u64),
+            num(replayed.bytes.div_ceil(1024))
+        );
+    }
     if deep {
         eprintln!("--deep: rescanning instead of reconciling");
         return fresh_build(true, Strategy::FullScan);
@@ -604,6 +693,16 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
         .filter(|c| matches!(c, Change::Upsert { .. }))
         .count();
     let removes = changes.len() - upserts;
+    // Opened before the batch is applied, not after: if the log cannot be
+    // written the changes must go into the snapshot instead, and that decision
+    // has to be made while they are still in hand.
+    let mut log = match DeltaLog::open(&delta_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot open the change log ({e})");
+            return None;
+        }
+    };
     let live = Arc::new(LiveIndex::new(snap));
     let t = Instant::now();
     if !changes.is_empty() {
@@ -612,8 +711,18 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     let apply = t.elapsed();
     let t = Instant::now();
     if !changes.is_empty() {
-        if let Err(e) = live.save(&snap_path) {
-            eprintln!("cannot persist catch-up: {e}");
+        match log.append(&changes) {
+            // The checkpoint below is written only after this, so a crash
+            // between the two replays the same changes — which is why records
+            // are absolute rather than relative.
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("cannot append to the change log ({e}); writing the snapshot");
+                if let Err(e) = live.save(&snap_path) {
+                    eprintln!("cannot persist catch-up: {e}");
+                }
+                let _ = log.clear();
+            }
         }
     }
     let save = t.elapsed();
@@ -622,6 +731,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     write_checkpoint(&dir, &live, marker);
     Some(Resumed {
         live,
+        delta: log,
         strategy,
         changes: changes.len(),
         upserts,
@@ -893,7 +1003,7 @@ fn cmd_search(argv: &[String]) -> i32 {
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(20);
+        .unwrap_or(DEFAULT_LIMIT);
     let offset: usize = args
         .flag("offset")
         .and_then(|s| s.parse().ok())
@@ -958,8 +1068,8 @@ fn cmd_search(argv: &[String]) -> i32 {
 
     let snap_path = native_dir(&dir).join("snapshot.bin");
     let load_started = Instant::now();
-    let snap = match snapshot::load(&snap_path) {
-        Ok(s) => s,
+    let snap = match load_snapshot(&dir) {
+        Ok((s, _)) => s,
         Err(e) => {
             eprintln!(
                 "no usable index at {}\n  {e}\n  run: fastfind index <path>",
@@ -1083,7 +1193,7 @@ fn cmd_serve(argv: &[String]) -> i32 {
     let save_every: u64 = args
         .flag("save-interval")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_SAVE_INTERVAL);
     let save_min_changes: usize = args
         .flag("save-min-changes")
         .and_then(|s| s.parse().ok())
@@ -1146,6 +1256,22 @@ fn cmd_serve(argv: &[String]) -> i32 {
             }
         };
 
+        // Before the resume scan, not after: `serve` is reachable the moment
+        // its socket is bound, and a client that creates a file while the
+        // scan is running would otherwise be indexed by neither — the scan
+        // has already looked, and the stream had not started. Both halves
+        // report success, which is what makes the hole invisible.
+        let watcher = match fastfind_platform::watch::watch(root) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!(
+                    "note: cannot watch {} ({e}); the index will not follow changes",
+                    root.display()
+                );
+                None
+            }
+        };
+
         let resumed = match resume_index(root, &db, deep, &lock) {
             Some(r) => r,
             None => return 1,
@@ -1195,6 +1321,8 @@ fn cmd_serve(argv: &[String]) -> i32 {
             root,
             &live,
             snap_path,
+            resumed.delta,
+            watcher,
             shutdown.clone(),
             save_every,
             save_min_changes,
@@ -1246,13 +1374,29 @@ fn cmd_serve(argv: &[String]) -> i32 {
     }
 }
 
-/// How many changed nodes make a 296 MB rewrite worth it.
+/// Rewrite the baseline once the change log holds this many records.
 ///
-/// The cost of *not* saving is a journal replay of the same events, which is
-/// tens of milliseconds. Below this many changes the snapshot on disk is left
-/// alone and the change journal carries them; the final save on shutdown writes
-/// everything regardless, and a restart replays whatever the journal still has.
-const SAVE_MIN_CHANGES: usize = 512;
+/// This is a *replay* budget, not a write budget: a start pays for every record
+/// in the log. Measured on the real 3.09M-node index, a full 60k-record log
+/// costs 1.9 ms to decode and 12.8 ms to apply — end to end, `search
+/// --no-daemon` goes from 169 ms to 185 ms. Raising it makes rewrites rarer and
+/// starts slower; a rewrite is one 296 MB file either way, so the ratio is the
+/// only thing that moves.
+const DELTA_MAX_CHANGES: usize = 60_000;
+
+/// And once it holds this many bytes, in case the records are long names.
+///
+/// 60k records of ordinary names are ~4 MB, so the two gates usually fire
+/// together; the byte gate is what bounds the file when they are not.
+const DELTA_MAX_BYTES: u64 = 4 << 20;
+
+/// `--save-min-changes`: force a baseline rewrite after this many changes.
+///
+/// Zero by default, which means the size budget above is the only gate. It
+/// exists for tests that assert what the daemon wrote to the snapshot: the
+/// production gate is designed to *not* write, so without an override those
+/// tests would have to generate 130k changes to see a save.
+const SAVE_MIN_CHANGES: usize = 0;
 
 /// Follow one volume's filesystem and persist its snapshot periodically.
 ///
@@ -1262,28 +1406,28 @@ fn spawn_writer(
     root: &Path,
     live: &Arc<fastfind_core::LiveIndex>,
     snap_path: PathBuf,
+    mut log: DeltaLog,
+    watcher: Option<fastfind_platform::watch::Watch>,
     shutdown: Arc<AtomicBool>,
     save_every: u64,
     min_changes: usize,
 ) -> Option<std::thread::JoinHandle<()>> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
-    match fastfind_platform::watch::watch(&root) {
-        Ok(watcher) => Some(std::thread::spawn(move || {
+    // The watcher is opened by the caller *before* the resume scan, so changes
+    // made during startup are queued instead of falling into the gap between
+    // "the scan looked" and "the stream started". Replaying them here is
+    // idempotent: each one is resolved against the index the scan produced.
+    watcher.map(|watcher| {
+        std::thread::spawn(move || {
             let mut last_save = Instant::now();
-            // Writing an unchanged 40 MB snapshot every 10 s is 4 MB/s of
-            // pointless SSD traffic for a daemon that sits idle most of the
-            // day. Save only when a batch actually changed something.
-            //
-            // That was the whole gate when the snapshot was 40 MB and the
-            // alternative to saving was a 16-second rescan. The change journal
-            // changed the alternative to replaying a few hundred events, so the
-            // same sentence now describes 29 MB/s: three 296 MB writes in
-            // twenty-one seconds, for twenty-one changed nodes. A batch is now
-            // worth a save only if there are enough changes in it to be worth
-            // 296 MB, and the journal carries the rest until there are.
-            let mut dirty = false;
-            let mut pending = 0usize;
+            let mut log_broken = false;
+            // The write here is two very different things, and the gate is
+            // about the second one. Appending a batch to the change log costs
+            // bytes proportional to the batch — that happens every time. The
+            // 296 MB rewrite of `snapshot.bin` is what the budget below rations:
+            // it buys nothing until the log is long enough that replaying it at
+            // startup would be slower than rewriting it now.
             loop {
                 let batch = watcher.recv_batch(
                     Some(Duration::from_millis(200)),
@@ -1293,43 +1437,48 @@ fn spawn_writer(
                 if let Some(paths) = batch {
                     let changes = reconcile_batch(&live, &root, &paths);
                     if !changes.is_empty() {
-                        pending += changes.len();
                         live.apply(&changes);
-                        dirty = true;
+                        // After `apply`, not before: a record that reached the
+                        // log but not the table would be replayed by the next
+                        // start, so the order only decides whether a crash
+                        // loses the record or merely repeats it.
+                        if let Err(e) = log.append(&changes) {
+                            if !log_broken {
+                                eprintln!(
+                                    "cannot append to the change log ({e});                                      changes are in memory and in the journal only"
+                                );
+                                log_broken = true;
+                            }
+                        }
                     }
                 }
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                if dirty
-                    && pending >= min_changes
-                    && last_save.elapsed() >= Duration::from_secs(save_every.max(1))
-                {
-                    if let Err(e) = live.save(&snap_path) {
-                        eprintln!("save failed: {e}");
+                let over = log.changes() >= DELTA_MAX_CHANGES
+                    || log.bytes() >= DELTA_MAX_BYTES
+                    || (min_changes > 0 && log.changes() >= min_changes);
+                if over && last_save.elapsed() >= Duration::from_secs(save_every.max(1)) {
+                    match live.save(&snap_path) {
+                        // Only after the baseline is renamed into place: the
+                        // log is what covers the window between the two, and
+                        // clearing it first would leave neither.
+                        Ok(()) => {
+                            if let Err(e) = log.clear() {
+                                eprintln!("cannot truncate the change log: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("save failed: {e}"),
                     }
                     last_save = Instant::now();
-                    dirty = false;
-                    pending = 0;
                 }
             }
-            // Durability is best-effort on purpose: the snapshot is a cache
-            // of the filesystem, so a missed save costs a catch-up scan on
-            // the next start, not data.
-            if dirty {
-                if let Err(e) = live.save(&snap_path) {
-                    eprintln!("save failed: {e}");
-                }
-            }
-        })),
-        Err(e) => {
-            eprintln!(
-                "note: cannot watch {} ({e}); the index will not follow changes",
-                root.display()
-            );
-            None
-        }
-    }
+            // No rewrite on shutdown. The log already holds every applied
+            // batch, so a clean exit costs nothing and an unclean one replays
+            // at most the budget. Writing 296 MB to say goodbye is the thing
+            // this file exists to stop doing.
+        })
+    })
 }
 
 /// Build the content index for a subtree, using the native index to enumerate
@@ -1373,8 +1522,8 @@ fn cmd_content(argv: &[String]) -> i32 {
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
-    let mut snap = match snapshot::load(&snap_path) {
-        Ok(s) => s,
+    let mut snap = match load_snapshot(&dir) {
+        Ok((s, _)) => s,
         Err(e) => {
             eprintln!(
                 "no usable index at {}\n  {e}\n  run: fastfind index <path> first",
@@ -1428,7 +1577,7 @@ fn cmd_content(argv: &[String]) -> i32 {
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(50_000);
+        .unwrap_or(DEFAULT_CONTENT_LIMIT);
     let mut cfg = ExtractConfig::default();
     if let Some(v) = args.flag("max-bytes").and_then(|s| s.parse().ok()) {
         cfg.max_file_bytes = v;
@@ -1624,8 +1773,8 @@ fn cmd_stats(argv: &[String]) -> i32 {
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
-    let snap = match snapshot::load(&snap_path) {
-        Ok(s) => s,
+    let snap = match load_snapshot(&dir) {
+        Ok((s, _)) => s,
         Err(e) => {
             eprintln!("no usable index at {}: {e}", snap_path.display());
             return 1;
@@ -1700,20 +1849,31 @@ fn cmd_doctor(argv: &[String]) -> i32 {
     let db = args.db_dir();
     let mut problems = 0usize;
 
-    // The index. `snapshot::load` rather than a metadata check: a truncated or
+    // The index. A real load rather than a metadata check: a truncated or
     // half-written file has the right size and the wrong contents, and the
-    // question is "can this answer a query", not "is there a file".
+    // question is "can this answer a query", not "is there a file". The change
+    // log is replayed too, so the node count is the one a query would see —
+    // reading only the baseline would under-report by everything the daemon
+    // has not saved yet, which is the whole point of the log.
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
-    match snapshot::load(&snap_path) {
-        Ok(snap) => {
+    match load_snapshot(&dir) {
+        Ok((snap, log)) => {
             let s = snap.stats();
             let bytes = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
             println!(
-                "index    {} nodes · {} · built {}",
+                "index    {} nodes · {} · built {}{}",
                 num(s.nodes as u64),
                 human_bytes(bytes),
-                fmt_time(snap.built_at)
+                fmt_time(snap.built_at),
+                if log.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " · +{} change(s) replayed from the log",
+                        num(log.records as u64)
+                    )
+                }
             );
             println!("         {}", snap_path.display());
         }
@@ -1983,17 +2143,20 @@ fn postings_report(snap: &fastfind_core::Snapshot) {
 fn cmd_bench(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
-    let iter: usize = args.flag("n").and_then(|s| s.parse().ok()).unwrap_or(200);
+    let iter: usize = args
+        .flag("n")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_BENCH_ITERATIONS);
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(20);
+        .unwrap_or(DEFAULT_LIMIT);
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
 
     let t = Instant::now();
-    let snap = match snapshot::load(&snap_path) {
-        Ok(s) => s,
+    let snap = match load_snapshot(&dir) {
+        Ok((s, _)) => s,
         Err(e) => {
             eprintln!("no usable index at {}: {e}", snap_path.display());
             return 1;
@@ -2465,11 +2628,11 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let idle: u64 = args
         .flag("timeout")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
+        .unwrap_or(DEFAULT_WATCH_TIMEOUT);
     let save_every: u64 = args
         .flag("save-interval")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_SAVE_INTERVAL);
     let save_min_changes: usize = args
         .flag("save-min-changes")
         .and_then(|s| s.parse().ok())
@@ -2477,7 +2640,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let limit: usize = args
         .flag("limit")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(20);
+        .unwrap_or(DEFAULT_LIMIT);
 
     let dir = volume_dir(&db, &root);
     let snap_path = native_dir(&dir).join("snapshot.bin");
@@ -2486,37 +2649,42 @@ fn cmd_watch(argv: &[String]) -> i32 {
         return 1;
     };
 
+    // Opened before the resume scan, for the same reason `serve` does: a change
+    // that lands while the scan runs must land in the channel, not between the
+    // scan and the stream.
+    let watcher = match fastfind_platform::watch::watch(&root) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cannot watch {}: {e}", root.display());
+            return 1;
+        }
+    };
+
     // Reconcile whatever happened while we were not running. Without this every
     // restart is a full scan, which at 10M files is minutes.
     let resumed = if args.has("no-catchup") {
-        match snapshot::load(&snap_path) {
-            Ok(s) if s.describes(root_bytes.as_bytes()) => Resumed {
-                live: Arc::new(LiveIndex::new(s)),
-                strategy: Strategy::FullScan,
-                changes: 0,
-                upserts: 0,
-                removes: 0,
-                pruned_dirs: 0,
-                visited_dirs: 0,
-                took: Duration::ZERO,
-                rebuilt: false,
-                phases: [("load", Duration::ZERO); 4],
-            },
-            _ => match build_index(&root, &db, true, &lock) {
-                Some(s) => Resumed {
-                    live: Arc::new(LiveIndex::new(s)),
-                    strategy: Strategy::FullScan,
-                    changes: 0,
-                    upserts: 0,
-                    removes: 0,
-                    pruned_dirs: 0,
-                    visited_dirs: 0,
-                    took: Duration::ZERO,
-                    rebuilt: true,
-                    phases: [("load", Duration::ZERO); 4],
-                },
-                None => return 1,
-            },
+        let loaded = match load_snapshot(&dir) {
+            Ok((s, _)) if s.describes(root_bytes.as_bytes()) => Some((s, false)),
+            _ => build_index(&root, &db, true, &lock).map(|s| (s, true)),
+        };
+        let Some((snap, rebuilt)) = loaded else {
+            return 1;
+        };
+        let Some(delta) = open_log(&dir) else {
+            return 1;
+        };
+        Resumed {
+            live: Arc::new(LiveIndex::new(snap)),
+            delta,
+            strategy: Strategy::FullScan,
+            changes: 0,
+            upserts: 0,
+            removes: 0,
+            pruned_dirs: 0,
+            visited_dirs: 0,
+            took: Duration::ZERO,
+            rebuilt,
+            phases: [("load", Duration::ZERO); 4],
         }
     } else {
         match resume_index(&root, &db, args.has("deep"), &lock) {
@@ -2526,13 +2694,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
     };
     println!("resumed {}", resumed.describe());
     let live = resumed.live;
-    let watcher = match fastfind_platform::watch::watch(&root) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("cannot watch {}: {e}", root.display());
-            return 1;
-        }
-    };
+    let mut log = resumed.delta;
 
     println!(
         "ready   {}  ({} nodes){}",
@@ -2560,9 +2722,6 @@ fn cmd_watch(argv: &[String]) -> i32 {
         let mut last_save = Instant::now();
         let mut last_event = Instant::now();
         let mut applied = ApplyStats::default();
-        // Changes since the last save, so the periodic write is only paid when
-        // there is something to pay it for. See `SAVE_MIN_CHANGES`.
-        let mut pending = 0usize;
         loop {
             // A short first timeout keeps shutdown responsive: the loop wakes up
             // 5x a second and checks whether anyone asked it to stop.
@@ -2580,7 +2739,9 @@ fn cmd_watch(argv: &[String]) -> i32 {
                     let st = live_w.apply(&changes);
                     let took = started.elapsed();
                     applied = st;
-                    pending += changes.len();
+                    if let Err(e) = log.append(&changes) {
+                        eprintln!("cannot append to the change log: {e}");
+                    }
 
                     print!(
                         "  {}  +{} ~{} -{}  purged {}  delta {}  apply {}",
@@ -2613,19 +2774,24 @@ fn cmd_watch(argv: &[String]) -> i32 {
                 break;
             }
 
-            if save_every > 0
-                && pending >= save_min_changes
-                && last_save.elapsed() >= Duration::from_secs(save_every)
-            {
-                if let Err(e) = live_w.save(&snap_w) {
-                    eprintln!("save failed: {e}");
+            let over = log.changes() >= DELTA_MAX_CHANGES
+                || log.bytes() >= DELTA_MAX_BYTES
+                || (save_min_changes > 0 && log.changes() >= save_min_changes);
+            if save_every > 0 && over && last_save.elapsed() >= Duration::from_secs(save_every) {
+                match live_w.save(&snap_w) {
+                    Ok(()) => {
+                        let _ = log.clear();
+                    }
+                    Err(e) => eprintln!("save failed: {e}"),
                 }
                 last_save = Instant::now();
-                pending = 0;
             }
         }
-        if let Err(e) = live_w.save(&snap_w) {
-            eprintln!("save failed: {e}");
+        match live_w.save(&snap_w) {
+            Ok(()) => {
+                let _ = log.clear();
+            }
+            Err(e) => eprintln!("save failed: {e}"),
         }
         let _ = done_tx.send(applied);
     });
@@ -3104,8 +3270,8 @@ fn cmd_verify(argv: &[String]) -> i32 {
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
-    let mut snap = match snapshot::load(&snap_path) {
-        Ok(s) => s,
+    let mut snap = match load_snapshot(&dir) {
+        Ok((s, _)) => s,
         Err(e) => {
             eprintln!("no usable index at {}: {e}", snap_path.display());
             return 1;
@@ -3554,6 +3720,41 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The help and the parsers must agree, and the only way to keep them
+    /// agreeing is for there to be one number. This test is the enforcement:
+    /// every default the help prints has to be the constant the parser reads.
+    ///
+    /// It is not decoration. `--limit` was printed as 2,000 for content for a
+    /// whole round after the code moved to 50,000, and `--save-interval` as 10
+    /// after it moved to 300 — both because the help held its own copy.
+    #[test]
+    fn the_help_prints_the_defaults_the_parsers_use() {
+        let text = usage_text();
+        let expected = [
+            format!("max results (default {DEFAULT_LIMIT})"),
+            format!("(default {DEFAULT_CONTENT_LIMIT};"),
+            format!("(default {}MB)", DEFAULT_MAX_BYTES >> 20),
+            format!("(default {}MB)", DEFAULT_MAX_TEXT >> 20),
+            format!("snapshot rewrites (default {DEFAULT_SAVE_INTERVAL})"),
+            format!("idle this long (default {DEFAULT_WATCH_TIMEOUT})"),
+            format!("bench iterations (default {DEFAULT_BENCH_ITERATIONS})"),
+        ];
+        for needle in &expected {
+            assert!(text.contains(needle), "help is missing {needle:?}:\n{text}");
+        }
+        // `--limit` appears once per mode, and both have to carry a default
+        // that exists in the constants above.
+        assert_eq!(
+            text.matches("--limit <n>").count(),
+            2,
+            "one line for search, one for content"
+        );
+        assert!(
+            !text.contains("default 2000") && !text.contains("default 10)"),
+            "a stale default survived:\n{text}"
+        );
+    }
 
     #[test]
     fn unique_frns_report_nothing() {

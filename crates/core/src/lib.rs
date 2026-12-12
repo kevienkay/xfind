@@ -21,6 +21,7 @@
 
 pub mod catchup;
 pub mod checkpoint;
+pub mod delta;
 pub mod engine;
 pub mod eval;
 pub mod identity;

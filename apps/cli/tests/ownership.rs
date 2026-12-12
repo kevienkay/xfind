@@ -128,8 +128,10 @@ impl Sandbox {
         }
     }
 
-    /// Poll until `query` finds `needle` on disk, ignoring the daemon. Only the
-    /// daemon writes, so seeing it here means the daemon saved.
+    /// Poll until a process that starts now finds `needle`, ignoring the daemon.
+    ///
+    /// That used to mean "the daemon saved"; since the change log it means "the
+    /// daemon wrote it down", which is the weaker and more useful claim.
     fn wait_for_on_disk(&self, query: &str, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
@@ -304,4 +306,34 @@ fn the_root_keeps_its_name_when_the_root_itself_changes() {
         "the snapshot's root was renamed, so the path is relative: {path}\n{text}"
     );
     assert!(path.ends_with("rootchild.txt"), "{path}");
+}
+
+/// A daemon that is asked to stop must take its socket with it.
+///
+/// `SIGKILL` cannot be caught — the `Drop` impl above exists for that case.
+/// This is the case a user produces: closing the window, or `kill <pid>`.
+/// Before the handler, the endpoint file stayed behind and `doctor` counted it
+/// as a leftover for as long as `/tmp` lasted.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_is_asked_to_stop_removes_its_socket() {
+    let mut s = Sandbox::new("sigterm");
+    s.index();
+    s.serve(300);
+    let ep = fastfind_app::ipc::endpoint(&s.db());
+    assert!(ep.exists(), "the daemon should have bound its endpoint");
+
+    let mut child = s.daemon.take().expect("the daemon is running");
+    // SAFETY: `kill` on a pid we spawned and have not yet reaped.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().expect("wait for the daemon");
+    assert!(
+        status.success(),
+        "being asked to stop is a normal exit, not a failure: {status:?}"
+    );
+    assert!(
+        !ep.exists(),
+        "the socket outlived the daemon that bound it: {}",
+        ep.display()
+    );
 }

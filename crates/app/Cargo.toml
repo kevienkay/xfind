@@ -15,6 +15,12 @@ serde_json = { workspace = true }
 # dependency graph via `apps/ui`, so this adds no build units.
 async-channel = "2"
 
+# `SIGTERM`/`SIGINT` are caught by the daemon so it can remove its socket before
+# it goes. A signal handler can only set a flag (async-signal-safety), which is
+# all this needs — the unlink happens on the accept loop's own thread.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Named pipes, so the daemon has a transport on Windows. This is the same crate
 # and the same feature set `fastfind-platform` already pulls in, plus
 # `Win32_System_Pipes` — no new build units for the workspace, and the transport

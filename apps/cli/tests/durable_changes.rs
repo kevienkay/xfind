@@ -1,0 +1,245 @@
+//! What the daemon writes when nothing much changed.
+//!
+//! Before this, every save rewrote `snapshot.bin` — 296 MB at 3M nodes — to
+//! record whatever had changed since the last one. Twenty changed nodes cost
+//! three 296 MB writes in twenty-one seconds. The change log turns that into an
+//! append whose size follows the number of changes, and a rewrite only when the
+//! log is long enough that replaying it at startup would cost more than the
+//! rewrite.
+//!
+//! These tests drive the real binary and read the real files, because the
+//! property being claimed is about bytes on disk. A test that asked the daemon
+//! whether it had saved would be asking the same question the daemon answers
+//! from memory.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_fastfind");
+
+struct Sandbox {
+    base: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("ff-dur-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("tree").join("docs")).unwrap();
+        fs::create_dir_all(base.join("db")).unwrap();
+        fs::write(base.join("tree").join("docs").join("seed.txt"), b"seed").unwrap();
+        Self { base, daemon: None }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.base.join("tree")
+    }
+
+    fn db(&self) -> PathBuf {
+        self.base.join("db")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .arg("--db")
+            .arg(self.db())
+            .output()
+            .expect("cannot run fastfind")
+    }
+
+    fn index(&self) {
+        let out = self.run(&["index", self.root().to_str().unwrap()]);
+        assert!(
+            out.status.success(),
+            "index failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Start the daemon with the given gate overrides and wait until it answers.
+    fn serve(&mut self, extra: &[&str]) {
+        let child = Command::new(BIN)
+            .args(["serve", self.root().to_str().unwrap()])
+            .arg("--db")
+            .arg(self.db())
+            .args(extra)
+            .args(["--idle-exit", "120"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("cannot start the daemon");
+        self.daemon = Some(child);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if fastfind_app::ipc::probe(&fastfind_app::ipc::endpoint(&self.db())).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("daemon did not come up");
+    }
+
+    fn native_file(&self, name: &str) -> PathBuf {
+        for entry in fs::read_dir(self.db()).unwrap() {
+            let p = entry.unwrap().path().join("native-index").join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+        panic!("no {name} under {}", self.db().display());
+    }
+
+    /// The file has to be visible to a process that starts now: the daemon's
+    /// memory is not the claim under test.
+    fn wait_until_a_fresh_process_sees_it(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let out = self.run(&["search", needle, "--no-daemon"]);
+            if String::from_utf8_lossy(&out.stdout).contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{needle} never reached a fresh process");
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // SIGKILL skips the daemon's own `unlink`; without this every run
+        // leaves a socket file in `/tmp` for `doctor` to count.
+        let _ = fs::remove_file(fastfind_app::ipc::endpoint(&self.db()));
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// The headline number: 1,000 new files must not cost a 7 KB-index rewrite,
+/// let alone a 296 MB one. What they cost is a log that grows with them.
+#[test]
+fn a_thousand_changes_are_written_as_changes_not_as_the_whole_index() {
+    let mut s = Sandbox::new("thousand");
+    s.index();
+    let snap = s.native_file("snapshot.bin");
+    let before = fs::metadata(&snap).unwrap().modified().unwrap();
+
+    s.serve(&[]);
+    for i in 0..1000 {
+        fs::write(
+            s.root().join("docs").join(format!("bulk{i:04}.txt")),
+            b"hello",
+        )
+        .unwrap();
+    }
+    s.wait_until_a_fresh_process_sees_it("bulk0999");
+
+    let delta = s.native_file("delta.bin");
+    let written = fs::metadata(&delta).unwrap().len();
+    assert!(written > 0, "the log should hold the changes");
+    assert!(
+        written < 1 << 20,
+        "1,000 changes wrote {written} bytes; the point is that this is not the index"
+    );
+    let after = fs::metadata(&snap).unwrap().modified().unwrap();
+    assert_eq!(
+        before, after,
+        "the baseline was rewritten for changes the log can carry"
+    );
+}
+
+/// The other half: the log is not allowed to grow forever. With the gate forced
+/// open, a save must happen and the log must be empty afterwards — an empty log
+/// next to a rewritten baseline is the only state where neither copy is needed.
+#[test]
+fn the_log_is_emptied_once_the_baseline_carries_it() {
+    let mut s = Sandbox::new("rewrite");
+    s.index();
+    let snap = s.native_file("snapshot.bin");
+    let before = fs::metadata(&snap).unwrap().modified().unwrap();
+
+    s.serve(&["--save-interval", "1", "--save-min-changes", "1"]);
+    fs::write(s.root().join("docs").join("forced.txt"), b"hello").unwrap();
+    s.wait_until_a_fresh_process_sees_it("forced");
+
+    // Both facts together, polled: a save that renames the baseline and then
+    // fails to truncate the log would leave the changes replayed twice — which
+    // is harmless — but a log that is empty before the baseline moved would
+    // lose them, and that is what this waits against.
+    let delta = s.native_file("delta.bin");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let log_len = fs::metadata(&delta).unwrap().len();
+        let moved = fs::metadata(&snap).unwrap().modified().unwrap() != before;
+        if log_len <= 8 && moved {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after 30 s: log {log_len} bytes, baseline moved: {moved}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    s.wait_until_a_fresh_process_sees_it("forced");
+}
+
+/// A daemon killed with SIGKILL cannot flush anything. Whatever it had applied
+/// has to survive anyway, because the log was written before the kill — and
+/// what survives has to be a consistent index, not just a file that loads.
+#[test]
+fn a_killed_daemon_leaves_a_usable_index() {
+    let mut s = Sandbox::new("killed");
+    s.index();
+    s.serve(&[]);
+    fs::write(s.root().join("docs").join("orphan.txt"), b"hello").unwrap();
+    s.wait_until_a_fresh_process_sees_it("orphan");
+
+    let mut child = s.daemon.take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    s.wait_until_a_fresh_process_sees_it("orphan");
+    let out = s.run(&["verify"]);
+    assert!(
+        out.status.success(),
+        "the index did not survive the kill:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A log that only records creations is a log that grows the index forever.
+/// The removal path is the one that needs the log most: `snapshot.bin` still
+/// lists the file, and only the record in front of it says it is gone.
+#[test]
+fn a_deletion_is_a_record_too() {
+    let mut s = Sandbox::new("delete");
+    s.index();
+    s.serve(&[]);
+
+    let doomed = s.root().join("docs").join("doomed.txt");
+    fs::write(&doomed, b"hello").unwrap();
+    s.wait_until_a_fresh_process_sees_it("doomed");
+
+    fs::remove_file(&doomed).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = s.run(&["search", "doomed", "--no-daemon"]);
+        if !String::from_utf8_lossy(&out.stdout).contains("doomed.txt") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the deleted file is still in the index:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

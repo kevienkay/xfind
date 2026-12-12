@@ -354,6 +354,34 @@ pub struct LiveIndex {
     snap: RwLock<Snapshot>,
 }
 
+/// Apply a batch to a bare snapshot.
+///
+/// The same loop `LiveIndex::apply` runs, exposed for the two callers that hold
+/// a snapshot before it is published: a start replaying `delta.bin`, and a
+/// catch-up applying what the journal recorded while nothing was running. Going
+/// through `LiveIndex` there would mean building one, applying, and taking it
+/// apart again for a lock nobody else can see yet.
+pub fn apply_changes(snap: &mut Snapshot, changes: &[Change]) -> ApplyStats {
+    let mut m = Mutator::new(snap);
+    for c in changes {
+        match c {
+            Change::Upsert {
+                frn,
+                parent_frn,
+                name,
+                size,
+                mtime,
+                ctime,
+                attrs,
+            } => {
+                m.upsert(*frn, *parent_frn, name, *size, *mtime, *ctime, *attrs);
+            }
+            Change::Remove { frn } => m.remove(*frn),
+        }
+    }
+    m.finish()
+}
+
 impl LiveIndex {
     pub fn new(snap: Snapshot) -> Self {
         Self {
@@ -396,24 +424,7 @@ impl LiveIndex {
     /// rebuilt (so the caller can log a slow batch honestly).
     pub fn apply(&self, changes: &[Change]) -> ApplyStats {
         let mut g = self.snap.write().unwrap_or_else(|e| e.into_inner());
-        let mut m = Mutator::new(&mut g);
-        for c in changes {
-            match c {
-                Change::Upsert {
-                    frn,
-                    parent_frn,
-                    name,
-                    size,
-                    mtime,
-                    ctime,
-                    attrs,
-                } => {
-                    m.upsert(*frn, *parent_frn, name, *size, *mtime, *ctime, *attrs);
-                }
-                Change::Remove { frn } => m.remove(*frn),
-            }
-        }
-        m.finish()
+        apply_changes(&mut g, changes)
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&Snapshot) -> R) -> R {

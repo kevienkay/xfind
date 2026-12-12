@@ -325,14 +325,51 @@ impl Ctx {
     }
 }
 
+/// `SIGTERM`/`SIGINT` set this, and the accept loop acts on it.
+///
+/// A handler cannot unlink a socket, take a lock, or allocate: only a store to
+/// an atomic is async-signal-safe. So the handler stores, and the loop that owns
+/// the socket does the cleanup — which also means the cleanup runs on the same
+/// thread that bound the endpoint, in the same order as a normal exit.
+#[cfg(unix)]
+mod stop {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_signal(_sig: libc::c_int) {
+        REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    /// Idempotent, and cheap enough to call on every `serve`.
+    pub fn install() {
+        // SAFETY: the handler only stores to an atomic, which is the whole list
+        // of things POSIX allows in one.
+        unsafe {
+            let handler = on_signal as *const () as libc::sighandler_t;
+            libc::signal(libc::SIGTERM, handler);
+            libc::signal(libc::SIGINT, handler);
+        }
+    }
+
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
 /// Serve requests until the socket closes or the idle timeout fires.
 ///
 /// # Shutdown and durability
 ///
-/// There is no signal handler. A `SIGTERM` kills the process without writing the
-/// snapshot — and that is safe, because the snapshot is only a cache of the
-/// filesystem: the next start runs catch-up and reconciles whatever changed.
-/// Losing it costs a rescan of the delta, not data.
+/// `SIGTERM` and `SIGINT` are caught, but only to remove the socket: the process
+/// then exits without writing the snapshot, which is safe because the snapshot
+/// is a cache and every applied batch is already in the change log. Losing the
+/// snapshot costs a replay, not data.
+///
+/// The socket is the part that must not be left behind. A file in `/tmp` that
+/// nothing answers on is indistinguishable from a daemon that is up, to anything
+/// that looks at the filesystem instead of connecting — and `doctor` counted
+/// 111 of them before this handler existed.
 pub fn serve(
     live: Arc<LiveIndex>,
     content: Option<ContentEngine>,
@@ -368,23 +405,34 @@ pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std
         last_request: AtomicU64::new(0),
     });
 
+    #[cfg(unix)]
+    stop::install();
+
     let listener = bind(&ep)?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    if let Some(idle) = opts.idle_exit {
+    // One watchdog for both ways this loop can end early — the idle timer and a
+    // signal. Both have to wake a blocking `accept`, and a real connection is
+    // the only wakeup that does not add latency to the *next* query, which is
+    // the number this daemon exists to protect.
+    {
         let ctx = Arc::clone(&ctx);
         let stop = Arc::clone(&stop);
         let ep = ep.clone();
+        let idle = opts.idle_exit;
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
-            let idle_ms =
-                ctx.started.elapsed().as_millis() as u64 - ctx.last_request.load(Ordering::Relaxed);
-            if Duration::from_millis(idle_ms) >= idle {
+            let idle_due = idle.is_some_and(|idle| {
+                let idle_ms = ctx.started.elapsed().as_millis() as u64
+                    - ctx.last_request.load(Ordering::Relaxed);
+                Duration::from_millis(idle_ms) >= idle
+            });
+            #[cfg(unix)]
+            let asked = stop::requested();
+            #[cfg(not(unix))]
+            let asked = false;
+            if idle_due || asked {
                 stop.store(true, Ordering::SeqCst);
-                // Wake the blocking `accept` with a real connection. Polling
-                // with a non-blocking listener would either busy-loop or add up
-                // to 50 ms of latency to the *next* query, which is exactly the
-                // number this daemon exists to protect.
                 let _ = connect(&ep);
                 return;
             }
