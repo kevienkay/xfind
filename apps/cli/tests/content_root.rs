@@ -131,6 +131,34 @@ fn a_snapshot_that_disagrees_with_its_recorded_root_is_called_stale() {
     );
 }
 
+/// A work list is not a question: paths that are gone are skipped.
+///
+/// The daemon writes one of these from a filesystem batch, and a file deleted
+/// between the batch and the pass is the normal case, not an error. A single
+/// path on the command line keeps the loud failure — there the user typed
+/// something that does not exist.
+#[test]
+fn a_work_list_skips_paths_that_are_gone() {
+    let s = Sandbox::new("work-list");
+    s.index();
+
+    let live = s.root().join("a").join("note.md");
+    let gone = s.root().join("a").join("deleted.md");
+    let list = s.base.join("pending.txt");
+    fs::write(&list, format!("{}\n{}\n", live.display(), gone.display())).unwrap();
+
+    let (code, out, err) = s.run_code(&["content", "--from", list.to_str().unwrap()]);
+    assert_eq!(code, 0, "a gone path is not a failure:\n{out}\n{err}");
+    assert!(
+        out.contains("1 docs total"),
+        "the live path should have been indexed:\n{out}\n{err}"
+    );
+    assert!(
+        !err.contains("not inside the indexed tree"),
+        "a work list must not report a deleted path as a wrong one:\n{err}"
+    );
+}
+
 #[test]
 fn a_good_index_still_indexes_content() {
     let s = Sandbox::new("good");

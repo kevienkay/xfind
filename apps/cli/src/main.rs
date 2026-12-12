@@ -111,6 +111,13 @@ const DEFAULT_MAX_BYTES: u64 = 20 << 20;
 const DEFAULT_MAX_TEXT: u64 = 2 << 20;
 const DEFAULT_SAVE_INTERVAL: u64 = 300;
 const DEFAULT_WATCH_TIMEOUT: u64 = 30;
+/// How often `serve` may hand a batch of new text files to `content`.
+///
+/// Thirty seconds is the gap between "I saved the note" and "the note is
+/// searchable", and it is also the floor that keeps a compiler writing a
+/// thousand files a second from spawning a process a second. Zero turns the
+/// whole thing off, which is what a machine with no content index gets anyway.
+const DEFAULT_CONTENT_INTERVAL: u64 = 30;
 const DEFAULT_BENCH_ITERATIONS: usize = 200;
 
 fn usage_text() -> String {
@@ -147,6 +154,8 @@ OPTIONS
   --limit <n>       content: stop after n text files (default: no limit; a
                     pass over the whole index asks first, see --yes)
   --yes             content: don't ask before a whole-index pass
+  --from <file>     content: index the paths listed in <file>, one per line
+                    (a work list; paths that are gone are skipped)
   --snippets        include a text snippet per content hit
   --no-daemon       ignore a running daemon and load the snapshot here
   --stat            fill size/mtime by stat-ing the result files
@@ -166,6 +175,9 @@ serve options:
   --timeout <secs>  watch: exit when idle this long (default {watch_timeout})
   --save-interval <secs>
                     watch: persist the snapshot this often (0 = never, default {save_interval})
+  --content-interval <secs>
+                    serve: hand new text files to `content` at most this often
+                    (default {content_interval}, 0 = never)
 
 QUERY SYNTAX
   chrome                  substring on the file name
@@ -183,6 +195,7 @@ QUERY SYNTAX
         max_text = DEFAULT_MAX_TEXT >> 20,
         save_interval = DEFAULT_SAVE_INTERVAL,
         watch_timeout = DEFAULT_WATCH_TIMEOUT,
+        content_interval = DEFAULT_CONTENT_INTERVAL,
         bench_iterations = DEFAULT_BENCH_ITERATIONS,
     )
 }
@@ -1239,6 +1252,12 @@ fn cmd_serve(argv: &[String]) -> i32 {
         .filter(|n| *n > 0)
         .map(std::time::Duration::from_secs);
     let deep = args.has("deep");
+    // How often a batch of new text files may be handed to `content`. Zero turns
+    // it off; the tests use 1 s, which is why it is a flag and not a constant.
+    let content_interval: u64 = args
+        .flag("content-interval")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_CONTENT_INTERVAL);
 
     // A path means "just this one" — useful for exercising a single volume
     // without waiting for the others to resume. No path means all of them.
@@ -1361,6 +1380,8 @@ fn cmd_serve(argv: &[String]) -> i32 {
             shutdown.clone(),
             save_every,
             save_min_changes,
+            &db,
+            content_interval,
         ) {
             writers.push(w);
         }
@@ -1446,9 +1467,12 @@ fn spawn_writer(
     shutdown: Arc<AtomicBool>,
     save_every: u64,
     min_changes: usize,
+    db: &Path,
+    content_interval: u64,
 ) -> Option<std::thread::JoinHandle<()>> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
+    let db = db.to_path_buf();
     // The watcher is opened by the caller *before* the resume scan, so changes
     // made during startup are queued instead of falling into the gap between
     // "the scan looked" and "the stream started". Replaying them here is
@@ -1457,6 +1481,12 @@ fn spawn_writer(
         std::thread::spawn(move || {
             let mut last_save = Instant::now();
             let mut log_broken = false;
+            // The content index is kept current by handing the changed text
+            // files to a `content` child, not by indexing them here: the daemon
+            // holds the content index read-only on purpose (that is what lets
+            // `fastfind content` run at all while the app is up), so writing to
+            // it from this thread would undo E2.
+            let mut content = ContentFollower::new(&db, &root, content_interval);
             // The write here is two very different things, and the gate is
             // about the second one. Appending a batch to the change log costs
             // bytes proportional to the batch — that happens every time. The
@@ -1470,6 +1500,10 @@ fn spawn_writer(
                     Duration::from_millis(400),
                 );
                 if let Some(paths) = batch {
+                    // Before `reconcile_batch`, which borrows them: the follower
+                    // only wants the names, and a path that has already been
+                    // deleted by the time the child reads it is skipped there.
+                    content.note(&paths);
                     let changes = reconcile_batch(&live, &root, &paths);
                     if !changes.is_empty() {
                         live.apply(&changes);
@@ -1487,6 +1521,11 @@ fn spawn_writer(
                         }
                     }
                 }
+                // Runs on every turn of the loop, not only after a batch: the
+                // point of the interval is that a single file saved now becomes
+                // searchable shortly after, and the loop is already awake every
+                // 200 ms waiting for the next one.
+                content.tick();
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1514,6 +1553,179 @@ fn spawn_writer(
             // this file exists to stop doing.
         })
     })
+}
+
+/// Keeps the content index current by handing changed text files to `content`.
+///
+/// The daemon cannot do this itself: it opens the content index read-only, and
+/// that is the whole reason `fastfind content` works while the app is running.
+/// So the work goes to a child process — one spawn per interval at most, never
+/// two at once — and the list travels through a file rather than argv, because
+/// Windows caps a command line at 32 KB and a batch of a thousand paths is
+/// longer than that.
+///
+/// Failures are reported once and then the follower stops trying. A daemon that
+/// spawns a failing child every thirty seconds for a day is worse than one that
+/// says "this is not going to work" and keeps serving.
+struct ContentFollower {
+    /// `None` when there is nothing to follow: no content index, or the feature
+    /// was turned off with `--content-interval 0`.
+    state: Option<FollowerState>,
+    pending: Vec<PathBuf>,
+}
+
+struct FollowerState {
+    root: PathBuf,
+    db: PathBuf,
+    /// The list handed to the last child. Rewritten before each spawn.
+    list: PathBuf,
+    /// Where that child's stderr went; kept so a failure has something to point
+    /// at.
+    log: PathBuf,
+    interval: Duration,
+    last: Instant,
+    child: Option<std::process::Child>,
+    /// The paths the running child was given. Kept so a pass that loses the
+    /// writer lock — a user running `content` at the same moment — puts them
+    /// back instead of dropping them: the other pass may not have covered them.
+    in_flight: Vec<PathBuf>,
+    gave_up: bool,
+}
+
+impl ContentFollower {
+    fn new(db: &Path, root: &Path, interval_secs: u64) -> Self {
+        let dir = volume_dir(db, root);
+        // The index is optional: a machine that never ran `content` has nothing
+        // to keep fresh, and creating the index here would be the daemon
+        // deciding to index content for someone who did not ask.
+        let has_index = content_dir(&dir).join("tantivy").join("meta.json").exists();
+        let state = (interval_secs > 0 && has_index).then(|| FollowerState {
+            root: root.to_path_buf(),
+            db: db.to_path_buf(),
+            list: dir.join("content-pending.txt"),
+            log: dir.join("content-pass.log"),
+            interval: Duration::from_secs(interval_secs),
+            // The first pass waits a full interval: startup is not the moment to
+            // spawn a second process that loads a 280 MB snapshot.
+            last: Instant::now(),
+            child: None,
+            in_flight: Vec::new(),
+            gave_up: false,
+        });
+        Self {
+            state,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Remember the text files a batch touched.
+    ///
+    /// A directory is not remembered: `content` resolves a path to a subtree, so
+    /// remembering the parent of a changed file would re-check every sibling on
+    /// each batch — and the child already gets the file itself.
+    fn note(&mut self, paths: &[PathBuf]) {
+        if self.state.is_none() {
+            return;
+        }
+        for p in paths {
+            let ext = fastfind_content::extract::ext_of(p);
+            if fastfind_content::extract::is_text_ext(&ext) {
+                self.pending.push(p.clone());
+            }
+        }
+    }
+
+    /// Spawn a pass if one is due, or reap the last one.
+    fn tick(&mut self) {
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        if let Some(child) = st.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        st.in_flight.clear();
+                    } else if content_lock_was_busy(&st.log) {
+                        // A `content` the user started holds the writer. It is
+                        // not a failure and it is not ours to report; the paths
+                        // go back in the queue for the next interval.
+                        self.pending.append(&mut st.in_flight);
+                    } else {
+                        eprintln!(
+                            "note: the content pass exited {status}; see {}",
+                            st.log.display()
+                        );
+                        // One retry is not worth it if the reason is not a lock:
+                        // the same child would fail the same way every interval.
+                        st.in_flight.clear();
+                        st.gave_up = true;
+                    }
+                    let _ = std::fs::remove_file(&st.list);
+                    st.child = None;
+                }
+                // Still running: the next tick asks again.
+                Ok(None) => return,
+                Err(_) => {
+                    st.child = None;
+                }
+            }
+        }
+        if st.gave_up || self.pending.is_empty() || st.last.elapsed() < st.interval {
+            return;
+        }
+        st.last = Instant::now();
+        self.pending.sort();
+        self.pending.dedup();
+        match spawn_content_pass(st, &self.pending) {
+            Ok(child) => {
+                st.child = Some(child);
+                st.in_flight = std::mem::take(&mut self.pending);
+            }
+            Err(e) => {
+                eprintln!(
+                    "note: cannot start a content pass ({e}); the content index will go stale"
+                );
+                st.gave_up = true;
+                self.pending.clear();
+            }
+        }
+    }
+}
+
+/// Did the child lose the writer lock to another `content`?
+///
+/// Tantivy's message is the only signal available from outside the process, and
+/// the alternative — opening the index to find out — would take the very lock
+/// this check exists to avoid waiting on.
+fn content_lock_was_busy(log: &Path) -> bool {
+    std::fs::read_to_string(log)
+        .map(|t| t.contains("LockBusy") || t.contains("Failed to acquire index lock"))
+        .unwrap_or(false)
+}
+
+fn spawn_content_pass(
+    st: &mut FollowerState,
+    paths: &[PathBuf],
+) -> std::io::Result<std::process::Child> {
+    let mut text = String::with_capacity(paths.len() * 64);
+    for p in paths {
+        text.push_str(&p.to_string_lossy());
+        text.push('\n');
+    }
+    std::fs::write(&st.list, text)?;
+    let log = std::fs::File::create(&st.log)?;
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("content")
+        .arg("--from")
+        .arg(&st.list)
+        .arg("--volume")
+        .arg(&st.root)
+        .arg("--db")
+        .arg(&st.db)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(log))
+        .spawn()
 }
 
 /// Build the content index for a subtree, using the native index to enumerate
@@ -1650,33 +1862,85 @@ fn cmd_content(argv: &[String]) -> i32 {
         cfg.max_text_bytes = v;
     }
 
-    // Restrict to the requested subtree when one is given. A subtree is a
-    // contiguous range after DFS layout, so this is a slice, not a filter.
-    let (lo, hi) = match args.pos.first() {
-        Some(root) => {
-            let abs = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
-            let bytes = abs.to_string_lossy().into_owned();
-            match snap.resolve_path(bytes.as_bytes()) {
+    // What to walk. A subtree is a contiguous range after DFS layout, so this is
+    // a slice, not a filter — but there can be more than one slice: `--from`
+    // reads a work list of paths, which is how the daemon keeps the content
+    // index current without re-reading a whole disk.
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    if let Some(list) = args.flag("from") {
+        // A work list, not a question: a path that no longer resolves was
+        // deleted between the batch that reported it and this pass, and the
+        // right answer is to skip it. The single-path form keeps the loud error,
+        // because there the user typed something that does not exist.
+        let text = match std::fs::read_to_string(list) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("content: cannot read the work list {list}: {e}");
+                return 2;
+            }
+        };
+        let mut skipped = 0usize;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Canonical, because the index records a canonical root: on macOS
+            // `$TMPDIR` is `/var/folders/...` and the snapshot says
+            // `/private/var/folders/...`, so an un-canonicalised path is a path
+            // into a different tree. A path that no longer exists cannot be
+            // canonicalised, and is skipped a line below either way.
+            let abs = std::fs::canonicalize(line).unwrap_or_else(|_| PathBuf::from(line));
+            match snap.resolve_path(abs.to_string_lossy().as_bytes()) {
                 Some(n) => {
                     let r = snap.subtree(n);
-                    (r.start, r.end)
+                    ranges.push((r.start, r.end));
                 }
-                None => {
-                    // Naming the root is the whole message: "not inside the
-                    // indexed tree" is true and useless, and the common case is
-                    // a path that is inside a *different* index.
-                    eprintln!(
-                        "content: {root} is not inside the indexed tree ({})",
-                        snap.root_path()
-                            .map(|r| String::from_utf8_lossy(r).into_owned())
-                            .unwrap_or_else(|| "?".into())
-                    );
-                    return 2;
-                }
+                None => skipped += 1,
             }
         }
-        None => (0, snap.table.len() as u32),
-    };
+        if ranges.is_empty() {
+            // Nothing to do is a normal outcome for a work list. Say it and
+            // leave: running the collection pass over an empty list would make
+            // every quiet minute rewrite the content index's metadata.
+            eprintln!("content: nothing in {list} is still in the index ({skipped} gone)");
+            return 0;
+        }
+    } else if let Some(root) = args.pos.first() {
+        let abs = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+        let bytes = abs.to_string_lossy().into_owned();
+        match snap.resolve_path(bytes.as_bytes()) {
+            Some(n) => {
+                let r = snap.subtree(n);
+                ranges.push((r.start, r.end));
+            }
+            None => {
+                // Naming the root is the whole message: "not inside the indexed
+                // tree" is true and useless, and the common case is a path that
+                // is inside a *different* index.
+                eprintln!(
+                    "content: {root} is not inside the indexed tree ({})",
+                    snap.root_path()
+                        .map(|r| String::from_utf8_lossy(r).into_owned())
+                        .unwrap_or_else(|| "?".into())
+                );
+                return 2;
+            }
+        }
+    } else {
+        ranges.push((0, snap.table.len() as u32));
+    }
+    // A batch of files in one directory arrives as N one-node ranges, and the
+    // walk below is cheap per range but not free — merge what overlaps.
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    let ranges = merged;
 
     // The one target that is not a subtree: the whole index. With no default
     // limit, that pass reads every text file there is, and how many that is is
@@ -1687,9 +1951,9 @@ fn cmd_content(argv: &[String]) -> i32 {
     // Only when there is no `--limit`: a limit is already an answer about how
     // much the user wants, and asking again would be asking them to confirm what
     // they just typed.
-    let covers_the_index = lo == 0 && hi == snap.table.len() as u32;
+    let covers_the_index = ranges.len() == 1 && ranges[0] == (0, snap.table.len() as u32);
     if limit.is_none() && covers_the_index && !args.has("yes") {
-        let (files, bytes) = survey_text(&snap, lo, hi);
+        let (files, bytes) = survey_text(&snap, ranges[0].0, ranges[0].1);
         let target = snap
             .root_path()
             .map(|r| String::from_utf8_lossy(r).into_owned())
@@ -1736,73 +2000,85 @@ fn cmd_content(argv: &[String]) -> i32 {
     // `--limit` did the stopping, and which limit it was — not a bool, because
     // the message has to quote the number and only the stop itself knows it.
     let mut stopped_at: Option<usize> = None;
-    let mut node = lo;
-    while node < hi {
-        let i = node as usize;
-        if snap.table.is_deleted(node) {
-            node += 1;
-            continue;
-        }
-        if is_dir(snap.table.attrs[i]) {
-            // A directory's subtree is a contiguous range, so skipping noise is
-            // a jump, not a filter.
-            if is_noise_dir(snap.names.get(snap.table.name[i])) {
-                node = snap.subtree_end(node);
+    // Where the pass stopped, so the tail can be counted. `(node, range index)`:
+    // with a work list the tail is the rest of this range plus every range after
+    // it, and a number that ignores the rest would be the same lie as before.
+    let mut stopped_in: Option<(u32, usize)> = None;
+    'pass: for (range, &(lo, hi)) in ranges.iter().enumerate() {
+        let mut node = lo;
+        while node < hi {
+            let i = node as usize;
+            if snap.table.is_deleted(node) {
+                node += 1;
                 continue;
             }
-            node += 1;
-            continue;
-        }
-        // The extension comes from the name, not from `path_of`: building a path
-        // allocates and walks the parent chain for every file, and only the last
-        // component can carry an extension.
-        let name = snap.names.get_str(snap.table.name[i]);
-        let ext = fastfind_content::extract::ext_of(Path::new(name));
-        if !fastfind_content::extract::is_text_ext(&ext) {
-            node += 1;
-            continue;
-        }
-        if limit.is_some_and(|limit| considered >= limit) {
-            stopped_at = limit;
-            break;
-        }
-        considered += 1;
-        let path = snap.path_of(node);
-        let size = snap.table.size[i];
-        let mtime = snap.table.mtime[i];
-        match engine.index_file(snap.table.frn[i], Path::new(&path), size, mtime) {
-            Ok(fastfind_content::IndexOutcome::Indexed) => {
-                indexed += 1;
-                if size != SIZE_UNKNOWN {
-                    bytes_indexed += size;
+            if is_dir(snap.table.attrs[i]) {
+                // A directory's subtree is a contiguous range, so skipping noise is
+                // a jump, not a filter.
+                if is_noise_dir(snap.names.get(snap.table.name[i])) {
+                    node = snap.subtree_end(node);
+                    continue;
+                }
+                node += 1;
+                continue;
+            }
+            // The extension comes from the name, not from `path_of`: building a path
+            // allocates and walks the parent chain for every file, and only the last
+            // component can carry an extension.
+            let name = snap.names.get_str(snap.table.name[i]);
+            let ext = fastfind_content::extract::ext_of(Path::new(name));
+            if !fastfind_content::extract::is_text_ext(&ext) {
+                node += 1;
+                continue;
+            }
+            if limit.is_some_and(|limit| considered >= limit) {
+                stopped_at = limit;
+                stopped_in = Some((node, range));
+                break 'pass;
+            }
+            considered += 1;
+            let path = snap.path_of(node);
+            let size = snap.table.size[i];
+            let mtime = snap.table.mtime[i];
+            match engine.index_file(snap.table.frn[i], Path::new(&path), size, mtime) {
+                Ok(fastfind_content::IndexOutcome::Indexed) => {
+                    indexed += 1;
+                    if size != SIZE_UNKNOWN {
+                        bytes_indexed += size;
+                    }
+                }
+                Ok(fastfind_content::IndexOutcome::Unchanged) => unchanged += 1,
+                Ok(fastfind_content::IndexOutcome::Skipped) => skipped += 1,
+                Ok(fastfind_content::IndexOutcome::Failed) => failed += 1,
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("content: {path}: {e}");
                 }
             }
-            Ok(fastfind_content::IndexOutcome::Unchanged) => unchanged += 1,
-            Ok(fastfind_content::IndexOutcome::Skipped) => skipped += 1,
-            Ok(fastfind_content::IndexOutcome::Failed) => failed += 1,
-            Err(e) => {
-                failed += 1;
-                eprintln!("content: {path}: {e}");
+            if let Err(e) = engine.maybe_commit() {
+                eprintln!("content: commit failed: {e}");
+                return 1;
             }
+            if considered % 500 == 0 {
+                eprint!("\r  {considered} considered · {indexed} indexed · {skipped} skipped",);
+            }
+            node += 1;
         }
-        if let Err(e) = engine.maybe_commit() {
-            eprintln!("content: commit failed: {e}");
-            return 1;
-        }
-        if considered % 500 == 0 {
-            eprint!("\r  {considered} considered · {indexed} indexed · {skipped} skipped",);
-        }
-        node += 1;
     }
     // Stopping at `--limit` and having no matches are the same output today:
     // a count and a blank. Anyone who indexes `~/Documents` and then searches
     // their notes gets `No matches.` from files that were never read. Counting
     // the tail is cheap — no paths, no IO, just the extension of each remaining
     // name — so the number that was silently dropped can be stated.
-    let unreached = if stopped_at.is_some() {
-        count_unreached_text(&snap, node, hi)
-    } else {
-        0
+    let unreached = match stopped_in {
+        Some((node, range)) => {
+            let mut left = count_unreached_text(&snap, node, ranges[range].1);
+            for &(lo, hi) in &ranges[range + 1..] {
+                left += count_unreached_text(&snap, lo, hi);
+            }
+            left
+        }
+        None => 0,
     };
     // Collect documents for files the snapshot no longer has. Nothing else
     // deletes from the content index, so a file removed while `content` was not
@@ -3846,6 +4122,7 @@ mod tests {
             format!("(default {}MB)", DEFAULT_MAX_TEXT >> 20),
             format!("snapshot rewrites (default {DEFAULT_SAVE_INTERVAL})"),
             format!("idle this long (default {DEFAULT_WATCH_TIMEOUT})"),
+            format!("(default {DEFAULT_CONTENT_INTERVAL}, 0 = never)"),
             format!("bench iterations (default {DEFAULT_BENCH_ITERATIONS})"),
         ];
         for needle in &expected {

@@ -77,7 +77,10 @@ impl Sandbox {
         text
     }
 
-    fn serve(&mut self) {
+    /// Start the daemon. `content_interval` is seconds between automatic content
+    /// passes; zero turns them off, which is what the test that drives `content`
+    /// itself needs — two writers on one Tantivy index is a lock, not a queue.
+    fn serve(&mut self, content_interval: u64) {
         // Kept, not discarded: when the daemon does not come up, its own words
         // are the only evidence — a Windows-only failure in the change log
         // surfaced here as "daemon did not come up" and cost an hour of reading
@@ -95,6 +98,7 @@ impl Sandbox {
             // this test needs.
             .args(["--save-interval", "1", "--save-min-changes", "1"])
             .args(["--idle-exit", "120"])
+            .args(["--content-interval", &content_interval.to_string()])
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err))
             .spawn()
@@ -170,7 +174,7 @@ fn a_running_daemon_neither_blocks_content_nor_misses_what_it_adds() {
     s.index();
     assert!(s.content().contains("1 indexed"));
 
-    s.serve();
+    s.serve(0);
     fs::write(
         s.root().join("docs").join("airship.txt"),
         b"a zeppelin over the harbour\n",
@@ -198,4 +202,51 @@ fn a_running_daemon_neither_blocks_content_nor_misses_what_it_adds() {
         "the hit should be a content hit, not a name match:\n{body}"
     );
     assert!(s.is_serving(), "the daemon died during the test");
+}
+
+/// The content index follows the filesystem on its own.
+///
+/// Without this, `content` is a command somebody has to remember: a note written
+/// today is invisible to `--mode content` until the next manual run, while its
+/// *name* is findable immediately — which reads as "content search is broken"
+/// rather than "content search is old". The daemon cannot write the index (it
+/// holds it read-only, which is what lets `content` run at all), so it hands the
+/// changed paths to a child process.
+///
+/// The interval is one second here because the default is thirty and this test
+/// would otherwise take a minute; the flag exists for exactly that reason.
+#[test]
+fn a_daemon_keeps_the_content_index_current_on_its_own() {
+    let mut s = Sandbox::new("content-follows");
+    s.index();
+    assert!(s.content().contains("1 indexed"));
+
+    s.serve(1);
+    fs::write(
+        s.root().join("docs").join("airship.txt"),
+        b"a zeppelin over the harbour\n",
+    )
+    .unwrap();
+
+    // Nothing else touches `content`: the only writer is the one the daemon
+    // started. The name does not contain the word, so a hit can only be a
+    // content hit.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut body = String::new();
+    while Instant::now() < deadline {
+        let out = s.run(&["search", "zeppelin", "--mode", "combined", "--json"]);
+        body = String::from_utf8_lossy(&out.stdout).into_owned();
+        if body.contains("airship.txt") {
+            assert!(
+                body.contains("\"content\""),
+                "the hit should be a content hit:\n{body}"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!(
+        "the content index never caught up:\n{body}\n{}",
+        s.daemon_said()
+    );
 }
