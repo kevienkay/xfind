@@ -331,6 +331,78 @@ fn a_directory_target_still_covers_what_only_the_log_knows() {
     );
 }
 
+/// A layout change has to reach the baseline, gate or no gate.
+///
+/// `Mutator::finish` rebuilds in three cases: a directory changed parents, the
+/// tombstones passed a quarter of the table, or the delta outgrew it. All three
+/// set the same `rebuilt` flag, and all three mean the same thing for a reader —
+/// the log's records no longer describe a state the layout can represent, so
+/// every process that starts afterwards pays the rebuild again. This machine had
+/// 24,839 records and a baseline from twelve hours earlier, so every cold start
+/// was 2.3 s instead of 0.17 s.
+///
+/// The gate exists to stop 296 MB writes for ordinary changes, which the log
+/// carries at a few hundred bytes each. A rebuild is not an ordinary change, so
+/// the baseline has to be published immediately.
+///
+/// The trigger here is the tombstone branch, not a directory move: moving a
+/// directory turned out to depend on *which* events the OS delivers (FSEvents
+/// reported the old path and not the new one when this file ran with six other
+/// daemons), which made the test pass alone and fail in the suite. Deleting
+/// files produces the same flag and no such ambiguity.
+#[test]
+fn a_layout_change_is_published_even_with_the_save_gate_shut() {
+    let mut s = Sandbox::new("layout");
+    for i in 0..8 {
+        fs::write(s.root().join("docs").join(format!("f{i}.txt")), b"hello").unwrap();
+    }
+    s.index();
+    let snap = s.native_file("snapshot.bin");
+    let before = fs::metadata(&snap).unwrap().modified().unwrap();
+
+    // The gate cannot open on its own: no interval, and a change count nothing
+    // reaches. Only a rebuild may trigger the save.
+    s.serve(&["--save-interval", "3600", "--save-min-changes", "1000000"]);
+
+    // Eleven nodes, six of them tombstoned: `tombs * 4 > n`, so `finish`
+    // compacts. Each removal is its own batch, so the last one is the one that
+    // crosses the line.
+    for i in 0..6 {
+        fs::remove_file(s.root().join("docs").join(format!("f{i}.txt"))).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let delta = s.native_file("delta.bin");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if fs::metadata(&snap).unwrap().modified().unwrap() != before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after 30 s: the baseline never moved, log {} bytes — a rebuild stayed \
+             in the log, where every reader pays for it again\n{}",
+            fs::metadata(&delta).unwrap().len(),
+            s.daemon_said()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // And the published baseline is the one that describes the deletions.
+    let out = s.run(&["search", "f7", "--no-daemon"]);
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        body.contains("f7.txt"),
+        "the baseline lost a survivor:\n{body}"
+    );
+    let out = s.run(&["search", "f0", "--no-daemon"]);
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !body.contains("f0.txt"),
+        "the baseline kept a tombstone:\n{body}"
+    );
+}
+
 /// A log that only records creations is a log that grows the index forever.
 /// The removal path is the one that needs the log most: `snapshot.bin` still
 /// lists the file, and only the record in front of it says it is gone.

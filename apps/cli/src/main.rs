@@ -353,6 +353,19 @@ fn lock_volume(dir: &Path) -> Option<VolumeLock> {
 /// Read-only: `delta::replay` never truncates, so this is safe while the daemon
 /// is appending (a torn tail is simply the record that has not landed yet).
 fn load_snapshot(dir: &Path) -> Result<(Snapshot, delta::Replay), fastfind_core::Error> {
+    let (snap, log, _) = load_snapshot_stats(dir)?;
+    Ok((snap, log))
+}
+
+/// The same load, plus whether replaying the log rebuilt the layout.
+///
+/// A replay that rebuilt has already paid for the record that caused it, but
+/// the record is still on disk: every later start pays it again. Only `serve`
+/// cares, because only `serve` can publish the result — hence the wrapper above
+/// and this one caller.
+fn load_snapshot_stats(
+    dir: &Path,
+) -> Result<(Snapshot, delta::Replay, bool), fastfind_core::Error> {
     let native = native_dir(dir);
     let mut snap = snapshot::load(&native.join("snapshot.bin"))?;
     let log = match delta::replay(&native.join("delta.bin")) {
@@ -365,10 +378,11 @@ fn load_snapshot(dir: &Path) -> Result<(Snapshot, delta::Replay), fastfind_core:
             delta::Replay::default()
         }
     };
+    let mut rebuilt = false;
     if !log.is_empty() {
-        fastfind_core::live::apply_changes(&mut snap, &log.changes);
+        rebuilt = fastfind_core::live::apply_changes(&mut snap, &log.changes).rebuilt;
     }
-    Ok((snap, log))
+    Ok((snap, log, rebuilt))
 }
 
 /// Open the change log for appending, or say why not.
@@ -516,6 +530,10 @@ struct Resumed {
     visited_dirs: usize,
     took: Duration,
     rebuilt: bool,
+    /// The log replay rebuilt the layout, so the baseline on disk no longer
+    /// describes what this process holds and the log's records are expensive to
+    /// replay again. `serve` publishes the baseline once when this is set.
+    replay_rebuilt: bool,
     /// Where the time went, in the order it was spent. Measured always — four
     /// `Instant` reads against a 15-second operation — and printed only when
     /// asked for, because the summary line is what people read.
@@ -608,14 +626,15 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
             visited_dirs: 0,
             took: started.elapsed(),
             rebuilt,
+            replay_rebuilt: false,
             phases: [("load", Duration::ZERO); 4],
         })
     };
 
     let t = Instant::now();
-    let (snap, replayed) = match load_snapshot(&dir) {
-        Ok((s, r)) if s.describes(root_bytes.as_bytes()) => (s, r),
-        Ok((s, _)) => {
+    let (snap, replayed, replay_rebuilt) = match load_snapshot_stats(&dir) {
+        Ok((s, r, rebuilt)) if s.describes(root_bytes.as_bytes()) => (s, r, rebuilt),
+        Ok((s, _, _)) => {
             // Which of the two it was matters: a snapshot that will not load is a
             // different problem from one that loads and belongs to another root.
             eprintln!(
@@ -779,6 +798,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
         visited_dirs,
         took: started.elapsed(),
         rebuilt: false,
+        replay_rebuilt,
         phases: [
             ("load", load),
             ("walk", walk),
@@ -1382,6 +1402,10 @@ fn cmd_serve(argv: &[String]) -> i32 {
             save_min_changes,
             &db,
             content_interval,
+            // A replay that rebuilt the layout has already paid the 2.09 s; the
+            // record that caused it is still in the log, so publish the result
+            // before the next reader pays it again.
+            resumed.replay_rebuilt,
         ) {
             writers.push(w);
         }
@@ -1469,6 +1493,7 @@ fn spawn_writer(
     min_changes: usize,
     db: &Path,
     content_interval: u64,
+    publish_first: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
@@ -1481,6 +1506,10 @@ fn spawn_writer(
         std::thread::spawn(move || {
             let mut last_save = Instant::now();
             let mut log_broken = false;
+            // Set by a batch that rebuilt the layout, or by a replay that did:
+            // cleared by the save that publishes it. See the comment where the
+            // batch case is set.
+            let mut publish_now = publish_first;
             // The content index is kept current by handing the changed text
             // files to a `content` child, not by indexing them here: the daemon
             // holds the content index read-only on purpose (that is what lets
@@ -1506,7 +1535,25 @@ fn spawn_writer(
                     content.note(&paths);
                     let changes = reconcile_batch(&live, &root, &paths);
                     if !changes.is_empty() {
-                        live.apply(&changes);
+                        let stats = live.apply(&changes);
+                        // A batch that forced a rebuild is the one case where
+                        // the log is worse than useless. The layout changed (a
+                        // directory moved, or the delta outgrew the table), so
+                        // every reader that replays this record pays the same
+                        // rebuild again — 2.09 s at 3.07M nodes, measured, for
+                        // each start. The writer has already paid it. Publishing
+                        // the baseline here is what makes it a one-time cost.
+                        //
+                        // The gate below is about *ordinary* changes, which the
+                        // log carries at a few hundred bytes each; it is not the
+                        // right question for a batch that already rewrote the
+                        // layout in memory. Without this, the baseline on disk
+                        // stays stale until 60,000 changes accumulate, and every
+                        // cold start in between re-pays a rebuild nobody needed
+                        // it to.
+                        if stats.rebuilt {
+                            publish_now = true;
+                        }
                         // After `apply`, not before: a record that reached the
                         // log but not the table would be replayed by the next
                         // start, so the order only decides whether a crash
@@ -1532,7 +1579,10 @@ fn spawn_writer(
                 let over = log.changes() >= DELTA_MAX_CHANGES
                     || log.bytes() >= DELTA_MAX_BYTES
                     || (min_changes > 0 && log.changes() >= min_changes);
-                if over && last_save.elapsed() >= Duration::from_secs(save_every.max(1)) {
+                // `publish_now` ignores the interval on purpose: it is not about
+                // volume, it is about a layout the log cannot represent.
+                if publish_now || (over && last_save.elapsed() >= Duration::from_secs(save_every.max(1)))
+                {
                     match live.save(&snap_path) {
                         // Only after the baseline is renamed into place: the
                         // log is what covers the window between the two, and
@@ -1541,6 +1591,7 @@ fn spawn_writer(
                             if let Err(e) = log.clear() {
                                 eprintln!("cannot truncate the change log: {e}");
                             }
+                            publish_now = false;
                         }
                         Err(e) => eprintln!("save failed: {e}"),
                     }
@@ -3156,6 +3207,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
             visited_dirs: 0,
             took: Duration::ZERO,
             rebuilt,
+            replay_rebuilt: false,
             phases: [("load", Duration::ZERO); 4],
         }
     } else {

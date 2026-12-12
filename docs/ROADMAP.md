@@ -683,3 +683,18 @@ note: rebuilt the index layout to cover a directory target (2.09s, 3,066,349 nod
 说出来不只是 UX：没有这句话，测试分不清「走了快路」和「走了慢路」—— 现在两个方向都有断言，`a_file_only_the_log_knows_about_is_indexable_from_a_work_list` 断言这句话**不在**输出里，`a_directory_target_still_covers_what_only_the_log_knows` 断言它在。把条件临时改回旧写法，第一个测试立刻失败（验过）。
 
 顺带纠正一句注释：那里原来写「Rebuilding restores the invariant for 110 ms at 3M nodes」—— 110 ms 是在 `NameIndex::build` 还要建 bigram arena 之前量的，真实代价是 2.09 s。**注释过期和代码过期一样贵，而注释过期更难发现，因为没有任何东西会因为它是错的而失败。**
+
+**P1 —— 一次重建不该让每个读者都付一遍。** 原计划是「重放时别整份压缩」，量过之后改了：真实日志里触发 `structure_dirty` 的**不是**乱序，是一个目录换了父节点（`upsert` 里 `parent != p && is_dir`）。那是语义上必须重建的 —— 一个目录移动，它下面所有子树的 `dir_end` 都失效了，而「子树是连续区间」这件事没法局部修，只能重新编号。所以 2.09 s 该付。
+
+不该的是**谁来付**。写者付过一次之后，那条记录还留在 `delta.bin` 里，于是此后每一个启动的进程都要再付一次同样的 2.09 s。这台机器上 24,839 条记录、基线是十二小时前的，所以每次冷启动都是 2.3 s 而不是 0.17 s。
+
+改法两处，同一个原则 —— **重建一发生，立刻把基线发布出去**：
+
+- 批次路径：`live.apply` 返回的 `stats.rebuilt` 一旦为真，就绕过保存闸门立刻 `save` + `log.clear()`。闸门（间隔 + 变更数）是为「普通变更」设的，它们一条几百字节，日志扛得住；一次重建不是普通变更，日志已经无法表示那个状态了。
+- 启动路径：重放如果也重建了，同样发布一次。这需要把 `apply_changes` 的 `rebuilt` 从 `load_snapshot` 里带出来（新增 `load_snapshot_stats`，原来的 `load_snapshot` 变成丢掉的包装，九个调用点一个没动），再放进 `Resumed.replay_rebuilt` —— 不能复用 `Resumed.rebuilt`，那个字段的意思是「做了一次全新扫描」，复用会让每次 `index` 之后的第一个 `serve` 白写 296 MB。
+
+测试 `a_layout_change_is_published_even_with_the_save_gate_shut` 把闸门整个关上（`--save-interval 3600 --save-min-changes 1000000`），删掉 6 个文件让墓碑超过表长四分之一，然后只认一件事：`snapshot.bin` 的 mtime 变了。把 `publish_now` 从条件里拿掉，测试立刻失败（验过）。
+
+触发点用墓碑比例而不是移动目录，是因为后者**取决于操作系统投递哪个事件**：FSEvents 有时只报旧路径，于是守护进程看到的是「删了一个目录」而不是「一个目录换了父亲」—— 这个测试单跑能过、和另外六个测试并行跑必挂。三条分支设的是同一个 `rebuilt` 标志，测试只需要那个标志。
+
+> 这一轮第二次被同一件事骗：`cp` 恢复源码之后 `cargo` 没重编，A/B 两边跑的是同一个二进制；后来测试「并行必挂、单跑必过」也是同一个原因 —— 测试用的 `target/debug/.../fastfind` 是旧的。两次都花了半小时。**改完源码先 `touch` 再 `cargo build`，并且用 `strings` 或 mtime 确认二进制里有什么。**
