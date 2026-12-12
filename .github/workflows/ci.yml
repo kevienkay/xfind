@@ -192,6 +192,24 @@ jobs:
       - name: Test
         run: cargo test --workspace --exclude fastfind-ui --all-targets --no-fail-fast
 
+      # The watcher tests are the only ones whose verdict depends on the OS
+      # delivering an event inside a deadline, and they fail about one run in
+      # three on Windows — never twice in a row, which is why it read as noise.
+      # One push that happened to pass was enough to call the previous fix done.
+      # A whole iteration of this binary costs a couple of seconds, so it is
+      # cheaper to shake the flake out here than to read it off a user's screen
+      # later. `--test-threads=1` because these two tests each start a daemon
+      # and a child process, and the point of the repeat is the same code path
+      # in the same order, not another race.
+      - name: Watcher tests, five times
+        shell: bash
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "::group::run $i"
+            cargo test -p fastfind --test content_while_serving -- --test-threads=1 || exit 1
+            echo "::endgroup::"
+          done
+
       - name: Build release
         run: cargo build --release --workspace --exclude fastfind-ui
 

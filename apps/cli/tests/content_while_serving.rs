@@ -243,6 +243,28 @@ fn a_daemon_keeps_the_content_index_current_on_its_own() {
     )
     .unwrap();
 
+    // The name first, and separately. Both failures look the same from the
+    // outside — "no hit, ever" — but they are different bugs in different
+    // processes: a daemon that never learned the file exists has a watcher
+    // problem, and a daemon that knows the name but not the words has a content
+    // problem. A single 25-second wait for the end result cannot tell them
+    // apart, and the Windows failure that prompted this did exactly that.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let out = s.run(&["search", "airship", "--json"]);
+        if String::from_utf8_lossy(&out.stdout).contains("airship.txt") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let named = s.run(&["search", "airship", "--json"]);
+    assert!(
+        String::from_utf8_lossy(&named.stdout).contains("airship.txt"),
+        "the daemon never learned the file exists, so nothing can be indexed:\n{}\n{}",
+        String::from_utf8_lossy(&named.stdout),
+        s.daemon_said()
+    );
+
     // Nothing else touches `content`: the only writer is the one the daemon
     // started. The name does not contain the word, so a hit can only be a
     // content hit.
