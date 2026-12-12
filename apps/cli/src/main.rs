@@ -103,7 +103,10 @@ fn restore_sigpipe() {}
 // as 10 after the code had moved to 300. A number that appears twice is a number
 // that will disagree with itself, so the help is formatted from these.
 const DEFAULT_LIMIT: usize = 20;
-const DEFAULT_CONTENT_LIMIT: usize = 50_000;
+// No `DEFAULT_CONTENT_LIMIT`: `content` has no default bound any more. "Index
+// this subtree" means the subtree; the only thing that needs asking about is a
+// pass over the whole index, and that question is asked with the number of
+// files and the bytes it would read — which a constant cannot say.
 const DEFAULT_MAX_BYTES: u64 = 20 << 20;
 const DEFAULT_MAX_TEXT: u64 = 2 << 20;
 const DEFAULT_SAVE_INTERVAL: u64 = 300;
@@ -141,8 +144,9 @@ OPTIONS
                     path:src  modified:<7d  type:image  is:dir|file|hidden
   --max-bytes <n>   content: skip files larger than this (default {max_bytes}MB)
   --max-text <n>    content: keep at most this much text per file (default {max_text}MB)
-  --limit <n>       content: stop after n text files (default {content_limit}; a whole
-                    disk needs an explicit larger value — see the output)
+  --limit <n>       content: stop after n text files (default: no limit; a
+                    pass over the whole index asks first, see --yes)
+  --yes             content: don't ask before a whole-index pass
   --snippets        include a text snippet per content hit
   --no-daemon       ignore a running daemon and load the snapshot here
   --stat            fill size/mtime by stat-ing the result files
@@ -175,7 +179,6 @@ QUERY SYNTAX
   a b                     AND      a | b   OR      !a  -a   NOT      (a|b) c",
         env!("CARGO_PKG_VERSION"),
         limit = DEFAULT_LIMIT,
-        content_limit = DEFAULT_CONTENT_LIMIT,
         max_bytes = DEFAULT_MAX_BYTES >> 20,
         max_text = DEFAULT_MAX_TEXT >> 20,
         save_interval = DEFAULT_SAVE_INTERVAL,
@@ -1490,8 +1493,24 @@ fn spawn_writer(
 /// text extensions) so the two numbers add up: `considered + this` is the size
 /// of the corpus the user asked about. It reads no file and builds no path.
 fn count_unreached_text(snap: &Snapshot, from: u32, hi: u32) -> usize {
+    survey_text(snap, from, hi).0
+}
+
+/// How much a pass over `from..hi` would read: text files, and their bytes.
+///
+/// Deliberately shares the pass's rules (deleted nodes, noise directories, text
+/// extensions) so the numbers a confirmation quotes are the numbers the pass
+/// would act on — a survey that counted `.git` would ask about a corpus three
+/// times the size of the one it then reads. Sizes come from the snapshot, so
+/// this reads no file; at 3M nodes it costs a few milliseconds.
+///
+/// Bytes are a floor, not a promise: a file whose size the index does not know
+/// contributes nothing, the same way it contributes nothing to the pass's own
+/// total.
+fn survey_text(snap: &Snapshot, from: u32, hi: u32) -> (usize, u64) {
     let mut n = from;
     let mut count = 0;
+    let mut bytes = 0u64;
     while n < hi {
         let i = n as usize;
         if snap.table.is_deleted(n) {
@@ -1511,10 +1530,14 @@ fn count_unreached_text(snap: &Snapshot, from: u32, hi: u32) -> usize {
             name,
         ))) {
             count += 1;
+            let size = snap.table.size[i];
+            if size != SIZE_UNKNOWN {
+                bytes += size;
+            }
         }
         n += 1;
     }
-    count
+    (count, bytes)
 }
 
 fn cmd_content(argv: &[String]) -> i32 {
@@ -1569,15 +1592,24 @@ fn cmd_content(argv: &[String]) -> i32 {
         }
     }
 
-    // 50,000 covers a `~/Documents`-sized subtree (35,156 text files here, 205 MB
-    // read, ~100 MB of index) in seconds. It does not cover a whole disk: that is
-    // ~8 GB of text by the same estimate, so `content /` still needs an explicit
-    // `--limit`. The default used to be 2,000, which quietly covered 5.7% of one
-    // Documents folder and said "2,000 docs total" as if that were the corpus.
-    let limit: usize = args
-        .flag("limit")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_CONTENT_LIMIT);
+    // No default bound. `--limit` used to default to 2,000 and then 50,000, and
+    // both were the tool deciding how much of the user's subtree they meant: a
+    // pass that stopped at 50,000 said "50,000 covered" about a corpus it had
+    // not finished. The subtree is now the bound, and the one target that is
+    // not a subtree — the whole index — is asked about below, with the numbers.
+    let limit: Option<usize> = match args.flag("limit") {
+        None => None,
+        Some(s) => match s.parse::<usize>() {
+            // `--limit 0` is "no limit", the conventional reading and the only
+            // useful one: nobody asks for a pass that indexes zero files.
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => {
+                eprintln!("content: --limit wants a number, not {s:?}");
+                return 2;
+            }
+        },
+    };
     let mut cfg = ExtractConfig::default();
     if let Some(v) = args.flag("max-bytes").and_then(|s| s.parse().ok()) {
         cfg.max_file_bytes = v;
@@ -1585,15 +1617,6 @@ fn cmd_content(argv: &[String]) -> i32 {
     if let Some(v) = args.flag("max-text").and_then(|s| s.parse().ok()) {
         cfg.max_text_bytes = v;
     }
-
-    let mut engine = match ContentEngine::open(content_dir(&dir), snap.volume_id, 64 << 20) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("content: cannot open index: {e}");
-            return 1;
-        }
-    };
-    engine.set_extract_config(cfg);
 
     // Restrict to the requested subtree when one is given. A subtree is a
     // contiguous range after DFS layout, so this is a slice, not a filter.
@@ -1623,12 +1646,64 @@ fn cmd_content(argv: &[String]) -> i32 {
         None => (0, snap.table.len() as u32),
     };
 
+    // The one target that is not a subtree: the whole index. With no default
+    // limit, that pass reads every text file there is, and how many that is is
+    // not something a user can guess — `content /` on this machine is over a
+    // million files. So the number is measured first (a few milliseconds, no
+    // file is opened) and the question is asked with it in hand.
+    //
+    // Only when there is no `--limit`: a limit is already an answer about how
+    // much the user wants, and asking again would be asking them to confirm what
+    // they just typed.
+    let covers_the_index = lo == 0 && hi == snap.table.len() as u32;
+    if limit.is_none() && covers_the_index && !args.has("yes") {
+        let (files, bytes) = survey_text(&snap, lo, hi);
+        let target = snap
+            .root_path()
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .unwrap_or_else(|| "the index".into());
+        eprintln!(
+            "content: {target} is the whole index — {} text files, {} to read",
+            num(files as u64),
+            human_bytes(bytes)
+        );
+        // A pipe is not somebody at a keyboard: reading a line from it would
+        // swallow the caller's input and answer "no" on their behalf. State the
+        // requirement instead of asking.
+        if !std::io::stdin().is_terminal() {
+            eprintln!("  a pass with no limit needs an explicit yes: add --yes");
+            eprintln!("  or bound it: --limit {}", num(files as u64));
+            return 2;
+        }
+        eprint!("  proceed? [y/N] ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut answer);
+        let answer = answer.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            eprintln!("nothing indexed");
+            return 2;
+        }
+    }
+
+    let mut engine = match ContentEngine::open(content_dir(&dir), snap.volume_id, 64 << 20) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("content: cannot open index: {e}");
+            return 1;
+        }
+    };
+    engine.set_extract_config(cfg);
+
     let started = Instant::now();
     let (mut indexed, mut unchanged, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
     // Count *text candidates*, not every file visited: with `--limit 2000` a
     // user means "2000 documents", not "2000 entries, most of them in .git".
     let mut considered = 0usize;
     let mut bytes_indexed = 0u64;
+    // `--limit` did the stopping, and which limit it was — not a bool, because
+    // the message has to quote the number and only the stop itself knows it.
+    let mut stopped_at: Option<usize> = None;
     let mut node = lo;
     while node < hi {
         let i = node as usize;
@@ -1655,7 +1730,8 @@ fn cmd_content(argv: &[String]) -> i32 {
             node += 1;
             continue;
         }
-        if considered >= limit {
+        if limit.is_some_and(|limit| considered >= limit) {
+            stopped_at = limit;
             break;
         }
         considered += 1;
@@ -1691,7 +1767,7 @@ fn cmd_content(argv: &[String]) -> i32 {
     // their notes gets `No matches.` from files that were never read. Counting
     // the tail is cheap — no paths, no IO, just the extension of each remaining
     // name — so the number that was silently dropped can be stated.
-    let unreached = if considered >= limit {
+    let unreached = if stopped_at.is_some() {
         count_unreached_text(&snap, node, hi)
     } else {
         0
@@ -1747,13 +1823,11 @@ fn cmd_content(argv: &[String]) -> i32 {
         num((considered + unreached) as u64),
         num(considered as u64),
         num(unreached as u64),
-        if unreached > 0 {
-            format!("  (stopped at --limit {})", num(limit as u64))
-        } else {
-            String::new()
-        }
+        stopped_at
+            .map(|limit| format!("  (stopped at --limit {})", num(limit as u64)))
+            .unwrap_or_default()
     );
-    if unreached > 0 {
+    if stopped_at.is_some() {
         println!(
             "  re-run with --limit {} or larger to cover the rest",
             num((considered + unreached) as u64)
@@ -3733,7 +3807,9 @@ mod tests {
         let text = usage_text();
         let expected = [
             format!("max results (default {DEFAULT_LIMIT})"),
-            format!("(default {DEFAULT_CONTENT_LIMIT};"),
+            // Content has no default bound, and the help has to say so rather
+            // than leave the old number behind.
+            "content: stop after n text files (default: no limit".to_string(),
             format!("(default {}MB)", DEFAULT_MAX_BYTES >> 20),
             format!("(default {}MB)", DEFAULT_MAX_TEXT >> 20),
             format!("snapshot rewrites (default {DEFAULT_SAVE_INTERVAL})"),

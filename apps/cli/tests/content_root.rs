@@ -37,6 +37,11 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> (String, String) {
+        let (_, out, err) = self.run_code(args);
+        (out, err)
+    }
+
+    fn run_code(&self, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(BIN)
             .args(args)
             .arg("--db")
@@ -44,6 +49,7 @@ impl Sandbox {
             .output()
             .expect("cannot run fastfind");
         (
+            out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
@@ -130,10 +136,68 @@ fn a_good_index_still_indexes_content() {
     let s = Sandbox::new("good");
     s.index();
 
-    let (out, err) = s.run(&["content", s.root().to_str().unwrap()]);
+    // `--yes` because the target *is* the whole index, which is the one case
+    // that asks first — see the test below.
+    let (out, err) = s.run(&["content", s.root().to_str().unwrap(), "--yes"]);
 
     assert!(
         out.contains("1 docs total"),
         "the happy path stopped working:\n{out}\n{err}"
+    );
+}
+
+/// A pass with no limit over the whole index is the one request that can read
+/// everything there is, so it asks — and measures first, because "how much is
+/// that" is not a number a user can guess.
+///
+/// `Command::output()` hands the child a null stdin, which is also what a
+/// script and a CI job hand it: the requirement has to be *stated* rather than
+/// prompted into the void, and it has to fail rather than block.
+#[test]
+fn a_whole_index_pass_asks_before_reading_everything() {
+    let s = Sandbox::new("whole-index");
+    s.index();
+
+    let (code, out, err) = s.run_code(&["content", s.root().to_str().unwrap()]);
+    assert_eq!(code, 2, "it did not refuse:\n{out}\n{err}");
+    assert!(
+        err.contains("is the whole index"),
+        "the target was not named:\n{err}"
+    );
+    assert!(
+        err.contains("1 text files"),
+        "the survey is missing the count:\n{err}"
+    );
+    assert!(
+        err.contains("--yes"),
+        "it does not say how to proceed:\n{err}"
+    );
+    assert!(out.is_empty(), "it indexed something anyway:\n{out}");
+
+    // The same command, with the answer given.
+    let (code, out, err) = s.run_code(&["content", s.root().to_str().unwrap(), "--yes"]);
+    assert_eq!(code, 0, "--yes was not honoured:\n{out}\n{err}");
+    assert!(out.contains("1 docs total"), "{out}\n{err}");
+}
+
+/// A subtree is not the whole index, and is exactly what the user named: no
+/// question, no default cap, everything under it.
+#[test]
+fn a_subtree_pass_neither_asks_nor_stops_early() {
+    let s = Sandbox::new("subtree");
+    s.index();
+    for n in 0..3 {
+        fs::write(s.root().join("a").join(format!("note{n}.md")), b"text").unwrap();
+    }
+    s.index();
+
+    let (code, out, err) = s.run_code(&["content", s.root().join("a").to_str().unwrap()]);
+    assert_eq!(
+        code, 0,
+        "a subtree pass should not need --yes:\n{out}\n{err}"
+    );
+    assert!(
+        out.contains("4 text files · 4 covered · 0 not indexed"),
+        "the pass stopped short or covered the wrong range:\n{out}\n{err}"
     );
 }
