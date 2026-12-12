@@ -2008,6 +2008,17 @@ fn cmd_content(argv: &[String]) -> i32 {
             // leave: running the collection pass over an empty list would make
             // every quiet minute rewrite the content index's metadata.
             eprintln!("content: nothing in {list} is still in the index ({skipped} gone)");
+            // What was skipped, and against what. Without this the message says
+            // "gone" about a file that is right there, and there is no way to
+            // tell a stale work list from a path the index spells differently —
+            // which is the difference between waiting for the next pass and
+            // having found a bug.
+            for p in paths.iter().take(3) {
+                eprintln!("  not in the index: {}", String::from_utf8_lossy(p));
+            }
+            if let Some(root) = snap.root_path() {
+                eprintln!("  the index root is: {}", String::from_utf8_lossy(root));
+            }
             return 0;
         }
         wanted = found;
