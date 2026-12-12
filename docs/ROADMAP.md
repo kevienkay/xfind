@@ -11,7 +11,7 @@
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。275 项测试绿，三平台 CI 全绿。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。276 项测试绿，三平台 CI 全绿。
 
 **稳态写入不再和索引大小成正比（D2，第 6 轮）。** 每个应用过的批次现在追加进 `native-index/delta.bin`，启动 = 基线 `snapshot.bin` + 重放日志；基线只在日志超过 60,000 条或 4 MB 时重写一次。实测：**1,000 个新文件写 64 KB，`snapshot.bin` 的 mtime 一动没动**；把日志灌满到 60,000 条（4 MB），`search --no-daemon` 从 169 ms 变成 185 ms（解码 1.9 ms + 应用 12.8 ms）。`kill -9` 之后 `verify` 通过、文件仍在——记录是按 FRN 的绝对 upsert/remove，重放两遍和一遍一样。
 
@@ -550,3 +550,16 @@ fastfind doctor   →   login    on · loaded by launchd · running (pid N)
 2. **帮助文本由常量生成。** `--limit` 曾经在帮助里出现两次，一行说 2,000 一行说 50,000；`--save-interval` 说 10 而代码是 300。根因是同一个数字写了两遍。现在七个默认值各有一个 `const`，帮助由 `format!` 生成，并且有一个测试断言帮助里的每个默认值都等于解析器读的那个常量。
 
 **没有做的一件事：** 上一轮提的 `P0 → P1` 之后，`doctor` 的 `tmp` 行仍然会把测试留下的 socket 数出来。这一轮之后 `cargo test` 净增 0（测试的 `Drop` 会删，守护进程被 `SIGTERM` 时自己删），但被 `SIGKILL` 的仍然会留——那需要守护进程在启动时清理「自己数据库标签下的、没人应答的」残留，代价是多一次 `probe`。留到下一轮。
+
+### 第 6 轮补记：Windows 上的「只追加」
+
+推送之后 Windows 挂了，挂在 `content_while_serving` 的 `daemon did not come up`。根因在 `DeltaLog::open`：`.append(true)` 在 POSIX 只是一句「写往哪去」，在 Windows 会**整个替换访问掩码**为 `FILE_GENERIC_WRITE & !FILE_WRITE_DATA` —— 能追加，不能 `SetEndOfFile`。而日志的三条重置路径（新文件、撕裂的尾巴、基线重写后的 `clear()`）全都要 `set_len`。于是守护进程在 Windows 上开不了日志，`resume_index` 返回 `None`，`cmd_serve` 在 bind 之前 `return 1`，一句话都没说。
+
+改法不是加 `.write(true)`：std 的 `get_access_mode` 里 `(true, _, true, None)` 这条臂忽略 `write`，加了等于没加。要真的把 `append` 去掉，打开成可写，然后自己 `seek(SeekFrom::End(0))` —— 卷锁已经保证每个卷只有一个写者，`O_APPEND` 的原子性在这里没有承担任何东西。
+
+两件顺带的事：
+
+- 失败时没有任何线索，是因为测试把子进程的输出丢进了 `Stdio::null()`。`content_while_serving` 和 `durable_changes` 现在把 `daemon.out` / `daemon.err` 留在沙箱里，并放进 panic 信息。
+- 单测本来就能抓到这件事（`an_empty_file_is_a_header_only_log` 走的就是重置路径），但 CI 里 `cargo test --workspace` 先跑 `apps/cli` 的二进制，失败即停，`fastfind-core` 的测试根本没轮到。修好之后 Windows 上 0.58 s 通过（之前是 20 s 超时）。
+
+新增一条回归测试 `a_reopened_log_appends_after_what_is_there`：位置成为追加点之后，重开时忘了 seek 会把刚读到的记录覆盖掉。
