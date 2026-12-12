@@ -1,5 +1,6 @@
 //! End-to-end behaviour of the search core: build → query → persist → reload.
 
+use fastfind_core::eval::search_page;
 use fastfind_core::model::{now_unix, ATTR_DIRECTORY, SIZE_UNKNOWN, TIME_UNKNOWN};
 use fastfind_core::{search, snapshot, IndexBuilder, Query, Snapshot};
 
@@ -699,6 +700,53 @@ fn an_undated_file_fails_both_directions_of_a_time_filter() {
     assert_eq!(names(&snap, "modified:>7d"), vec!["/dated.txt".to_string()]);
     // Only the root is recent; the 90-day-old file and the undated one are not.
     assert_eq!(names(&snap, "modified:<7d"), vec!["/".to_string()]);
+}
+
+#[test]
+fn a_one_byte_query_counts_every_match_and_ranks_nothing() {
+    // Two million of three million names contain an "a". Ranking that set is
+    // 43 ms spent producing an order nobody can predict, so the answer is the
+    // count and a first page in index order — and the count has to be the real
+    // one, or the number on screen is another guess.
+    let snap = tree();
+    let all = brute_force(&snap, "a");
+
+    let q = Query::parse("a", now_unix());
+    let (hits, stats) = search(&snap, &q, 2);
+    assert!(stats.unranked, "a one-byte query should not be ranked");
+    assert_eq!(
+        stats.candidates,
+        all.len(),
+        "the count must be every match, not the page"
+    );
+    assert_eq!(hits.len(), 2.min(all.len()));
+
+    // Paging stays coherent: the deeper page starts with the shallower one.
+    let (deeper, _) = search(&snap, &q, 5);
+    let shallow: Vec<u32> = hits.iter().map(|h| h.node).collect();
+    assert_eq!(
+        deeper
+            .iter()
+            .take(shallow.len())
+            .map(|h| h.node)
+            .collect::<Vec<u32>>(),
+        shallow
+    );
+    let (second, _) = search_page(&snap, &q, 2, 2);
+    assert_eq!(
+        second.iter().map(|h| h.node).collect::<Vec<u32>>(),
+        deeper
+            .iter()
+            .skip(2)
+            .take(2)
+            .map(|h| h.node)
+            .collect::<Vec<u32>>(),
+        "offset must be a slice of the same order"
+    );
+
+    // Two characters still have a selective answer, and are still ranked.
+    let (_, two) = search(&snap, &Query::parse("ab", now_unix()), 2);
+    assert!(!two.unranked, "two characters are ranked");
 }
 
 #[test]

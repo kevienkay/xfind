@@ -425,6 +425,14 @@ struct FastFind {
     /// then clears it, so user scrolling is not fought every frame.
     scroll_to: Option<usize>,
     nodes: usize,
+    /// How many rows the query actually matched, when the engine counted them
+    /// instead of ranking them. Zero for a ranked query, where the count is not
+    /// known without scoring everything — that is why the status bar says
+    /// "200+ shown" instead.
+    matches: usize,
+    /// The page is in index order, not ranked: a one-byte query. See
+    /// `fastfind_core::eval::one_byte_name_query`.
+    unranked: bool,
     took_ms: f64,
     mode: SearchMode,
     /// Set once, at startup, and never cleared: the hotkey did not register,
@@ -488,6 +496,8 @@ impl FastFind {
             selected: 0,
             scroll_to: None,
             nodes: 0,
+            matches: 0,
+            unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
             startup: startup_notice.or(notice),
@@ -589,6 +599,8 @@ impl FastFind {
                 self.query_notice = None;
                 if let Some(resp) = reply.response {
                     self.took_ms = resp.took_ms;
+                    self.matches = resp.candidates;
+                    self.unranked = resp.unranked;
                     // A short first page means the whole answer fit, and no
                     // amount of scrolling will find more.
                     self.exhausted = resp.results.len() < PAGE;
@@ -882,15 +894,7 @@ impl Render for FastFind {
                         .flex_row()
                         .flex_shrink_0()
                         .gap_3()
-                        .child(format!(
-                            "{}{} shown · {} indexed",
-                            num(count as u64),
-                            // A "+" is the only honest way to say "there is
-                            // more, we have not counted it". Without it,
-                            // "200 shown" reads as "200 matched".
-                            if more { "+" } else { "" },
-                            num(nodes as u64)
-                        ))
+                        .child(status_text(count, more, nodes, self.matches, self.unranked))
                         .child(format!("{:.1} ms", took))
                         .child(mode_label(mode)),
                 )
@@ -995,6 +999,29 @@ fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
                     _ => String::new(),
                 }),
         )
+}
+
+/// The left half of the status bar.
+///
+/// Two different claims, and the difference is the point. A ranked query has
+/// only shown a *page* — "200+ shown" says so, and the "+" is the honest part.
+/// A one-byte query ranks nothing and counts everything, so the count is the
+/// answer and the page is where to start reading.
+fn status_text(count: usize, more: bool, nodes: usize, matches: usize, unranked: bool) -> String {
+    if unranked {
+        format!(
+            "{} of {} matches · unranked",
+            num(count as u64),
+            num(matches as u64)
+        )
+    } else {
+        format!(
+            "{}{} shown · {} indexed",
+            num(count as u64),
+            if more { "+" } else { "" },
+            num(nodes as u64)
+        )
+    }
 }
 
 fn mode_label(mode: SearchMode) -> &'static str {
@@ -1457,6 +1484,8 @@ mod scroll_pages {
             selected: 0,
             scroll_to: None,
             nodes: 0,
+            matches: 0,
+            unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
             startup: None,
@@ -1558,6 +1587,26 @@ mod mode_toggle {
         assert_eq!(
             empty_state(false, true, Some("no content index")),
             "Starting the index — this takes a few seconds on a full disk."
+        );
+    }
+
+    #[test]
+    fn the_status_bar_tells_a_page_apart_from_a_count() {
+        // A ranked query has not counted anything, so it must not imply it has.
+        assert_eq!(
+            status_text(200, true, 3_070_499, 0, false),
+            "200+ shown · 3,070,499 indexed"
+        );
+        // The last page: nothing more to ask for, so no "+".
+        assert_eq!(
+            status_text(37, false, 3_070_499, 0, false),
+            "37 shown · 3,070,499 indexed"
+        );
+        // A one-byte query: the count is the answer, and the page is a slice of
+        // it. "20 of 2,018,167" cannot be misread as "20 matched".
+        assert_eq!(
+            status_text(20, true, 3_070_499, 2_018_167, true),
+            "20 of 2,018,167 matches · unranked"
         );
     }
 

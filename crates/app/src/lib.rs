@@ -269,6 +269,14 @@ pub struct SearchResponse {
     pub mode: SearchMode,
     /// Candidates the engines considered before ranking (native only).
     pub candidates: usize,
+    /// `true` when the native side did not rank at all: `results` is the first
+    /// page in index order and `candidates` is the exact number of matches.
+    ///
+    /// Only a one-byte name query takes this path, and it is the one case where
+    /// the count is the answer — see `fastfind_core::eval`. `serde(default)`
+    /// because a daemon started before this field existed must still answer.
+    #[serde(default)]
+    pub unranked: bool,
     pub took_ms: f64,
     /// Non-fatal degradations, e.g. "fulltext requested without a content
     /// index". The UI should show these; they explain an empty result list.
@@ -346,9 +354,9 @@ impl Engine {
         let native = if req.mode != SearchMode::FullText {
             let q = self.native_query(req);
             let (hits, stats) = search_page(snap, &q, keep, 0);
-            (hits, stats.candidates)
+            (hits, stats.candidates, stats.unranked)
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), 0, false)
         };
 
         // Filters are applied to the native query (so they narrow the
@@ -398,6 +406,10 @@ impl Engine {
             results: page,
             mode: req.mode,
             candidates: native.1,
+            // Only when the page actually came from that engine: a fused or
+            // content-only answer is ordered by something else, so calling it
+            // unranked would misdescribe what the rows are.
+            unranked: native.2 && req.mode == SearchMode::Filename,
             took_ms: started.elapsed().as_secs_f64() * 1000.0,
             warnings,
         }

@@ -559,8 +559,31 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     let delta_path = native_dir(&dir).join("delta.bin");
     let fresh_build = |rebuilt: bool, strategy: Strategy| -> Option<Resumed> {
         build_index(root, db, true, lock)?;
-        let snap = snapshot::load(&snap_path).ok()?;
-        let log = DeltaLog::open(&delta_path).ok()?;
+        // Each of these used to be `.ok()?`, and the three of them together
+        // turned "the index cannot be read back" into a process that exited 1
+        // with an empty screen. A Windows-only bug in `DeltaLog::open` hid
+        // behind exactly that for a whole round: `serve` returned before binding
+        // an endpoint, and the only evidence was a test timing out.
+        let snap = match snapshot::load(&snap_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "the index was just written to {} but will not load back ({e})",
+                    snap_path.display()
+                );
+                return None;
+            }
+        };
+        let log = match DeltaLog::open(&delta_path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!(
+                    "cannot open the change log at {} ({e})",
+                    delta_path.display()
+                );
+                return None;
+            }
+        };
         Some(Resumed {
             live: Arc::new(LiveIndex::new(snap)),
             delta: log,
@@ -1170,10 +1193,19 @@ fn render(resp: &SearchResponse, load_us: Option<u128>, args: &Args) {
         Some(us) => ms(std::time::Duration::from_micros(us as u64)),
         None => "daemon".to_string(),
     };
+    // `candidate(s)` is the honest word for a ranked query: the engine produced
+    // that many rows and ranked them. For the unranked path the number is the
+    // answer — every match — so saying "candidate" there would undersell it and
+    // "match(es)" is what the user asked for.
+    let counted = if resp.unranked {
+        format!("{} match(es) · unranked", num(resp.candidates as u64))
+    } else {
+        format!("{} candidate(s)", num(resp.candidates as u64))
+    };
     eprintln!(
-        "\n{} hit(s) · {} candidate(s) · mode {} · search {} · load {}",
+        "\n{} hit(s) · {} · mode {} · search {} · load {}",
         resp.results.len(),
-        num(resp.candidates as u64),
+        counted,
         resp.mode.as_str(),
         us((resp.took_ms * 1000.0) as u128),
         load

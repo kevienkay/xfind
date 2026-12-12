@@ -259,6 +259,10 @@ impl Ctx {
         let mut merged: Vec<SearchResult> = Vec::new();
         let mut nodes = 0usize;
         let mut candidates = 0usize;
+        // Every volume has to agree before the merged page can be called
+        // unranked: one volume that ranked its rows and one that did not is a
+        // merge, and the merge orders by native score.
+        let mut all_unranked = true;
         let mut warnings: Vec<String> = Vec::new();
 
         // Ask each volume for enough rows to fill the window *after* the merge.
@@ -280,6 +284,7 @@ impl Ctx {
                     .search_with(s, vol.content.as_ref(), &per_volume)
             });
             candidates += r.candidates;
+            all_unranked &= r.unranked;
             warnings.extend(r.warnings);
             merged.extend(r.results);
         }
@@ -318,6 +323,7 @@ impl Ctx {
             results,
             mode: sreq.mode,
             candidates,
+            unranked: all_unranked && !self.volumes.is_empty(),
             took_ms: started.elapsed().as_secs_f64() * 1000.0,
             warnings,
         };

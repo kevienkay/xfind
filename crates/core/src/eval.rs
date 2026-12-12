@@ -43,6 +43,11 @@ pub struct SearchStats {
     /// are mutually exclusive: a prefiltered query still walks the columns, but
     /// it does not evaluate the expression per node.
     pub prefiltered: bool,
+    /// `true` when the page is *not* ranked: it is the first `limit` matches in
+    /// index order, and `candidates` is the exact number of matches.
+    ///
+    /// Only the one-byte query takes this path — see `one_byte_name_query`.
+    pub unranked: bool,
 }
 
 /// Top `limit` hits.
@@ -66,6 +71,16 @@ pub fn search_page(
     let limit = limit.max(1);
     let keep = limit.saturating_add(offset);
     let mut stats = SearchStats::default();
+
+    // Before the seed, because the seed is the expensive half: for a one-byte
+    // needle `scan_names` builds a two-million-node candidate list that the
+    // ranked path then scores one node at a time. This path does not need the
+    // list at all — it counts matches and keeps the first page — so building it
+    // would be the whole cost with none of the benefit.
+    if let Some(needle) = one_byte_name_query(&q.expr) {
+        return index_order_page(snap, q, needle, limit, offset, stats);
+    }
+
     let (seed, kind, literal, proven) = match seed_candidates(snap, &q.expr) {
         Some(seed) => {
             stats.candidates = seed.nodes.len();
@@ -934,6 +949,96 @@ fn scan_names(snap: &Snapshot, needle: &[u8], out: &mut Vec<NodeId>) {
             out.extend_from_slice(snap.index.nodes_with_name(nid));
         }
     }
+}
+
+/// The whole query, when it is a single one-byte name substring.
+///
+/// This is the one shape with no selective answer. On the 3.1M-node index, 2.0M
+/// names contain an "a": there is no ranking of that set a user can predict,
+/// verify, or act on, and producing one costs ~43 ms of scoring on top of the
+/// ~19 ms name scan. So the answer is what a person can actually use — how many
+/// matched, and a first page — and `index_order_page` produces it in one pass.
+///
+/// `Suffix` is included because a one-byte suffix and a one-byte substring are
+/// the same test; `Path` is not, because `path:a` walks parents per candidate
+/// and is a different (and much smaller) question.
+fn one_byte_name_query(e: &Expr) -> Option<&[u8]> {
+    match e {
+        Expr::Term(Matcher::Name(Pattern::Substring(k) | Pattern::Suffix(k))) if k.len() == 1 => {
+            Some(k)
+        }
+        _ => None,
+    }
+}
+
+/// Count the matches and keep the first `limit + offset` in index order.
+///
+/// One pass, no scoring, no heap, no candidate list: the caller asked a question
+/// with two million true answers, and the useful answer is the count plus
+/// somewhere to start reading. Index order is DFS pre-order, which for a disk is
+/// roughly "by directory" — not meaningful, but stable, and stable is what makes
+/// paging coherent.
+fn index_order_page(
+    snap: &Snapshot,
+    q: &Query,
+    needle: &[u8],
+    limit: usize,
+    offset: usize,
+    mut stats: SearchStats,
+) -> (Vec<Hit>, SearchStats) {
+    let want = limit.saturating_add(offset);
+    let mut hits: Vec<Hit> = Vec::with_capacity(want.min(1024));
+    let mut matches = 0usize;
+
+    for &nid in snap.index.all_names() {
+        if !contains_fold(snap.names.get(nid), needle) {
+            continue;
+        }
+        for &node in snap.index.nodes_with_name(nid) {
+            if snap.table.is_deleted(node) {
+                continue;
+            }
+            matches += 1;
+            if hits.len() < want {
+                hits.push(Hit { node, score: 0 });
+            }
+        }
+    }
+
+    // Nodes inserted since the index was built have no postings, so the scan
+    // above cannot see them. `delta` is exactly those nodes, and `rebuild_index`
+    // is what clears it — which is what makes the two sets disjoint, and why
+    // nothing here can be counted twice.
+    if !snap.delta.is_empty() {
+        let mut ctx = Ctx {
+            snap,
+            now: q.now,
+            buf: Vec::with_capacity(256),
+            spans: Vec::with_capacity(32),
+        };
+        for &node in &snap.delta {
+            if snap.table.is_deleted(node) || !ctx.eval(&q.expr, node) {
+                continue;
+            }
+            matches += 1;
+            if hits.len() < want {
+                hits.push(Hit { node, score: 0 });
+            }
+        }
+    }
+
+    // `candidates` means "the set the engine produced", and here that is every
+    // match — this is the one path where the number is the answer rather than a
+    // side effect of ranking.
+    stats.candidates = matches;
+    stats.evaluated = matches;
+    stats.unranked = true;
+
+    if offset > 0 {
+        let skip = offset.min(hits.len());
+        hits.drain(..skip);
+    }
+    (hits, stats)
 }
 
 /// Order the candidate list, but only when something is going to binary-search

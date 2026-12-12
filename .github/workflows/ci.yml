@@ -183,8 +183,14 @@ jobs:
       # needs a Vulkan/X11 stack on Linux, neither of which a stock runner has.
       # The engine and the daemon — everything the tests actually cover — build
       # everywhere. The UI is verified locally; see docs/PHASE7.md.
+      #
+      # `--no-fail-fast`, because cargo stops at the first *binary* that fails
+      # and everything after it never runs. A Windows-only bug in the change log
+      # was caught by `fastfind-core`'s unit tests, which never ran: `apps/cli`
+      # sorts first, failed, and the run ended there. One failing binary should
+      # not hide the four that would have passed or the one that explains it.
       - name: Test
-        run: cargo test --workspace --exclude fastfind-ui --all-targets
+        run: cargo test --workspace --exclude fastfind-ui --all-targets --no-fail-fast
 
       - name: Build release
         run: cargo build --release --workspace --exclude fastfind-ui
