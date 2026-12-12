@@ -125,6 +125,21 @@ impl Sandbox {
                 said.push_str(&format!("\n--- {name} ---\n{text}"));
             }
         }
+        // The content pass runs as a child, so its own words are in neither of
+        // the files above. Both the work list it was given and its output are
+        // kept in the volume directory: without them a failure here reads as
+        // "the daemon did nothing", which is a guess, not an observation.
+        if let Ok(rd) = fs::read_dir(self.db()) {
+            for ent in rd.flatten() {
+                for name in ["content-pending.txt", "content-pass.log"] {
+                    let path = ent.path().join(name);
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    if !text.trim().is_empty() {
+                        said.push_str(&format!("\n--- {name} ---\n{text}"));
+                    }
+                }
+            }
+        }
         if said.is_empty() {
             said.push_str("(the daemon printed nothing)");
         }

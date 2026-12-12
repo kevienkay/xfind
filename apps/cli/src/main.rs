@@ -1678,6 +1678,14 @@ impl ContentFollower {
         self.pending.dedup();
         match spawn_content_pass(st, &self.pending) {
             Ok(child) => {
+                // One line, and only when there is something to do: the point of
+                // the interval is invisible otherwise, and "the content index
+                // keeps itself current" is a claim the log should be able to
+                // back up.
+                println!(
+                    "content: {} changed file(s) to check",
+                    num(self.pending.len() as u64)
+                );
                 st.child = Some(child);
                 st.in_flight = std::mem::take(&mut self.pending);
             }
@@ -1714,6 +1722,12 @@ fn spawn_content_pass(
     }
     std::fs::write(&st.list, text)?;
     let log = std::fs::File::create(&st.log)?;
+    // Both streams into the one log, because the interesting answer is often on
+    // stdout: a pass whose whole work list turned out to be gone says so there
+    // and exits 0, which is indistinguishable from "indexed it all" when stdout
+    // goes to the null device. That is the kind of silence this project keeps
+    // paying for.
+    let also = log.try_clone()?;
     std::process::Command::new(std::env::current_exe()?)
         .arg("content")
         .arg("--from")
@@ -1723,7 +1737,7 @@ fn spawn_content_pass(
         .arg("--db")
         .arg(&st.db)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(also))
         .stderr(std::process::Stdio::from(log))
         .spawn()
 }
