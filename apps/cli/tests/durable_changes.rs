@@ -234,6 +234,103 @@ fn a_killed_daemon_leaves_a_usable_index() {
     );
 }
 
+/// A file that only the log knows about has to be indexable from a work list.
+///
+/// `content` used to rebuild the whole layout whenever the log was non-empty,
+/// because a directory's slice is a contiguous range in DFS order and a node
+/// inserted after the last rebuild sits outside every range. That is true of a
+/// **directory**. A file's slice is the file (`subtree_end` answers `n + 1` for
+/// anything that is not a directory), so the pass the daemon runs every thirty
+/// seconds was paying 2.09 s at 3M nodes for an invariant it never touched:
+/// 2.26 s of work to do 27 ms of indexing.
+///
+/// This is the case the rebuild was protecting, kept as the guard on the fix.
+/// `late.txt` exists only as a record in `delta.bin`, so its node is at the end
+/// of the table, outside `docs`'s range.
+#[test]
+fn a_file_only_the_log_knows_about_is_indexable_from_a_work_list() {
+    let mut s = Sandbox::new("worklist");
+    s.index();
+    // The default gate is 300 s, so nothing is saved and the record stays in the
+    // log — which is the state a later process reads.
+    s.serve(&[]);
+    let late = s.root().join("docs").join("late.txt");
+    fs::write(&late, b"a zeppelin over the harbour\n").unwrap();
+    s.wait_until_a_fresh_process_sees_it("late");
+
+    // Killed, not stopped: the log is the claim, not the daemon's memory.
+    let mut child = s.daemon.take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let list = s.base.join("work.txt");
+    fs::write(&list, format!("{}\n", late.display())).unwrap();
+    let out = s.run(&["content", "--from", list.to_str().unwrap()]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "content failed:\n{said}");
+    assert!(
+        said.contains("1 indexed"),
+        "the work list did not index the file:\n{said}"
+    );
+    // The other half of the fix, and the reason this test can tell the two paths
+    // apart: a work list of files must not rebuild the layout. Without this the
+    // assertion above would pass on the slow path too.
+    assert!(
+        !said.contains("rebuilt the index layout"),
+        "a work list of files rebuilt the layout:\n{said}"
+    );
+
+    let out = s.run(&["search", "zeppelin", "--mode", "fulltext", "--json"]);
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        body.contains("late.txt"),
+        "the content index does not have it:\n{body}"
+    );
+}
+
+/// The other side of the same decision: a **directory** still needs the layout,
+/// so this target must still see a file that only the log knows about.
+///
+/// Without this half, "don't rebuild" could be made to pass by never rebuilding
+/// at all — which would silently skip every file created since the last save.
+#[test]
+fn a_directory_target_still_covers_what_only_the_log_knows() {
+    let mut s = Sandbox::new("dirtarget");
+    s.index();
+    s.serve(&[]);
+    let late = s.root().join("docs").join("late.txt");
+    fs::write(&late, b"a zeppelin over the harbour\n").unwrap();
+    s.wait_until_a_fresh_process_sees_it("late");
+
+    let mut child = s.daemon.take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let out = s.run(&["content", s.root().join("docs").to_str().unwrap()]);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "content failed:\n{said}");
+    // `seed.txt` and `late.txt`, and `late.txt` is the one the layout had to
+    // account for: its node is past the range `docs` had before the rebuild.
+    assert!(
+        said.contains("2 indexed"),
+        "the directory target missed the file the log knows about:\n{said}"
+    );
+    // And it got there by rebuilding, which is the branch that makes the slice
+    // cover a node the layout had never seen.
+    assert!(
+        said.contains("rebuilt the index layout"),
+        "a directory target did not rebuild the layout:\n{said}"
+    );
+}
+
 /// A log that only records creations is a log that grows the index forever.
 /// The removal path is the one that needs the log most: `snapshot.bin` still
 /// lists the file, and only the record in front of it says it is gone.

@@ -11,7 +11,9 @@
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。283 项测试绿（UI 另有 13 项），三平台 CI 全绿。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。269 项测试绿（`cargo test --workspace --exclude fastfind-ui --all-targets`，本机数出来的；UI 另有 13 项），三平台 CI 全绿。
+
+> 上一版这里写「283 项」，那个数字对不上任何一条命令：本机 `--all-targets` 是 269，加 doc test 是 272，Windows 那次 CI 的日志加起来是 263（还被新加的「跑六遍」那步抬高了 10）。以后这个位置一律连命令一起写。
 
 **稳态写入不再和索引大小成正比（D2，第 6 轮）。** 每个应用过的批次现在追加进 `native-index/delta.bin`，启动 = 基线 `snapshot.bin` + 重放日志；基线只在日志超过 60,000 条或 4 MB 时重写一次。实测：**1,000 个新文件写 64 KB，`snapshot.bin` 的 mtime 一动没动**；把日志灌满到 60,000 条（4 MB），`search --no-daemon` 从 169 ms 变成 185 ms（解码 1.9 ms + 应用 12.8 ms）。`kill -9` 之后 `verify` 通过、文件仍在——记录是按 FRN 的绝对 upsert/remove，重放两遍和一遍一样。
 
@@ -653,3 +655,31 @@ fastfind doctor   →   login    on · loaded by launchd · running (pid N)
 实测：一个数据库的守护进程 `kill -9`，再起另一个数据库的 —— `removed 1 socket(s) nothing was listening on`，`/tmp` 从 1 个变 0 个。残留属于同一个数据库的情况本来就被 `bind` 覆盖了：它会先删自己的路径。
 
 **这一轮没做的：** 登录项的真实重启验收。`launchctl print gui/501` 现在是通的（`type = login`、`session = Aqua`），但 `bootstrap` 仍然 `5: Input/output error`，连一个两行、只跑 `/bin/date` 的最小 plist 也一样 —— 所以卡住的不是 plist，是这个 shell 不是会话的 bootstrap 上下文。只能在 Terminal.app 里或重启之后做。
+
+### 第 8 轮（进行中）
+
+```
+P0 内容补索引不再整份重建 → P1 冷启动不再整份压缩 → P2 那个 1/3 的 Windows 失败
+ (2.18 → 0.21 s)              (待做)                  (待做)
+```
+
+**P0 —— 每 30 秒的那 2.09 秒拿掉了。** 第 7 轮让 `content` 从「人记得才跑」变成「每 30 秒自己跑」，于是同一笔钱从一次性变成周期性的：`cmd_content` 里那句 `if !snap.delta.is_empty() { snap.rebuild_index(); }` 是**无条件**的，而工作清单里是几个具体文件。
+
+那笔钱买的东西根本不存在于清单里。重建保的不变量是「一个目录的子树是连续区间」，而 `subtree_end` 对**任何不是目录的节点**都回答 `n + 1` —— 文件的切片就是它自己。清单里只有文件（`ContentFollower::note` 明确跳过目录），所以那个 `if` 在 30 秒循环里从来没买到任何东西。
+
+| 同一份库（3.07M 节点 / 59,348 docs / 日志留 10%）、同一个文件 | 之前 | 之后 |
+|---|---|---|
+| `content --from`，工作清单 1 个文件 | **2.18–2.29 s** | **0.21–0.22 s** |
+| 其中真正的索引工作（`… in 26.84ms`） | 26–28 ms | 26–28 ms |
+
+两个二进制都用 `strings target/release/fastfind | grep -c "rebuilt the index layout"` 验过（0 和 1），同一份 fixture、同一个文件 —— 上一版量错一次，就是因为 `cp` 之后 cargo 没重编，两边跑的其实是同一个二进制。**这也是这一轮的第一个教训：A/B 之前先确认二进制里有什么。**
+
+改法是把「要不要重建」交给解析结果，而不是日志是否非空：**文件不需要**（切片是自己）、**整份索引不需要**（`0..len` 按定义覆盖 delta 的尾巴）、**目录需要**（那是唯一依赖 DFS 布局的情形）。清单里出现目录时仍然重建，而且现在会说出来：
+
+```text
+note: rebuilt the index layout to cover a directory target (2.09s, 3,066,349 nodes)
+```
+
+说出来不只是 UX：没有这句话，测试分不清「走了快路」和「走了慢路」—— 现在两个方向都有断言，`a_file_only_the_log_knows_about_is_indexable_from_a_work_list` 断言这句话**不在**输出里，`a_directory_target_still_covers_what_only_the_log_knows` 断言它在。把条件临时改回旧写法，第一个测试立刻失败（验过）。
+
+顺带纠正一句注释：那里原来写「Rebuilding restores the invariant for 110 ms at 3M nodes」—— 110 ms 是在 `NameIndex::build` 还要建 bigram arena 之前量的，真实代价是 2.09 s。**注释过期和代码过期一样贵，而注释过期更难发现，因为没有任何东西会因为它是错的而失败。**

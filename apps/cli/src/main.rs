@@ -1798,6 +1798,24 @@ fn survey_text(snap: &Snapshot, from: u32, hi: u32) -> (usize, u64) {
     (count, bytes)
 }
 
+/// Resolve absolute paths against a snapshot, keeping the ones still in it.
+///
+/// The second number is how many are gone, which is what the work-list message
+/// reports. Separated from `cmd_content` because the answer is needed twice: once
+/// to decide whether the layout has to be rebuilt, and once after it, against
+/// the renumbered table.
+fn resolve_paths(snap: &Snapshot, paths: &[Vec<u8>]) -> (Vec<u32>, usize) {
+    let mut found = Vec::with_capacity(paths.len());
+    let mut gone = 0usize;
+    for p in paths {
+        match snap.resolve_path(p) {
+            Some(n) => found.push(n),
+            None => gone += 1,
+        }
+    }
+    (found, gone)
+}
+
 fn cmd_content(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
@@ -1816,14 +1834,34 @@ fn cmd_content(argv: &[String]) -> i32 {
 
     // A live index appends every node it inserts after the last layout to the
     // end of the table, outside every subtree range — `Snapshot::delta` is how
-    // queries compensate for that. This command slices the table by range, so
-    // without this it silently skips every file created since the daemon last
-    // rebuilt: present in the snapshot, findable by name, invisible to content
-    // search. Rebuilding restores the invariant for 110 ms at 3M nodes, which
-    // is noise against reading a 280 MB snapshot.
-    if !snap.delta.is_empty() {
-        snap.rebuild_index();
-    }
+    // queries compensate for that. This command slices the table by range, so a
+    // **directory** that arrived in the delta would be sliced as `(n, n+1)` and
+    // its children skipped: present in the snapshot, findable by name, invisible
+    // to content search.
+    //
+    // It used to rebuild unconditionally, and the price was 2.09 s at 3.07M
+    // nodes — not the 110 ms this comment used to claim, which was measured
+    // before `NameIndex::build` also had to build the bigram arena. The comment
+    // went stale exactly the way the code did not, so the cost was invisible
+    // while `content` was a command somebody ran by hand. Round 7 made it a
+    // thirty-second loop, and 2.09 s every thirty seconds is a battery bug.
+    //
+    // What is rebuilt is now decided by what was actually resolved:
+    //
+    // * a **file** needs no rebuild. `subtree_end` answers `n + 1` for any node
+    //   that is not a directory, so the slice is the file and only the file —
+    //   the invariant the rebuild exists to restore is about subtrees, and a
+    //   file is not one.
+    // * the **whole index** needs no rebuild either: `0..len` covers the delta's
+    //   tail by definition.
+    // * a **directory** does, because that is the one case where the slice
+    //   depends on the DFS layout.
+    //
+    // The work list the daemon writes contains only files (`ContentFollower`
+    // skips directories on purpose), so the loop that runs every thirty seconds
+    // never reaches the rebuild. `--from` with a directory in it still does, and
+    // a human typing `content <dir>` still does — both are rare and both are
+    // correct.
 
     // A snapshot can load and still not be an index of the tree it sits under.
     // An older build wrote one whose root node a mount point had renamed (every
@@ -1880,7 +1918,14 @@ fn cmd_content(argv: &[String]) -> i32 {
     // a slice, not a filter — but there can be more than one slice: `--from`
     // reads a work list of paths, which is how the daemon keeps the content
     // index current without re-reading a whole disk.
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    //
+    // Paths become nodes first and ranges second, because whether the layout has
+    // to be rebuilt depends on what was resolved (see the block above). Resolving
+    // is `depth` name lookups, so doing it twice costs microseconds — much less
+    // than rebuilding an index nobody needed rebuilt.
+    let mut wanted: Vec<u32> = Vec::new();
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut whole_index = false;
     if let Some(list) = args.flag("from") {
         // A work list, not a question: a path that no longer resolves was
         // deleted between the batch that reported it and this pass, and the
@@ -1893,7 +1938,6 @@ fn cmd_content(argv: &[String]) -> i32 {
                 return 2;
             }
         };
-        let mut skipped = 0usize;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -1903,31 +1947,24 @@ fn cmd_content(argv: &[String]) -> i32 {
             // `$TMPDIR` is `/var/folders/...` and the snapshot says
             // `/private/var/folders/...`, so an un-canonicalised path is a path
             // into a different tree. A path that no longer exists cannot be
-            // canonicalised, and is skipped a line below either way.
+            // canonicalised, and is skipped below either way.
             let abs = std::fs::canonicalize(line).unwrap_or_else(|_| PathBuf::from(line));
-            match snap.resolve_path(abs.to_string_lossy().as_bytes()) {
-                Some(n) => {
-                    let r = snap.subtree(n);
-                    ranges.push((r.start, r.end));
-                }
-                None => skipped += 1,
-            }
+            paths.push(abs.to_string_lossy().into_owned().into_bytes());
         }
-        if ranges.is_empty() {
+        let (found, skipped) = resolve_paths(&snap, &paths);
+        if found.is_empty() {
             // Nothing to do is a normal outcome for a work list. Say it and
             // leave: running the collection pass over an empty list would make
             // every quiet minute rewrite the content index's metadata.
             eprintln!("content: nothing in {list} is still in the index ({skipped} gone)");
             return 0;
         }
+        wanted = found;
     } else if let Some(root) = args.pos.first() {
         let abs = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
-        let bytes = abs.to_string_lossy().into_owned();
-        match snap.resolve_path(bytes.as_bytes()) {
-            Some(n) => {
-                let r = snap.subtree(n);
-                ranges.push((r.start, r.end));
-            }
+        paths.push(abs.to_string_lossy().into_owned().into_bytes());
+        match snap.resolve_path(&paths[0]) {
+            Some(n) => wanted.push(n),
             None => {
                 // Naming the root is the whole message: "not inside the indexed
                 // tree" is true and useless, and the common case is a path that
@@ -1942,8 +1979,47 @@ fn cmd_content(argv: &[String]) -> i32 {
             }
         }
     } else {
-        ranges.push((0, snap.table.len() as u32));
+        whole_index = true;
     }
+
+    // A **directory's** slice is the only one that depends on the DFS layout, and
+    // that layout is stale exactly when the delta is non-empty: a node inserted
+    // after the last rebuild sits at the end of the table, outside every
+    // directory's range, so a baseline directory's slice silently misses it.
+    //
+    // Everything else needs nothing. A file's slice is itself (`subtree_end`
+    // answers `n + 1` for anything that is not a directory), and the whole index
+    // is `0..len`, which covers the delta's tail by definition. That distinction
+    // is the whole of this fix: the work list the daemon writes contains only
+    // files, so the pass that runs every thirty seconds never pays for a rebuild
+    // it has no use for.
+    if !whole_index && !snap.delta.is_empty() && wanted.iter().any(|&n| snap.table.is_dir_node(n)) {
+        // Said out loud, because it is two seconds at 3M nodes and the only
+        // reason the user sees a pause. Silence here is what let the same
+        // rebuild run every thirty seconds unnoticed for a round.
+        let started = Instant::now();
+        snap.rebuild_index();
+        eprintln!(
+            "note: rebuilt the index layout to cover a directory target ({:.2?}, {} nodes)",
+            started.elapsed(),
+            num(snap.table.len() as u64)
+        );
+        // Renumbered into DFS order: every id above is invalid now.
+        let (found, _) = resolve_paths(&snap, &paths);
+        wanted = found;
+    }
+
+    let mut ranges: Vec<(u32, u32)> = if whole_index {
+        vec![(0, snap.table.len() as u32)]
+    } else {
+        wanted
+            .iter()
+            .map(|&n| {
+                let r = snap.subtree(n);
+                (r.start, r.end)
+            })
+            .collect()
+    };
     // A batch of files in one directory arrives as N one-node ranges, and the
     // walk below is cheap per range but not free — merge what overlaps.
     ranges.sort_unstable();
