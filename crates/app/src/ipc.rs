@@ -404,6 +404,17 @@ pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std
         ));
     }
 
+    // Before binding, and after the probe above: whatever is in the socket
+    // directory and answers nothing is a corpse from a hard kill, and this is
+    // the only process that will ever be in a position to know.
+    #[cfg(not(windows))]
+    {
+        let swept = sweep_stale_sockets(socket_dir(), &ep);
+        if swept > 0 {
+            eprintln!("removed {swept} socket(s) nothing was listening on");
+        }
+    }
+
     let ctx = Arc::new(Ctx {
         volumes: volumes.into_iter().map(Mutex::new).collect(),
         engine: Engine::detached(),
@@ -614,6 +625,56 @@ pub fn leftover_sockets(dir: &Path, live: &Path) -> (usize, Option<std::time::Sy
         }
     }
     (count, oldest)
+}
+
+/// Remove socket files nothing answers on. Returns how many went.
+///
+/// `SIGKILL` is the case no handler can cover: the daemon dies without running
+/// anything, and the file in `/tmp` outlives it. One test run per day leaves one
+/// per crash, and `doctor` counted 111 of them before this existed.
+///
+/// The test is `probe`, run twice with a pause in between. Once would be the
+/// same test `bind` uses on its own endpoint, and it would accept the same race:
+/// a daemon in the microseconds between `bind` and its first `accept` answers
+/// nothing. `bind` may take that risk with its own file — the worst case is that
+/// it removes a corpse it was about to replace. Here the file belongs to
+/// somebody else, so 20 ms buys the difference between "not answering yet" and
+/// "not there".
+///
+/// Bounded at 32 per start: this runs before the endpoint is bound, and a
+/// machine with a hundred corpses should not make the first start after the fix
+/// take two seconds. The next start gets the rest.
+#[cfg(not(windows))]
+pub fn sweep_stale_sockets(dir: &Path, live: &Path) -> usize {
+    const AT_MOST: usize = 32;
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
+
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for ent in rd.flatten() {
+        if swept >= AT_MOST {
+            break;
+        }
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("fastfind-") || !name.ends_with(".sock") {
+            continue;
+        }
+        let path = ent.path();
+        if path == live || probe(&path).is_ok() {
+            continue;
+        }
+        std::thread::sleep(SETTLE);
+        if probe(&path).is_ok() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
 }
 
 /// A pipe is a name in `\\.\pipe\`, not a file, so nothing accumulates.
@@ -985,6 +1046,34 @@ mod tests {
             count, 1,
             "a socket something answers on is never a leftover"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep is the other half of `leftover_sockets`: that one reports, this
+    /// one removes, and it must never remove a socket something answers on.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_removes_the_dead_and_leaves_the_living() {
+        let dir = std::env::temp_dir().join(format!("ff-ipc-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let live = dir.join("fastfind-live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+
+        let dead = dir.join("fastfind-dead.sock");
+        {
+            let _l = std::os::unix::net::UnixListener::bind(&dead).unwrap();
+        }
+
+        let other = dir.join("other-not-ours.sock");
+        std::fs::write(&other, b"").unwrap();
+
+        assert_eq!(sweep_stale_sockets(&dir, &live), 1, "only the dead one");
+        assert!(dead.exists() == false, "the corpse should be gone");
+        assert!(live.exists(), "a live endpoint must survive");
+        assert!(other.exists(), "a name that is not ours must survive");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
