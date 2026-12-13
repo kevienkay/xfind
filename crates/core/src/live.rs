@@ -568,6 +568,49 @@ mod tests {
         assert_eq!(names(&live, "deep"), vec!["/newdir/deep.txt".to_string()]);
     }
 
+    /// The premise behind reading the change log before the baseline.
+    ///
+    /// `load_snapshot_stats` reads the log first on purpose: a reader that races
+    /// a save can end up replaying a *full* log over a baseline that already
+    /// reflects it. That is only harmless because a record is absolute — the
+    /// last record for a node wins — so replaying in order lands where the
+    /// baseline already is. The reverse order cannot be made safe this way, and
+    /// that asymmetry is the whole reason for the ordering.
+    ///
+    /// The records used are a directory changing parents, because that is the
+    /// one kind that invalidates the layout and therefore the one whose record
+    /// is expensive to leave in the log.
+    #[test]
+    fn replaying_records_the_baseline_already_has_changes_nothing() {
+        let live = LiveIndex::new(base());
+        let dir = |frn: u64, parent: u64, name: &str| Change::Upsert {
+            frn,
+            parent_frn: parent,
+            name: name.to_string(),
+            size: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: ATTR_DIRECTORY,
+        };
+        let changes = vec![dir(5, 1, "other"), dir(2, 5, "docs")];
+        let st = live.apply(&changes);
+        assert!(st.rebuilt, "a directory changing parents must rebuild");
+
+        let moved = live.read(|s| s.resolve_path(b"/other/docs/notes.md").unwrap());
+        let len = live.read(|s| s.table.len());
+
+        // The second replay is what a reader sees when it read the log before
+        // the save published it.
+        live.apply(&changes);
+        assert_eq!(live.read(|s| s.table.len()), len, "the table grew");
+        assert_eq!(
+            live.read(|s| s.resolve_path(b"/other/docs/notes.md").unwrap()),
+            moved,
+            "the same node must keep its identity"
+        );
+        assert!(live.read(|s| s.resolve_path(b"/docs/notes.md").is_none()));
+    }
+
     #[test]
     fn delta_is_bounded_by_a_rebuild() {
         let live = LiveIndex::new(base());

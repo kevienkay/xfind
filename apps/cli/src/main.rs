@@ -367,7 +367,23 @@ fn load_snapshot_stats(
     dir: &Path,
 ) -> Result<(Snapshot, delta::Replay, bool), fastfind_core::Error> {
     let native = native_dir(dir);
-    let mut snap = snapshot::load(&native.join("snapshot.bin"))?;
+    // The log is read **before** the baseline, and the order is the whole point.
+    //
+    // A save is three steps: write a new snapshot, rename it into place, then
+    // truncate the log. Reading the baseline first puts the rename and the
+    // truncate in the middle of this function: load the old snapshot, watch the
+    // daemon publish a newer one and clear the log, then replay nothing — a
+    // state that never existed, with the newest files simply absent. That is
+    // the Windows failure this test chased for three rounds: the content child
+    // resolved a path against a snapshot that predated the file and a log that
+    // had already forgotten it, and said the file was gone.
+    //
+    // Read the log first and that interleaving cannot happen. A short log means
+    // the truncate already happened, which means the rename did too, so the
+    // baseline that follows is at least as new as the log. The reverse — a full
+    // log over a newer baseline — is harmless, because a record is an absolute
+    // upsert by FRN and replaying in order ends at the state the baseline
+    // already holds.
     let log = match delta::replay(&native.join("delta.bin")) {
         Ok(r) => r,
         // A log we cannot read is not a reason to refuse the baseline: the
@@ -378,6 +394,7 @@ fn load_snapshot_stats(
             delta::Replay::default()
         }
     };
+    let mut snap = snapshot::load(&native.join("snapshot.bin"))?;
     let mut rebuilt = false;
     if !log.is_empty() {
         rebuilt = fastfind_core::live::apply_changes(&mut snap, &log.changes).rebuilt;
@@ -1640,6 +1657,10 @@ struct FollowerState {
     /// writer lock — a user running `content` at the same moment — puts them
     /// back instead of dropping them: the other pass may not have covered them.
     in_flight: Vec<PathBuf>,
+    /// How many intervals in a row the child came back saying the files were
+    /// not in the index yet. Bounded so a path this index will never have
+    /// cannot keep the queue busy forever.
+    attempts: u32,
     gave_up: bool,
 }
 
@@ -1661,6 +1682,7 @@ impl ContentFollower {
             last: Instant::now(),
             child: None,
             in_flight: Vec::new(),
+            attempts: 0,
             gave_up: false,
         });
         Self {
@@ -1696,6 +1718,31 @@ impl ContentFollower {
                 Ok(Some(status)) => {
                     if status.success() {
                         st.in_flight.clear();
+                        st.attempts = 0;
+                    } else if status.code() == Some(CONTENT_NOT_YET) {
+                        // The child ran, read the list, and found the files on
+                        // disk but not in the snapshot it loaded: it started
+                        // inside the window between a change reaching the log
+                        // and the baseline catching up. Nothing is wrong and
+                        // nothing was indexed, so the paths go back in the
+                        // queue rather than being reported as a failure.
+                        //
+                        // Bounded, because "not in the index" is also what a
+                        // path outside the tree says, and that never resolves.
+                        // A minute and a half of intervals is enough for a
+                        // race; after that the next change to the file queues
+                        // it again anyway.
+                        if st.attempts < CONTENT_NOT_YET_ATTEMPTS {
+                            st.attempts += 1;
+                            self.pending.append(&mut st.in_flight);
+                        } else {
+                            eprintln!(
+                                "note: {} path(s) stayed outside the index; dropping them",
+                                st.in_flight.len()
+                            );
+                            st.in_flight.clear();
+                            st.attempts = 0;
+                        }
                     } else if content_lock_was_busy(&st.log) {
                         // A `content` the user started holds the writer. It is
                         // not a failure and it is not ours to report; the paths
@@ -1867,6 +1914,22 @@ fn resolve_paths(snap: &Snapshot, paths: &[Vec<u8>]) -> (Vec<u32>, usize) {
     (found, gone)
 }
 
+/// The work list named files that exist but are not in the index yet.
+///
+/// Not a failure — the pass did nothing wrong, it ran before the index caught
+/// up — and not a success either, because the caller has to ask again. The
+/// follower requeues on this code and gives up after a few attempts, so a
+/// genuinely unindexable path (one outside the tree) costs five intervals and
+/// one line of output instead of an unbounded loop.
+const CONTENT_NOT_YET: i32 = 3;
+
+/// How many intervals the follower retries a pass that answered `CONTENT_NOT_YET`.
+///
+/// Five intervals at the default thirty seconds is two and a half minutes — far
+/// longer than the window this exists to cover, and short enough that a path
+/// which will never be in the index stops costing a process spawn each minute.
+const CONTENT_NOT_YET_ATTEMPTS: u32 = 5;
+
 fn cmd_content(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
@@ -1976,6 +2039,12 @@ fn cmd_content(argv: &[String]) -> i32 {
     // than rebuilding an index nobody needed rebuilt.
     let mut wanted: Vec<u32> = Vec::new();
     let mut paths: Vec<Vec<u8>> = Vec::new();
+    // Whether each path was on disk when the list was read. A path that is on
+    // disk but not in the snapshot is not a deletion — it is the index lagging
+    // behind the disk, and this pass must not answer for it.
+    let mut on_disk: Vec<bool> = Vec::new();
+    // Paths in that state, reported to the caller by exit code. See the constant.
+    let mut not_yet = 0usize;
     let mut whole_index = false;
     if let Some(list) = args.flag("from") {
         // A work list, not a question: a path that no longer resolves was
@@ -1999,15 +2068,49 @@ fn cmd_content(argv: &[String]) -> i32 {
             // `/private/var/folders/...`, so an un-canonicalised path is a path
             // into a different tree. A path that no longer exists cannot be
             // canonicalised, and is skipped below either way.
-            let abs = std::fs::canonicalize(line).unwrap_or_else(|_| PathBuf::from(line));
+            let (abs, disk) = match std::fs::canonicalize(line) {
+                Ok(p) => (p, true),
+                Err(_) => (PathBuf::from(line), false),
+            };
             paths.push(abs.to_string_lossy().into_owned().into_bytes());
+            on_disk.push(disk);
         }
-        let (found, skipped) = resolve_paths(&snap, &paths);
+        let mut found: Vec<u32> = Vec::with_capacity(paths.len());
+        let mut gone = 0usize;
+        for (p, &disk) in paths.iter().zip(&on_disk) {
+            match snap.resolve_path(p) {
+                Some(n) => found.push(n),
+                // Two very different situations, and they used to share a
+                // message. A file that was deleted is done — nothing to index,
+                // and saying so is the whole answer. A file that is still on
+                // disk but absent from the snapshot is a *timing* problem: the
+                // watcher reported it, this pass started, and the baseline it
+                // loaded had not caught up yet. Dropping it here is permanent,
+                // because the follower treats "nothing to do" as success and
+                // never asks again — which is exactly how the Windows test lost
+                // a file for 25 seconds and then timed out.
+                None if disk => not_yet += 1,
+                None => gone += 1,
+            }
+        }
         if found.is_empty() {
             // Nothing to do is a normal outcome for a work list. Say it and
             // leave: running the collection pass over an empty list would make
             // every quiet minute rewrite the content index's metadata.
-            eprintln!("content: nothing in {list} is still in the index ({skipped} gone)");
+            if not_yet > 0 {
+                eprintln!(
+                    "content: {} path(s) in {list} are on disk but not in the index yet ({not_yet} not yet, {gone} gone)",
+                    num(not_yet as u64)
+                );
+                for p in paths.iter().take(3) {
+                    eprintln!("  not in the index: {}", String::from_utf8_lossy(p));
+                }
+                if let Some(root) = snap.root_path() {
+                    eprintln!("  the index root is: {}", String::from_utf8_lossy(root));
+                }
+                return CONTENT_NOT_YET;
+            }
+            eprintln!("content: nothing in {list} is still in the index ({gone} gone)");
             // What was skipped, and against what. Without this the message says
             // "gone" about a file that is right there, and there is no way to
             // tell a stale work list from a path the index spells differently —
@@ -2298,6 +2401,14 @@ fn cmd_content(argv: &[String]) -> i32 {
             "{} stale documents collected (files the index no longer has)",
             num(collected as u64)
         );
+    }
+    // Some of the list was indexed and some was not there yet. The indexed ones
+    // are done; the others are the caller's to ask about again.
+    if not_yet > 0 {
+        eprintln!(
+            "content: {not_yet} path(s) were not in the index yet; the pass indexed the rest"
+        );
+        return CONTENT_NOT_YET;
     }
     0
 }

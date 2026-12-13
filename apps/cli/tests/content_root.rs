@@ -159,6 +159,51 @@ fn a_work_list_skips_paths_that_are_gone() {
     );
 }
 
+/// A path that is on disk but not in the index is not a deletion.
+///
+/// `resolve_path` answers `None` for both, and the difference decides whether
+/// the caller gives up or asks again. The daemon writes a work list from a
+/// filesystem batch, so a pass can start while the baseline still predates the
+/// file: the Windows failure that made this file's sibling time out for
+/// twenty-five seconds said "1 gone" about a file sitting right there on disk.
+/// "Gone" is final — the follower drops the path and never asks again — so the
+/// two have to be distinguishable, and the retry has to actually work.
+#[test]
+fn a_work_list_says_when_a_path_is_on_disk_but_not_indexed_yet() {
+    let s = Sandbox::new("not-yet");
+    s.index();
+
+    // Written after the snapshot was built, so the index has never seen it.
+    let late = s.root().join("a").join("late.md");
+    fs::write(&late, b"a zeppelin over the harbour").unwrap();
+    let list = s.base.join("pending.txt");
+    fs::write(&list, format!("{}\n", late.display())).unwrap();
+
+    let (code, out, err) = s.run_code(&["content", "--from", list.to_str().unwrap()]);
+    assert_eq!(
+        code, 3,
+        "a file that exists must not be answered as gone:\n{out}\n{err}"
+    );
+    assert!(
+        err.contains("on disk but not in the index yet"),
+        "the message does not say which of the two it is:\n{err}"
+    );
+    assert!(
+        !err.contains("is still in the index"),
+        "it called a file that exists gone:\n{err}"
+    );
+
+    // And the answer changes once the index catches up — which is the whole
+    // reason for asking again instead of dropping the path.
+    s.index();
+    let (code, out, err) = s.run_code(&["content", "--from", list.to_str().unwrap()]);
+    assert_eq!(code, 0, "the second ask failed:\n{out}\n{err}");
+    assert!(
+        out.contains("1 indexed"),
+        "the retry did not index the file:\n{out}\n{err}"
+    );
+}
+
 #[test]
 fn a_good_index_still_indexes_content() {
     let s = Sandbox::new("good");
