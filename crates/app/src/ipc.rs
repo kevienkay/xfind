@@ -104,6 +104,69 @@ impl Request {
     }
 }
 
+/// Which binary a process is running, as far as another process can tell.
+///
+/// There is no build number to read: this is built from source with `cargo`, so
+/// a binary's only identity is its own file — where it is, how big it is, and
+/// when it was written. That is enough for the one question that matters: *is
+/// the daemon running the same binary I am?*
+///
+/// Without it, "the daemon is 40% slower on `a`" is unfalsifiable: a long-lived
+/// process, a cold page cache and a stale binary all look the same from
+/// outside. On this machine the daemon had been up since the previous evening
+/// while the code moved on, and nothing in any output said so.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Build {
+    pub exe: String,
+    pub size: u64,
+    /// Seconds since the epoch, from the file's mtime.
+    pub mtime: i64,
+}
+
+impl Build {
+    /// The running binary's own identity.
+    pub fn of_current_exe() -> Option<Build> {
+        let exe = std::env::current_exe().ok()?;
+        let md = std::fs::metadata(&exe).ok()?;
+        Some(Build {
+            exe: exe.display().to_string(),
+            size: md.len(),
+            mtime: md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        })
+    }
+}
+
+/// What the daemon's build is, compared with this process's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildState {
+    /// Same file, same size, same mtime.
+    Same,
+    /// A different file: the daemon is running a binary that has since been
+    /// replaced, so it is not the code the user is reading.
+    Stale { daemon: Build, mine: Option<Build> },
+    /// The daemon did not say — every daemon built before this field existed.
+    Unreported,
+}
+
+/// Compare a reply's build with the one this process is running.
+pub fn compare_builds(daemon: Option<&Build>, mine: Option<&Build>) -> BuildState {
+    match daemon {
+        None => BuildState::Unreported,
+        Some(d) => match mine {
+            Some(m) if m == d => BuildState::Same,
+            _ => BuildState::Stale {
+                daemon: d.clone(),
+                mine: mine.cloned(),
+            },
+        },
+    }
+}
+
 /// One response.
 ///
 /// `ok == false` means the daemon understood the request and refused it (a bad
@@ -117,6 +180,19 @@ pub struct Reply {
     /// without a second call.
     pub nodes: usize,
     pub response: Option<SearchResponse>,
+    /// Which binary answered. `#[serde(default)]` because a daemon started
+    /// before this field existed sends a reply without it, and refusing to
+    /// parse that would turn a stale daemon into an unusable one — the opposite
+    /// of what this field is for.
+    #[serde(default)]
+    pub build: Option<Build>,
+}
+
+/// The running binary, resolved once: `Reply` is built per request, and a
+/// `stat` per query is not free on a path that is measured in milliseconds.
+fn self_build() -> Option<Build> {
+    static ONCE: std::sync::OnceLock<Option<Build>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(Build::of_current_exe).clone()
 }
 
 impl Reply {
@@ -126,6 +202,7 @@ impl Reply {
             error: None,
             nodes,
             response: Some(response),
+            build: self_build(),
         }
     }
 
@@ -135,6 +212,7 @@ impl Reply {
             error: Some(message.into()),
             nodes: 0,
             response: None,
+            build: self_build(),
         }
     }
 }
@@ -1008,6 +1086,60 @@ use transport::{accept, bind, connect, unlink};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon started before the field existed sends a reply without it.
+    /// Refusing to parse that would turn "I cannot tell you my build" into
+    /// "this daemon is unusable", which is the opposite of what it is for.
+    #[test]
+    fn a_reply_from_a_daemon_without_a_build_still_parses() {
+        let json = r#"{"ok":true,"error":null,"nodes":7,"response":null}"#;
+        let r: Reply = serde_json::from_str(json).expect("an older reply must parse");
+        assert_eq!(r.nodes, 7);
+        assert_eq!(r.build, None);
+        assert_eq!(
+            compare_builds(r.build.as_ref(), None),
+            BuildState::Unreported
+        );
+    }
+
+    /// The identity of a binary built from source is its file: same size and
+    /// same mtime is the same build, anything else is not.
+    #[test]
+    fn a_build_is_compared_by_file_size_and_mtime() {
+        let a = Build {
+            exe: "/x/fastfind".into(),
+            size: 10,
+            mtime: 100,
+        };
+        let same = a.clone();
+        let newer = Build {
+            mtime: 200,
+            ..a.clone()
+        };
+        let bigger = Build {
+            size: 11,
+            ..a.clone()
+        };
+        assert_eq!(compare_builds(Some(&a), Some(&same)), BuildState::Same);
+        assert_eq!(
+            compare_builds(Some(&a), Some(&newer)),
+            BuildState::Stale {
+                daemon: a.clone(),
+                mine: Some(newer)
+            }
+        );
+        assert!(matches!(
+            compare_builds(Some(&a), Some(&bigger)),
+            BuildState::Stale { .. }
+        ));
+        // The daemon answered and this process cannot say what it is: the
+        // daemon's answer is the only one there is, and it is not provably this
+        // file, so it is reported rather than assumed equal.
+        assert!(matches!(
+            compare_builds(Some(&a), None),
+            BuildState::Stale { .. }
+        ));
+    }
 
     /// The two ways this can be wrong are both silent: counting the daemon that
     /// is up (so the number never reaches zero) or missing the ones that died

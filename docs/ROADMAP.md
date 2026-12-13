@@ -844,3 +844,26 @@ properties = runatload | inferred program
 三条测试：放不下的节点不成为根、同批次里子节点先到仍然会被链接（`pending` 那条路不能回归）、老索引里的裸名根在 load 时被清掉。第三条特意断言 `/docs/notes.md` 仍然可解析——删错东西的代价比不删大。
 
 > 这一条和 P0-2 是同一个病：**磁盘上的索引被一个跑着旧代码的 daemon 继续污染。** 自愈只在 `load` 时发生，而那个 daemon 从 12-12 21:44 起就没重启过，它的 `finish` 还是旧规则。所以「运行中的东西」和「磁盘上的东西」不是同一个东西——这正是审阅给这一轮起的名字。
+
+**P0-2 —— 运行中的 daemon 现在会说自己是谁。** 之前 `doctor` 只回答「daemon 在不在」，不回答「它跑的是哪个构建」。于是「daemon 比本地慢 40%」这句话是不可证伪的：长驻进程、冷页缓存、跑着旧二进制，从外面看一模一样。
+
+这台机器就是活例子：daemon 是 **12-12 21:44** 起的，代码在 12-13 又前进了一批，而没有任何一行输出提到这件事。P0-3 那条泄漏也直接由它造成——跑着旧规则的那个进程还在往磁盘上写孤儿根。
+
+构建身份只能从文件来（这个项目用 `cargo` 从源码构建，没有构建号可读）：路径、大小、mtime。
+
+- `Reply.build: Option<Build>`，`#[serde(default)]`。这条 `default` 不是兼容性洁癖：一个**早于这个字段**启动的 daemon 会发来不带它的回复，如果解析失败，那就把「我不知道我是谁」变成了「这个 daemon 坏了」——正好和这个字段的目的相反。
+- 一次 `stat` 不放在每请求的路径上：`self_build()` 用 `OnceLock` 解析一次。
+- `compare_builds` 三态：`Same` / `Stale { daemon, mine }` / `Unreported`。`Unreported` 不当作「未知所以放过」——它意味着那个 daemon 比这个二进制旧，处置方式一样是重启。
+
+`doctor` 因此从 `probe`（只回答「有人在听」）改成发一个真请求（一条命中不了的查询，取一行），因为「谁在回答」只有真请求能说：
+
+```text
+daemon   up · /tmp/fastfind-….sock · STALE BUILD
+         running 2026-12-12 21:44 · 2.0 MB
+         this binary is 2026-12-13 22:34 · 2.0 MB
+         restart it to use this one: quit the window, or `fastfind serve`
+```
+
+本机现在报的是 `build not reported` —— 那个 daemon 早于这个字段，所以它确实是旧的，这行输出是准确的。用一个临时库起新 daemon 验证过另一半：`build matches`，且搜索不再打提示。搜索路径（`cmd_search`）在 `Stale` 时打一行 `note:` 到 stderr，`--json` 的 stdout 仍然可解析。
+
+三条测试：老回复（无字段）必须能解析、比较按大小与 mtime、以及「daemon 说了但我这边说不出来」也算 `Stale` 而不是 `Same`。

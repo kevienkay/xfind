@@ -1161,6 +1161,19 @@ fn cmd_search(argv: &[String]) -> i32 {
         };
         match ipc::query(&db, &ireq) {
             Ok(reply) if reply.ok => {
+                // Same reasoning as `doctor`, on the path people actually use:
+                // a query answered by an older binary is not the result this
+                // binary would have produced. One line, on stderr, so `--json`
+                // on stdout stays parseable.
+                if let ipc::BuildState::Stale { daemon, .. } =
+                    ipc::compare_builds(reply.build.as_ref(), ipc::Build::of_current_exe().as_ref())
+                {
+                    eprintln!(
+                        "note: the daemon is running an older build ({}); \
+                         restart it to search with this one",
+                        fmt_build(&daemon)
+                    );
+                }
                 if let Some(resp) = reply.response {
                     render(&resp, None, &args);
                     return 0;
@@ -2557,6 +2570,15 @@ fn cmd_stats(argv: &[String]) -> i32 {
 ///
 /// Exit code 0 when nothing is wrong, 1 when something is, so this is also the
 /// check a script can run.
+/// A build identity as one line: when it was written, and how big it is.
+///
+/// The path is left out on purpose. It is almost always the same path, and the
+/// case this is for is the one where it is *not* the same file any more — the
+/// size and the mtime are what changed.
+fn fmt_build(b: &ipc::Build) -> String {
+    format!("{} · {}", fmt_time(b.mtime), human_bytes(b.size))
+}
+
 fn cmd_doctor(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
@@ -2614,7 +2636,43 @@ fn cmd_doctor(argv: &[String]) -> i32 {
     // the file is the answer that is wrong exactly when it matters.
     let ep = ipc::endpoint(&db);
     if ipc::probe(&ep).is_ok() {
-        println!("daemon   up · {}", ep.display());
+        // A probe answers "is something listening". This line has to answer
+        // "is it running this binary", and only a real request can say that —
+        // so ask for one row of a query that matches nothing.
+        let theirs = ipc::query(&db, &ipc::Request::new("zzzznotfound"))
+            .ok()
+            .and_then(|r| r.build);
+        let mine = ipc::Build::of_current_exe();
+        match ipc::compare_builds(theirs.as_ref(), mine.as_ref()) {
+            ipc::BuildState::Same => {
+                println!("daemon   up · {} · build matches", ep.display());
+            }
+            ipc::BuildState::Stale { daemon, mine } => {
+                // Not a wording problem: a daemon is a process, and a process
+                // that started before the last `cargo build` is not the code
+                // anybody is reading. Every measurement taken through it is a
+                // measurement of the old binary.
+                println!("daemon   up · {} · STALE BUILD", ep.display());
+                println!("         running {}", fmt_build(&daemon));
+                println!(
+                    "         this binary is {}",
+                    mine.as_ref()
+                        .map(fmt_build)
+                        .unwrap_or_else(|| "unknown".into())
+                );
+                println!(
+                    "         restart it to use this one: quit the window, or `fastfind serve`"
+                );
+                problems += 1;
+            }
+            ipc::BuildState::Unreported => {
+                println!("daemon   up · {} · build not reported", ep.display());
+                println!(
+                    "         it predates this check, so it is older than this binary — restart it"
+                );
+                problems += 1;
+            }
+        }
     } else {
         println!("daemon   down — every query loads the snapshot itself");
         println!("         start it with `fastfind serve`");
