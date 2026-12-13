@@ -5,7 +5,8 @@
 - **分层保留**：文件名搜索与全文搜索是两个引擎，通过 File Identity 与 Unified Search API 整合。这一点方案是对的，实现也照做了。
 - **三处做了不同的选择**，都有测量依据：扩展名不单独建列、元数据不建倒排索引、快照仍是单文件。
 - **补齐了三层**：`FileIdentity`、`Tantivy` 内容索引、`Unified Search API`。
-- **推迟了一处**：Tauri + Svelte UI。它的输入契约（`search --json`）已经就位，接 UI 时不需要动引擎。
+- **换了一处做法**：桌面 UI 没有用 Tauri + Svelte，用的是 **GPUI**（见 `docs/PHASE7.md`–`PHASE10.md`）。理由是延迟和依赖：这个产品的卖点是「按一次热键，4 ms 出结果」，而 WebView 起一个窗口、过一次 JS 桥的时间比查询本身大两个数量级。`search --json` 这个契约仍然在，只是 UI 不走它，走的是 IPC。
+- **这份文档是一份快照**，写于「两个引擎 + 统一 API」那一轮。此后代码又走了很多轮（见 `docs/ROADMAP.md`），下面凡是与现状不符的地方以 ROADMAP 为准 —— 尤其 §6 的阶段表和 §7 的缺口清单，保留原样是为了留下当时的判断。
 
 ---
 
@@ -13,7 +14,7 @@
 
 | 方案模块 | 实现位置 | 状态 |
 |---|---|---|
-| Desktop UI（Tauri 2 + Svelte） | — | 未开始，见 §7 |
+| Desktop UI（Tauri 2 + Svelte） | `apps/ui`（GPUI，不是 Tauri） | 已换做法，见 PHASE7–10 |
 | Application API | `crates/app` | 本轮新增 |
 | Unified Search API | `crates/app`（`SearchRequest` / `SearchResponse`） | 本轮新增 |
 | Native Search | `crates/core`（table / index / eval / live / catchup） | Phase 0–4 已完成 |
@@ -173,7 +174,7 @@ pub enum SearchMode { Filename, FullText, Combined }
 | Phase 1 Native Search Engine | `docs/PHASE1.md`（活索引，单条变更 2 µs 可见） |
 | Phase 2 性能优化 | `docs/PHASE2.md`（停机追赶、`path:` 子树切片）、`PHASE3.md`、`PHASE4.md` |
 | Phase 3 Tantivy 全文 | `docs/PHASE5.md`（本轮） |
-| Phase 4 桌面 UI | 未开始 |
+| Phase 4 桌面 UI | `docs/PHASE7.md`–`PHASE10.md`（GPUI：窗口、虚拟列表、热键、单实例） |
 | Phase 5 跨平台 | 已有（macOS/Linux/Windows 同一引擎，平台层分离） |
 | Phase 6 Pro 功能 | 未开始（重复文件、大文件分析、保存搜索） |
 
@@ -183,9 +184,9 @@ pub enum SearchMode { Filename, FullText, Combined }
 
 ## 7. 已知缺口
 
-1. **UI**。Tauri 2 + Svelte 需要前端工具链；当前 `search --json` 就是它的契约（`results[].path/name/file_id/score/matched/snippet`、`mode`、`warnings`），接 UI 时只写展示层。
+1. ~~**UI**~~。已做，且没有走 Tauri —— 见上面第二条。
 2. **内容文档的 GC**。见 §4。
-3. **10M 落盘**。活索引每 10 秒写全量快照；10M 时需要追加日志 + 定期压实。
-4. **Windows 的 `size`/`modified` 缺口**。`USN_RECORD` 不含这两个字段（`docs/PHASE0.md` §4）。
+3. ~~**10M 落盘**~~。已做：普通变更加进 `delta.bin`（一条几百字节），攒到 60,000 条或 4 MB 才写一次快照；一次重建之后立刻发布基线并清空日志。1,000 个新文件只写 64 KB。
+4. ~~**Windows 的 `size`/`modified` 缺口**~~。已补：索引从 `$MFT` 的 FILE 记录读这两列，不是从 `USN_RECORD`。见 `docs/CROSS-PLATFORM.md` §4.1。
 5. **P1 提取器**。PDF / DOCX / XLSX / PPTX 需要真正的解析器；`extract.rs` 已把这类扩展名单独列出来，跳过时能说清原因。
 6. **分页与过滤的相互作用**。内容命中先取 `offset + limit` 条再按过滤器复核，过滤很严时某一页可能偏短；精确做法是把过滤条件下推到 Tantivy（ext/size/mtime 都是 fast field，可以做）。

@@ -4,7 +4,9 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**Phase 10 状态**：文件名引擎、活索引、停机追赶、全文引擎、统一搜索 API、常驻索引服务、GPUI 桌面窗口、全局热键唤出、组件库与虚拟列表、单实例与请求交接，全链路可用。
+**当前状态**：全链路可用，而且每一项都有实测或测试撑着 —— 文件名引擎、活索引与 `delta.bin`、停机追赶、全文引擎与 CJK bigram、内容索引自动跟随、统一搜索 API、常驻索引服务、GPUI 窗口（热键 / 菜单栏 / 右键菜单 / Tab 切换）、单实例与请求交接、登录启动、`doctor` 自检。
+
+本机（2026-12-13）跑的是整卷：**3,113,090 节点 / 287.6 MB 快照 / 410 MB 常驻**，冷启动 **0.19 s**（含重放 5 万条变更日志），`chrome` **0.3–6.7 ms**，`a` **32–37 ms**（2,034,041 个匹配，只给计数 + 索引序前 20）。
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 架构与方案文档的逐条对照：哪些照做、哪些换了做法、为什么
 - [`docs/PHASE0.md`](docs/PHASE0.md) — 索引结构、NTFS 引擎、搜索延迟
@@ -40,6 +42,11 @@ cargo build --release
 ./target/release/fastfind search  chrome --db ~/.fastfind
 ./target/release/fastfind bench
 ./target/release/fastfind verify
+./target/release/fastfind stats        # 规模、内存构成、roots
+
+# 自检：六行都是实测（真加载一次快照、真连一次 daemon、真抢一次锁、真问一次 launchd）
+./target/release/fastfind doctor
+./target/release/fastfind login on     # 登录启动；launchd 拒绝时会自己把窗口拉起来
 
 # 全文：先把文本抽出来建索引，再跨两个引擎搜
 ./target/release/fastfind content ~/Documents --db ~/.fastfind
@@ -100,28 +107,28 @@ a b   a | b   !a   (a|b) c
 | `crates/platform` | Windows NTFS（MFT + USN）、POSIX inode 遍历与 mtime 探测、文件变更监听（FSEvents / inotify / ReadDirectoryChangesW）、统一的 `FilesystemIndexer` 接口 |
 | `crates/content` | Tantivy 全文索引、CJK bigram 分词、文本提取与过滤、内容状态表 |
 | `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析；单实例锁与请求交接（`single`） |
-| `apps/cli` | `fastfind index\|content\|search\|serve\|catchup\|stats\|bench\|verify\|watch` |
-| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航、启动错误常驻条（`gpui-kit` 组件，见 PHASE9/10） |
+| `apps/cli` | `fastfind index\|content\|search\|serve\|catchup\|stats\|bench\|verify\|watch\|volumes\|login\|doctor\|config` |
+| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航、Tab 切换名字/内容、右键菜单、菜单栏、全局热键、登录启动、启动错误常驻条（`gpui-kit` 组件，见 PHASE9/10） |
 
 ## 验证
 
 ```bash
-cargo test --workspace                        # 132 tests
+cargo test --workspace --exclude fastfind-ui --all-targets   # 279 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），且不含测试 —— 单实例与交接逻辑在 `crates/app`，CI 会跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 10 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 279 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 
-- `size:` / `modified:` 在 Windows MFT 枚举路径下不可用 —— `USN_RECORD` 不含大小与时间戳，见 `docs/PHASE0.md` §4。
+- Windows 的 `size:` / `modified:` 现在是可用的：`USN_RECORD` 确实不含这两样，但索引是从 `$MFT` 的 FILE 记录里读的，不是从 USN 读的。见 `docs/CROSS-PLATFORM.md` §4.1。
 - **单字符查询仍是最坏情况**：`a` 3.8 ms @51.9 万节点（35.4 万候选，74% 的名字都命中）。时间一半在种子（扫 13.3 万个名字、物化 35.4 万个 id），一半在打分。见 `docs/PHASE4.md` §8。
 - 排序用到的深度是**存下来的**（1 字节/节点，519 KB @51.9 万），不是走父链算的 —— 因为 `--limit` 必须不影响答案，而父链行走是每候选约 10 次依赖加载。
 - 停机追赶只保证**名字**准确：探测命中的目录里，文件的 `size`/`mtime` 可能是旧值（改内容不动父目录 mtime）。`fastfind index` 刷新全部元数据。
 - macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
-- 目录移动会触发一次全量重建（111.8 ms @51.9 万节点）。
-- 活索引的落盘节奏是 10 秒一次，每次写全量快照；1000 万文件规模下需要改成增量日志。
+- 目录移动会触发一次全量重建（**2.09 s @3.07M 节点**）。这一次是语义上必须付的：一个目录换了父节点，它下面所有子树的连续区间都失效，没法局部修。变的是**谁来付** —— 写者付一次，然后立刻把基线发布出去并清空日志，所以不再每个启动的进程各付一遍。
+- 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。
 - 全文只覆盖 P0 文本格式（代码、Markdown、JSON/YAML、CSV/LOG、HTML/CSS）；PDF/Office 需要 P1 解析器。
 - 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。
-- 内容检索先取页再按过滤器复核，过滤很严时某一页可能偏短；精确做法是把条件下推到 Tantivy fast field。
+- 内容检索是**先过滤再截断**：早先「先取页再复核」在删掉一半文件后，默认查询只能看到应得的 45%。

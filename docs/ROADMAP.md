@@ -11,9 +11,9 @@
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。269 项测试绿（`cargo test --workspace --exclude fastfind-ui --all-targets`，本机数出来的；UI 另有 13 项），三平台 CI 全绿。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。**279 项测试绿**（`cargo test --workspace --exclude fastfind-ui --all-targets`），`apps/ui` 另有 **10** 项（`cargo test -p fastfind-ui`，需 nightly + Metal），三平台 CI 全绿。
 
-> 上一版这里写「283 项」，那个数字对不上任何一条命令：本机 `--all-targets` 是 269，加 doc test 是 272，Windows 那次 CI 的日志加起来是 263（还被新加的「跑六遍」那步抬高了 10）。以后这个位置一律连命令一起写。
+> 这里曾被写成「283 项」和「UI 另有 13 项」，两个都对不上任何一条命令：本机 `--all-targets` 是 269（后来是 279），`apps/ui` 里 `#[test]` 数出来是 10。：本机 `--all-targets` 是 269，加 doc test 是 272，Windows 那次 CI 的日志加起来是 263（还被新加的「跑六遍」那步抬高了 10）。以后这个位置一律连命令一起写。
 
 **稳态写入不再和索引大小成正比（D2，第 6 轮）。** 每个应用过的批次现在追加进 `native-index/delta.bin`，启动 = 基线 `snapshot.bin` + 重放日志；基线只在日志超过 60,000 条或 4 MB 时重写一次。实测：**1,000 个新文件写 64 KB，`snapshot.bin` 的 mtime 一动没动**；把日志灌满到 60,000 条（4 MB），`search --no-daemon` 从 169 ms 变成 185 ms（解码 1.9 ms + 应用 12.8 ms）。`kill -9` 之后 `verify` 通过、文件仍在——记录是按 FRN 的绝对 upsert/remove，重放两遍和一遍一样。
 
@@ -867,3 +867,21 @@ daemon   up · /tmp/fastfind-….sock · STALE BUILD
 本机现在报的是 `build not reported` —— 那个 daemon 早于这个字段，所以它确实是旧的，这行输出是准确的。用一个临时库起新 daemon 验证过另一半：`build matches`，且搜索不再打提示。搜索路径（`cmd_search`）在 `Stale` 时打一行 `note:` 到 stderr，`--json` 的 stdout 仍然可解析。
 
 三条测试：老回复（无字段）必须能解析、比较按大小与 mtime、以及「daemon 说了但我这边说不出来」也算 `Stale` 而不是 `Same`。
+
+**P0-4 —— 文档回到能当资产用的状态。** 这个仓库的文档一直是重要资产，所以它过期比没有更糟：README 写着 `132 tests`、`Phase 10`、「10 秒写全量快照」、「Windows 的 `size:`/`modified:` 不可用」、「UI 不含测试」、「内容检索先取页再过滤」——**六条里有五条是错的**，而每一条都会被下一个人当成事实。
+
+改的方式是「每条都指到证据」，不是把数字换成新数字：
+
+| 原来 | 现在 |
+|---|---|
+| `132 tests` | **279**，并附上产生它的命令 |
+| `UI 不含测试` | `apps/ui` 里有 **10** 项（`cargo test -p fastfind-ui`）——原来的「13 项」也是错的，是数出来的 |
+| 活索引每 10 秒写全量快照 | 普通变更加进 `delta.bin`（几百字节），攒到 60,000 条 / 4 MB 或一次重建才写快照；1,000 个新文件只写 64 KB |
+| 目录移动 111.8 ms @51.9 万节点 | **2.09 s @3.07M 节点**，并且说明了「这次重建是必须的，变的是谁来付」 |
+| Windows `size:`/`modified:` 不可用 | 可用——索引读的是 `$MFT` 的 FILE 记录，不是 `USN_RECORD` |
+| 内容检索先取页再过滤 | 已改成先过滤再截断（旧做法在删掉一半文件后只能看到应得的 45%） |
+| `Phase 10 状态` | 现状 + 本机实测（3,113,090 节点 / 287.6 MB / 冷启动 0.19 s / `chrome` 0.3–6.7 ms） |
+
+`ARCHITECTURE.md` 里「Desktop UI 未开始 / Tauri」和 `CROSS-PLATFORM.md` §5 的「还没做」也一起处理了。前者换成了 GPUI 并说明为什么（WebView 起窗口过一次 JS 桥比查询本身大两个数量级），同时在开头加了一句「这份文档是某一轮的快照，§6/§7 保留原样是为了留下当时的判断」——**把过期文档整篇改写会抹掉它作为记录的价值**，标明时效比删掉诚实。后者的测量仍然成立（目录 stat 冷热差 25 倍），只有结论过期，所以加了一行时效说明。
+
+README 里的每条命令都真跑了一遍（临时库，`stats`/`verify`/`bench`/`search`/`--filter`/`--json`/`doctor`/`volumes`/`config`/`catchup` 全部 exit 0 且输出合理）。这一条比看起来重要：**文档里不能跑的命令和写错的数字是同一种错**。
