@@ -64,7 +64,9 @@ use fastfind_core::VolumeId;
 
 /// Tantivy's own directory name inside the app's data dir, per doc §8.2.
 pub const INDEX_DIR: &str = "tantivy";
-const STATE_FILE: &str = "content-state.bin";
+/// The state table's file name. Public because `doctor` reads the counts
+/// without opening Tantivy, and one copy of a path is one copy to keep right.
+pub const STATE_FILE: &str = "content-state.bin";
 const VOLUME_FILE: &str = "volume.bin";
 const DEFAULT_WRITER_BUDGET: usize = 64 << 20;
 

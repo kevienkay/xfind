@@ -115,6 +115,25 @@ impl Sandbox {
         panic!("daemon did not come up:\n{}", self.daemon_said());
     }
 
+    /// The volume's content directory: `db/<volume>/content-index`, where the
+    /// volume name is derived from the root and so is not a constant.
+    fn content_dir(&self) -> Option<PathBuf> {
+        for ent in fs::read_dir(self.db()).ok()?.flatten() {
+            let c = ent.path().join("content-index");
+            if c.is_dir() {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// What the last content pass recorded, as `doctor` reads it.
+    fn pass_file(&self) -> String {
+        self.content_dir()
+            .map(|d| fs::read_to_string(d.join("content-last-pass")).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
     /// Everything the daemon printed, for a failure message.
     fn daemon_said(&self) -> String {
         let mut said = String::new();
@@ -131,8 +150,15 @@ impl Sandbox {
         // "the daemon did nothing", which is a guess, not an observation.
         if let Ok(rd) = fs::read_dir(self.db()) {
             for ent in rd.flatten() {
-                for name in ["content-pending.txt", "content-pass.log"] {
-                    let path = ent.path().join(name);
+                // The follower's list and log sit beside the content directory;
+                // the status files it and `content` write sit inside it.
+                for (sub, name) in [
+                    ("", "content-pending.txt"),
+                    ("", "content-pass.log"),
+                    ("content-index", "content-last-pass"),
+                    ("content-index", "content-follow-problem"),
+                ] {
+                    let path = ent.path().join(sub).join(name);
                     let text = fs::read_to_string(&path).unwrap_or_default();
                     if !text.trim().is_empty() {
                         said.push_str(&format!("\n--- {name} ---\n{text}"));
@@ -300,6 +326,66 @@ fn a_daemon_keeps_the_content_index_current_on_its_own() {
     panic!(
         "the content index never caught up:\n{body}\n{}",
         s.daemon_said()
+    );
+}
+
+/// The pass the daemon starts records itself, where `doctor` looks.
+///
+/// `doctor` could say where the content index lived but not whether it was
+/// current: the counts were in the daemon's memory and the only trace of a pass
+/// was a log nothing pointed at. The pass now writes `content-last-pass`, and
+/// the process that writes it is `content` — the same binary either way, which
+/// is exactly why this has to be tested through the daemon rather than by
+/// calling `content` and reading the file back.
+///
+/// The manual pass first is the control: without it, a file left over from a
+/// previous run would satisfy the assertion.
+#[test]
+fn a_pass_the_daemon_started_records_itself_where_doctor_reads() {
+    let mut s = Sandbox::new("pass-record");
+    s.index();
+    assert!(s.content().contains("1 indexed"));
+    assert!(
+        s.pass_file().contains("trigger manual"),
+        "a hand-run pass should say so:\n{}",
+        s.pass_file()
+    );
+
+    s.serve(1);
+    fs::write(
+        s.root().join("docs").join("balloon.txt"),
+        b"a zeppelin over the harbour\n",
+    )
+    .unwrap();
+
+    // Wait for the bookkeeping, not for a search hit: whether the words land in
+    // Tantivy is the other test's question. This one is about whether the
+    // number `doctor` prints comes from the process that did the work.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if s.pass_file().contains("trigger work-list") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pass = s.pass_file();
+    assert!(
+        pass.contains("trigger work-list"),
+        "the daemon's own pass never recorded itself:\n{pass}\n{}",
+        s.daemon_said()
+    );
+
+    let out = s.run(&["doctor"]);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        said.contains("last pass") && said.contains("trigger work-list"),
+        "doctor does not report the pass:\n{said}"
+    );
+    // And it reports the counts from the state table, which is what answers
+    // "how much is in there".
+    assert!(
+        said.contains("indexed ·") && said.contains("pending"),
+        "doctor does not report the counts:\n{said}"
     );
 }
 

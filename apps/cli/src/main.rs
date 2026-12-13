@@ -38,6 +38,13 @@ use fastfind_core::{
     search, snapshot, ApplyStats, Change, IndexBuilder, LiveIndex, Query, Snapshot, Strategy,
 };
 
+/// What the content index last did, and whether the follower has stopped.
+///
+/// Its own module because `doctor` is the reader and `content`/`serve` are the
+/// writers, and a status file that three call sites touch is easier to keep
+/// honest when the format is in one place.
+mod status;
+
 fn main() {
     restore_sigpipe();
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1743,6 +1750,11 @@ struct ContentFollower {
 struct FollowerState {
     root: PathBuf,
     db: PathBuf,
+    /// The volume's content directory — where `doctor` looks for the status
+    /// files, and where `content` writes them. Not the volume directory: the
+    /// work list and the pass log live one level up, and mixing the two is how
+    /// a status file ends up somewhere nobody reads.
+    cdir: PathBuf,
     /// The list handed to the last child. Rewritten before each spawn.
     list: PathBuf,
     /// Where that child's stderr went; kept so a failure has something to point
@@ -1778,6 +1790,7 @@ impl ContentFollower {
         let state = (interval_secs > 0 && has_index).then(|| FollowerState {
             root: root.to_path_buf(),
             db: db.to_path_buf(),
+            cdir: content_dir(&dir),
             list: dir.join("content-pending.txt"),
             log: dir.join("content-pass.log"),
             interval: Duration::from_secs(interval_secs),
@@ -1832,6 +1845,11 @@ impl ContentFollower {
                     if status.success() {
                         st.in_flight.clear();
                         st.attempts = 0;
+                        // The latch comes off here and only here: a manual
+                        // `content` can fix the staleness but not the follower,
+                        // and a problem cleared by someone else's success is a
+                        // problem that reappears with no explanation.
+                        status::Problem::clear(&st.cdir);
                     } else if status.code() == Some(CONTENT_NOT_YET) {
                         // The child ran, read the list, and found the files on
                         // disk but not in the snapshot it loaded: it started
@@ -1853,6 +1871,18 @@ impl ContentFollower {
                                 "note: {} path(s) stayed outside the index; dropping them",
                                 st.in_flight.len()
                             );
+                            // Visible to `doctor` too. The paths are gone from
+                            // the queue, so the log line above scrolls away and
+                            // the content index is silently incomplete for
+                            // those files until they change again.
+                            status::Problem::record(
+                                &st.cdir,
+                                &format!(
+                                    "{} path(s) stayed outside the index and were dropped; see {}",
+                                    st.in_flight.len(),
+                                    st.log.display()
+                                ),
+                            );
                             st.in_flight.clear();
                             st.attempts = 0;
                         }
@@ -1868,6 +1898,13 @@ impl ContentFollower {
                         );
                         // One retry is not worth it if the reason is not a lock:
                         // the same child would fail the same way every interval.
+                        // Said in a file as well as on the stream, because the
+                        // stream belongs to whoever started `serve` and may not
+                        // be attached to anything.
+                        status::Problem::record(
+                            &st.cdir,
+                            &format!("the content pass exited {status}; see {}", st.log.display()),
+                        );
                         st.in_flight.clear();
                         st.gave_up = true;
                     }
@@ -1903,6 +1940,10 @@ impl ContentFollower {
             Err(e) => {
                 eprintln!(
                     "note: cannot start a content pass ({e}); the content index will go stale"
+                );
+                status::Problem::record(
+                    &st.cdir,
+                    &format!("cannot start a content pass ({e}); the content index will go stale"),
                 );
                 st.gave_up = true;
                 self.pending.clear();
@@ -2158,6 +2199,9 @@ fn cmd_content(argv: &[String]) -> i32 {
     let mut on_disk: Vec<bool> = Vec::new();
     // Paths in that state, reported to the caller by exit code. See the constant.
     let mut not_yet = 0usize;
+    // Work-list paths that were gone from disk when the list was read. Hoisted
+    // out of the branch because the pass report records it too.
+    let mut gone = 0usize;
     let mut whole_index = false;
     if let Some(list) = args.flag("from") {
         // A work list, not a question: a path that no longer resolves was
@@ -2189,7 +2233,6 @@ fn cmd_content(argv: &[String]) -> i32 {
             on_disk.push(disk);
         }
         let mut found: Vec<u32> = Vec::with_capacity(paths.len());
-        let mut gone = 0usize;
         for (p, &disk) in paths.iter().zip(&on_disk) {
             match snap.resolve_path(p) {
                 Some(n) => found.push(n),
@@ -2210,6 +2253,21 @@ fn cmd_content(argv: &[String]) -> i32 {
             // Nothing to do is a normal outcome for a work list. Say it and
             // leave: running the collection pass over an empty list would make
             // every quiet minute rewrite the content index's metadata.
+            //
+            // Recorded before leaving, because it is still a pass: the daemon
+            // spawns one every interval, and a status file that only moves when
+            // something was indexed would age while passes kept running — which
+            // reads as "the follower is dead" to anyone looking at `doctor`.
+            status::Pass {
+                finished: now_unix(),
+                files: paths.len(),
+                indexed: 0,
+                skipped: 0,
+                failed: 0,
+                gone,
+                trigger: "work-list",
+            }
+            .write(&content_dir(&dir));
             if not_yet > 0 {
                 eprintln!(
                     "content: {} path(s) in {list} are on disk but not in the index yet ({not_yet} not yet, {gone} gone)",
@@ -2515,6 +2573,25 @@ fn cmd_content(argv: &[String]) -> i32 {
             num(collected as u64)
         );
     }
+    // What this pass did, for `doctor`. Written after the summary and before
+    // the exit code, so a pass that returns `CONTENT_NOT_YET` still reports
+    // itself: it indexed part of the list, and the part it indexed is real.
+    status::Pass {
+        finished: now_unix(),
+        files: considered,
+        indexed,
+        skipped,
+        failed,
+        gone,
+        trigger: if whole_index {
+            "whole-index"
+        } else if args.flag("from").is_some() {
+            "work-list"
+        } else {
+            "manual"
+        },
+    }
+    .write(&content_dir(&dir));
     // Some of the list was indexed and some was not there yet. The indexed ones
     // are done; the others are the caller's to ask about again.
     if not_yet > 0 {
@@ -2764,7 +2841,7 @@ fn cmd_doctor(argv: &[String]) -> i32 {
     // search is opt-in, and a machine without it is a working machine.
     let cdir = content_dir(&dir);
     if cdir.exists() {
-        println!("content  present · {}", cdir.display());
+        problems += report_content_state(&cdir);
     } else {
         println!("content  not built — `fastfind content <path>` builds it");
     }
@@ -2799,6 +2876,93 @@ fn cmd_doctor(argv: &[String]) -> i32 {
             if problems == 1 { "" } else { "s" }
         );
         1
+    }
+}
+
+/// The content block of `doctor`: how much is in the index, when it last moved,
+/// and whether the daemon has stopped keeping it fresh.
+///
+/// The counts come from the state table, not from Tantivy's `num_docs`, and the
+/// second reason is the real one: opening a 203 MB index to print a number
+/// would make an instant check slow — and the state table is the bookkeeping
+/// that says what *should* be there, which is the question ("is it current?")
+/// rather than a count of what is.
+///
+/// Returns how many problems it found, so `doctor` can keep one exit code.
+fn report_content_state(cdir: &Path) -> usize {
+    println!("content  present · {}", cdir.display());
+
+    // Pending and Processing are the two states that mean "known, not done". A
+    // non-zero count after a pass is the shape of a pass that was interrupted:
+    // the record was written, the document never was.
+    match fastfind_content::StateTable::load(&cdir.join(fastfind_content::STATE_FILE)) {
+        Ok(t) => {
+            let c = t.counts();
+            println!(
+                "         {} indexed · {} pending · {} skipped · {} failed",
+                num(c[2] as u64),
+                num((c[0] + c[1]) as u64),
+                num(c[3] as u64),
+                num(c[4] as u64)
+            );
+        }
+        // The index is there and the table is not: either a build from before
+        // the table existed, or a half-written file. Saying so beats printing
+        // four zeroes that look like an empty index.
+        Err(e) => println!("         counts unavailable ({e})"),
+    }
+
+    match status::Pass::read(cdir) {
+        Some(p) => {
+            let gone = if p.gone > 0 {
+                format!(" · {} gone", num(p.gone as u64))
+            } else {
+                String::new()
+            };
+            println!(
+                "         last pass {} · {} file(s) · {} indexed{gone} · trigger {}",
+                human_ago(p.finished),
+                num(p.files as u64),
+                num(p.indexed as u64),
+                p.trigger
+            );
+        }
+        None => {
+            println!("         no pass has recorded itself yet — run `fastfind content <path>`")
+        }
+    }
+
+    match status::Problem::read(cdir) {
+        Some(p) => {
+            println!(
+                "         ! follower stopped {}: {}",
+                human_ago(p.at),
+                p.what
+            );
+            1
+        }
+        None => 0,
+    }
+}
+
+/// "3m ago" for a unix timestamp, for one line of output.
+///
+/// A timestamp in the future is not an error worth reporting: it means the
+/// clock moved, or the file was written by a machine that disagrees. Saying
+/// "in 3 hours" would be worse than saying nothing about it.
+fn human_ago(at: i64) -> String {
+    if at <= 0 {
+        return "at an unknown time".into();
+    }
+    let d = now_unix() - at;
+    if d < 0 {
+        return "just now".into();
+    }
+    match d {
+        0..=59 => format!("{d}s ago"),
+        60..=3_599 => format!("{}m ago", d / 60),
+        3_600..=86_399 => format!("{}h ago", d / 3_600),
+        _ => format!("{}d ago", d / 86_400),
     }
 }
 
