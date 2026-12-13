@@ -207,6 +207,49 @@ impl Snapshot {
             .map(|&r| self.names.get(self.table.name[r as usize]))
     }
 
+    /// Drop roots that are not this volume's root, returning how many.
+    ///
+    /// A whole-volume index has exactly one root. Every other node the layout
+    /// treats as a root is a node whose parent is not in the table — the path
+    /// it was inserted under is not covered by this index. Keeping them costs
+    /// more than space: they are findable by name and answer with a bare file
+    /// name as their path, which is a result nobody can open.
+    ///
+    /// Called on load so that an index written by an older version heals
+    /// without a rescan. It never drops the last root: if this comparison is
+    /// wrong about some snapshot, the right failure is "nothing happened", not
+    /// "the index is empty".
+    pub fn drop_orphan_roots(&mut self) -> usize {
+        if self.roots.len() <= 1 {
+            return 0;
+        }
+        let sep = self.sep;
+        let mut keep: Vec<NodeId> = Vec::with_capacity(self.roots.len());
+        let mut dropped: Vec<NodeId> = Vec::new();
+        for &n in &self.roots {
+            // A node with no path is a node with no parent, and a path always
+            // contains the separator: `/`, `/Users/...`, `C:\...`. Testing
+            // that is safer than comparing against `roots[0]` — if the first
+            // root were itself an orphan, the comparison would keep the orphan
+            // and drop the real tree.
+            if self.path_of(n).as_bytes().contains(&sep) {
+                keep.push(n);
+            } else {
+                dropped.push(n);
+            }
+        }
+        if keep.is_empty() || dropped.is_empty() {
+            return 0;
+        }
+        for &n in &dropped {
+            self.table.mark_deleted(n);
+            self.table.flags[n as usize] &= !FLAG_ROOT;
+            self.tombs += 1;
+        }
+        self.roots = keep;
+        dropped.len()
+    }
+
     /// Does this snapshot describe `root`?
     pub fn describes(&self, root: &[u8]) -> bool {
         self.root_path().map(|r| r == root).unwrap_or(false)

@@ -263,8 +263,8 @@ impl<'a> Mutator<'a> {
     /// Close the batch: link late parents, purge deleted subtrees, and decide
     /// whether the index needs rebuilding.
     pub fn finish(mut self) -> ApplyStats {
+        let mut dropped = 0usize;
         if !self.pending.is_empty() {
-            let mut still = Vec::new();
             for (node, pfrn) in std::mem::take(&mut self.pending) {
                 match self.snap.table.node_for_frn(pfrn) {
                     Some(p) if p != node => {
@@ -282,11 +282,31 @@ impl<'a> Mutator<'a> {
                             self.snap.roots.retain(|&r| r != node);
                         }
                     }
-                    _ => still.push((node, pfrn)),
+                    _ => {
+                        // The parent is in neither this batch nor the table, so
+                        // the path was inserted under a directory this index
+                        // does not cover: a store the walk skips, or a
+                        // directory that was deleted before its child's event
+                        // arrived.
+                        //
+                        // Dropping is the honest answer. Keeping it as a root
+                        // made it *findable by name*, answering with a bare
+                        // file name as its path — a result nobody can open —
+                        // and every one of them grew `roots` forever: this
+                        // machine had 185 of them, up from 144 in a day.
+                        self.snap.table.mark_deleted(node);
+                        self.snap.tombs += 1;
+                        self.snap.roots.retain(|&r| r != node);
+                        self.snap.table.flags[node as usize] &= !FLAG_ROOT;
+                        if self.snap.table.is_dir_node(node) {
+                            // Its own children are just as unplaceable.
+                            self.purge.push(node);
+                        }
+                        dropped += 1;
+                    }
                 }
             }
-            self.stats.orphaned = still.len();
-            self.pending = still;
+            self.stats.orphaned = dropped;
         }
 
         if !self.purge.is_empty() {
@@ -505,6 +525,87 @@ mod tests {
             ctime: 0,
             attrs: 0,
         }
+    }
+
+    /// A node whose parent is in neither the batch nor the table is a node we
+    /// cannot place — not a root.
+    ///
+    /// It used to become one: `upsert` marks an unresolved parent as a root,
+    /// and `finish` left it there. On this machine that produced 185 roots on a
+    /// single-volume index, growing by about forty a day, every one of them a
+    /// file inside a store directory the walk skips (`.Spotlight-V100`). Each
+    /// was findable by name and answered with a bare file name as its path.
+    #[test]
+    fn an_upsert_under_a_directory_the_index_does_not_have_is_dropped() {
+        let mut live = LiveIndex::new(base());
+        let roots_before = live.read(|s| s.roots.len());
+
+        // Parent 4242 exists nowhere: this is a path under a skipped store.
+        let st = live.apply(&[up(99, 4242, "store.db")]);
+
+        assert_eq!(st.orphaned, 1, "one node could not be placed");
+        assert_eq!(st.inserted, 1, "it was inserted first, then dropped");
+        assert_eq!(
+            live.read(|s| s.roots.len()),
+            roots_before,
+            "an unplaceable node must not become a root"
+        );
+        assert_eq!(
+            names(&live, "store.db").len(),
+            0,
+            "and it must not be findable by name with a bare path"
+        );
+    }
+
+    /// An index written by the old rule carries a root for every node it could
+    /// not place — 185 of them on this single-volume index. Loading has to heal,
+    /// or `roots` keeps saying 185 forever and `verify` keeps saying `ok` about
+    /// it.
+    #[test]
+    fn loading_drops_a_root_that_has_no_path() {
+        let mut snap = base();
+        // Exactly what the old rule left behind: no parent, flagged a root, and
+        // therefore a path that is only its own name.
+        let nid = snap.names.intern(b"store.db");
+        let orphan = snap.table.push(777, NODE_NONE, nid, 0, 0, 0, 0, FLAG_ROOT);
+        snap.roots.push(orphan);
+        assert_eq!(snap.roots.len(), 2);
+
+        assert_eq!(snap.drop_orphan_roots(), 1);
+        assert_eq!(snap.roots.len(), 1);
+        assert!(snap.table.is_deleted(orphan));
+        // And the tree that does have paths is untouched.
+        assert!(snap.resolve_path(b"/docs/notes.md").is_some());
+    }
+
+    /// The case `pending` exists for, which must not regress into the rule
+    /// above: a child that arrives before its directory is *linked*, not
+    /// dropped. One pass over the batch is enough, because every upsert in it
+    /// has already happened by the time `finish` runs.
+    #[test]
+    fn a_child_that_arrives_before_its_parent_is_linked_not_dropped() {
+        let mut live = LiveIndex::new(base());
+        let roots_before = live.read(|s| s.roots.len());
+
+        let st = live.apply(&[
+            up(21, 20, "f.txt"),
+            Change::Upsert {
+                frn: 20,
+                parent_frn: 1,
+                name: "new".to_string(),
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+                attrs: ATTR_DIRECTORY,
+            },
+        ]);
+
+        assert_eq!(st.orphaned, 0, "the parent was in the same batch");
+        assert_eq!(live.read(|s| s.roots.len()), roots_before);
+        assert!(
+            live.read(|s| s.resolve_path(b"/new/f.txt").is_some()),
+            "the child should have been linked to the directory that followed it"
+        );
     }
 
     #[test]

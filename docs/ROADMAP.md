@@ -804,3 +804,43 @@ properties = runatload | inferred program
 测试 `a_change_made_while_the_daemon_was_down_reaches_the_content_index` 按失败形态设计：先起一次 daemon 再 `stop()`（要有 journal marker，否则下次会退回 pruned walk），**在没有任何进程看着的时候**改文件，再起 daemon，然后只等——全程不调 `content`。文件名不含 `zeppelin`，所以命中只可能来自内容。把种子去掉，它 26 秒后失败（验过）；有种子，1–2 秒通过。
 
 > 这一条值得记的是**为什么之前没被发现**：三轮 Windows 诊断都在追「子进程读不到那个文件」，而这是另一件事——文件从来没进过工作清单。前者是竞态，后者是漏账。竞态会自己好，漏账不会。
+
+**P0-3 —— `roots 185` 不是「没解释」，是一个每天都在长的泄漏。** 审阅把它列为「索引完整性没被解释」，但一个历史遗留物应该是常数。我上次记的是 144，这次是 185——**一天四十个**。所以先把它变成可读的：`stats` 现在在 `roots > 1` 时把每个根打印出来。
+
+看到的第一眼就定了性：这些根是**裸文件名**。
+
+```text
+  root      /
+  root      EC4A87E4-8DF1-4F81-B8FE-05E2A80C56C7.record
+  root      .store.db
+  root      journalAttr.89
+  root      tmp.spotlight.state
+  root      reverseDirectoryStore.updates
+```
+
+`store.db`、`journalAttr.89`、`tmp.spotlight.state` —— 全是 `.Spotlight-V100` 里的文件，而且重复出现。一个整卷索引的根应该是 `/`，多出来的每一个都是**父节点不在表里的节点**：路径打印成裸文件名，正是因为它的父链断了。
+
+机制在 `Mutator` 里，两处合起来：
+
+- `upsert` 遇到解析不到的 `parent_frn` 就 `unwrap_or(NODE_NONE)`，而 `NODE_NONE` 的节点一律 `FLAG_ROOT` 并推进 `snap.roots`；
+- `finish` 里对这批「父节点还没到」的节点重试一次（`pending`），**失败的原地留着当根**——`stats.orphaned` 只是在数它们，没有处置。
+
+于是每当重放看到一个**被遍历跳过的目录里**的文件（Spotlight 的 store 每秒都在改写），它就创建一个永远没有父的节点，而那个节点从此是一个根。它同时是**错误结果**：按名字能搜到，路径是一个打不开的裸文件名。
+
+两条规则，一起改：
+
+- **放不下的节点不是根。** `finish` 里解析失败的节点直接 tombstone，连同它自己的子树（`purge`），计入 `orphaned`。语义是「我们只索引被索引目录里的文件」——一个放不下的节点不能被打开，所以它也不该被返回。
+- **老索引自愈。** `Snapshot::drop_orphan_roots` 在 `load` 时跑一遍：路径里**没有分隔符**的根就是没有父的根（`/`、`/Users/...`、`C:\...` 一定带分隔符），删掉。判据特意不用「和 `roots[0]` 比」——万一第一个根本身是孤儿，那个比较会保住孤儿、删掉整棵树。而且永不删到空。
+
+实测（本机，一次 `stats` 就触发自愈）：
+
+| | 之前 | 之后 |
+|---|---|---|
+| `roots` | 185 | **1** |
+| `verify` | `ok · 3,110,715 nodes · 184 roots` | `ok · 3,112,715 nodes · 1 roots · all chains terminate` |
+
+`doctor` 现在也检查这一条：根不是 1 就打印「N roots on a whole-volume index (expected 1)」并计入失败，而不是让一个没人看的数字继续躺在 `stats` 里。
+
+三条测试：放不下的节点不成为根、同批次里子节点先到仍然会被链接（`pending` 那条路不能回归）、老索引里的裸名根在 load 时被清掉。第三条特意断言 `/docs/notes.md` 仍然可解析——删错东西的代价比不删大。
+
+> 这一条和 P0-2 是同一个病：**磁盘上的索引被一个跑着旧代码的 daemon 继续污染。** 自愈只在 `load` 时发生，而那个 daemon 从 12-12 21:44 起就没重启过，它的 `finish` 还是旧规则。所以「运行中的东西」和「磁盘上的东西」不是同一个东西——这正是审阅给这一轮起的名字。

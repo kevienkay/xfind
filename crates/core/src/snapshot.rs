@@ -308,7 +308,7 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     );
     mark("by-name-csr");
 
-    Ok(Snapshot {
+    let mut snap = Snapshot {
         volume_id,
         generation,
         built_at,
@@ -320,7 +320,13 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
         delta,
         tombs,
         dir_end,
-    })
+    };
+    // An index written before the orphan rule existed carries a root for every
+    // node whose parent was missing. Healing here rather than at the next
+    // rescan means `stats` stops lying about `roots` the moment the binary is
+    // replaced.
+    snap.drop_orphan_roots();
+    Ok(snap)
 }
 
 // ------------------------------------------------------------------ io ----

@@ -2490,6 +2490,18 @@ fn cmd_stats(argv: &[String]) -> i32 {
     println!("  files     {}", num(s.files as u64));
     println!("  dirs      {}", num(s.dirs as u64));
     println!("roots       {}", snap.roots.len());
+    if snap.roots.len() > 1 {
+        // A whole-volume index has one root. Every extra one is a node whose
+        // parent is not in the table — an orphan — and the DFS layout has no
+        // choice but to start a subtree there. The count alone is a number
+        // nobody can act on; the paths are a list somebody can.
+        for &n in snap.roots.iter().take(20) {
+            println!("  root      {}", snap.path_of(n));
+        }
+        if snap.roots.len() > 20 {
+            println!("  … {} more", snap.roots.len() - 20);
+        }
+    }
     println!(
         "names       {} unique (arena {}, hash {})",
         num(s.names as u64),
@@ -2576,6 +2588,18 @@ fn cmd_doctor(argv: &[String]) -> i32 {
                     )
                 }
             );
+            // One root is the only correct number for a whole-volume index. Loading
+            // now heals the ones an older build left behind, so this can only fire
+            // if something is still creating them — which is worth a failed check
+            // rather than a number nobody looks at.
+            if snap.roots.len() != 1 {
+                println!(
+                    "         {} roots on a whole-volume index (expected 1) — nodes with \
+                 no parent; `fastfind stats` lists them",
+                    snap.roots.len()
+                );
+                problems += 1;
+            }
             println!("         {}", snap_path.display());
         }
         Err(e) => {
