@@ -551,6 +551,18 @@ struct Resumed {
     /// describes what this process holds and the log's records are expensive to
     /// replay again. `serve` publishes the baseline once when this is set.
     replay_rebuilt: bool,
+    /// Files the catch-up found changed while nothing was watching.
+    ///
+    /// The content index has no journal of its own: it learns about a change
+    /// only when the live watcher hands it a batch, and nothing was watching
+    /// while the daemon was down. So these paths are the difference between
+    /// "the name index caught up" and "the content index did too" — without
+    /// them the file is findable by name and invisible to full text until it
+    /// happens to change again.
+    ///
+    /// Resolved *after* the batch is applied, because a rebuild renumbers nodes
+    /// and the ids a change carries are only meaningful before it.
+    touched: Vec<PathBuf>,
     /// Where the time went, in the order it was spent. Measured always — four
     /// `Instant` reads against a 15-second operation — and printed only when
     /// asked for, because the summary line is what people read.
@@ -644,6 +656,10 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
             took: started.elapsed(),
             rebuilt,
             replay_rebuilt: false,
+            // A full scan re-read every file, so nothing is "changed but not
+            // yet indexed": the content pass that follows will find whatever
+            // is new on its own.
+            touched: Vec::new(),
             phases: [("load", Duration::ZERO); 4],
         })
     };
@@ -784,6 +800,26 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
         live.apply(&changes);
     }
     let apply = t.elapsed();
+    // What the catch-up changed, as paths. Taken from the table rather than
+    // from the journal's own path list so that every strategy yields the same
+    // thing: a replay, a pruned walk and a USN journal all end up as `Change`s,
+    // and only the applied table knows where a node lives.
+    let touched: Vec<PathBuf> = if changes.is_empty() {
+        Vec::new()
+    } else {
+        live.read(|s| {
+            changes
+                .iter()
+                .filter_map(|c| match c {
+                    Change::Upsert { frn, .. } => s
+                        .table
+                        .node_for_frn(*frn)
+                        .map(|n| PathBuf::from(s.path_of(n))),
+                    Change::Remove { .. } => None,
+                })
+                .collect()
+        })
+    };
     let t = Instant::now();
     if !changes.is_empty() {
         match log.append(&changes) {
@@ -816,6 +852,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
         took: started.elapsed(),
         rebuilt: false,
         replay_rebuilt,
+        touched,
         phases: [
             ("load", load),
             ("walk", walk),
@@ -1423,6 +1460,9 @@ fn cmd_serve(argv: &[String]) -> i32 {
             // record that caused it is still in the log, so publish the result
             // before the next reader pays it again.
             resumed.replay_rebuilt,
+            // What the catch-up found: the content index has no journal, so
+            // this list is the only way it learns about the downtime.
+            resumed.touched,
         ) {
             writers.push(w);
         }
@@ -1511,6 +1551,7 @@ fn spawn_writer(
     db: &Path,
     content_interval: u64,
     publish_first: bool,
+    touched: Vec<PathBuf>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
@@ -1532,7 +1573,7 @@ fn spawn_writer(
             // holds the content index read-only on purpose (that is what lets
             // `fastfind content` run at all while the app is up), so writing to
             // it from this thread would undo E2.
-            let mut content = ContentFollower::new(&db, &root, content_interval);
+            let mut content = ContentFollower::new(&db, &root, content_interval, &touched);
             // The write here is two very different things, and the gate is
             // about the second one. Appending a batch to the change log costs
             // bytes proportional to the batch — that happens every time. The
@@ -1665,7 +1706,13 @@ struct FollowerState {
 }
 
 impl ContentFollower {
-    fn new(db: &Path, root: &Path, interval_secs: u64) -> Self {
+    ///
+    /// `initial` is the catch-up's work list: files that changed while the
+    /// daemon was down. It seeds `pending` *and* makes the first pass due
+    /// immediately — waiting a full interval would leave the content index
+    /// stale for exactly as long as it was already stale, which is the state
+    /// this parameter exists to end.
+    fn new(db: &Path, root: &Path, interval_secs: u64, initial: &[PathBuf]) -> Self {
         let dir = volume_dir(db, root);
         // The index is optional: a machine that never ran `content` has nothing
         // to keep fresh, and creating the index here would be the daemon
@@ -1678,17 +1725,26 @@ impl ContentFollower {
             log: dir.join("content-pass.log"),
             interval: Duration::from_secs(interval_secs),
             // The first pass waits a full interval: startup is not the moment to
-            // spawn a second process that loads a 280 MB snapshot.
-            last: Instant::now(),
+            // spawn a second process that loads a 280 MB snapshot. Unless there
+            // is a work list, in which case the wait is already over.
+            last: if initial.is_empty() {
+                Instant::now()
+            } else {
+                Instant::now()
+                    .checked_sub(Duration::from_secs(interval_secs))
+                    .unwrap_or_else(Instant::now)
+            },
             child: None,
             in_flight: Vec::new(),
             attempts: 0,
             gave_up: false,
         });
-        Self {
+        let mut this = Self {
             state,
             pending: Vec::new(),
-        }
+        };
+        this.note(initial);
+        this
     }
 
     /// Remember the text files a batch touched.
@@ -3337,6 +3393,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
             took: Duration::ZERO,
             rebuilt,
             replay_rebuilt: false,
+            touched: Vec::new(),
             phases: [("load", Duration::ZERO); 4],
         }
     } else {

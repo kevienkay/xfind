@@ -150,6 +150,21 @@ impl Sandbox {
         fastfind_app::ipc::probe(&fastfind_app::ipc::endpoint(&self.db())).is_ok()
     }
 
+    /// Stop the daemon and wait for it to be gone.
+    ///
+    /// `kill` alone is not enough: the second `serve` takes the volume lock, and
+    /// a process that has been signalled but not reaped still holds it.
+    fn stop(&mut self) {
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && self.is_serving() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Wait until a process that starts *now* can see the change.
     ///
     /// Not "until the daemon has saved": since the change log, a save is not
@@ -284,6 +299,61 @@ fn a_daemon_keeps_the_content_index_current_on_its_own() {
     }
     panic!(
         "the content index never caught up:\n{body}\n{}",
+        s.daemon_said()
+    );
+}
+
+/// A change made while the daemon was down is still a change.
+///
+/// The content index has no journal of its own. It learns about a file only
+/// when the live watcher hands it a batch, and nothing was watching during the
+/// downtime — the live stream starts at *now*, so an edit made before it exists
+/// is invisible to it. The name index caught up: FSEvents replay, `catch_up` and
+/// the USN journal all produce `Change`s. Those `Change`s were counted and
+/// applied and then forgotten, because `ContentFollower` is created afterwards
+/// with an empty queue.
+///
+/// The failure is easy to miss because it is not stable: if the watcher happens
+/// to deliver the same edit as well, the file gets indexed anyway and the test
+/// passes for the wrong reason. So the daemon is stopped first, and the edit is
+/// made with nothing running.
+#[test]
+fn a_change_made_while_the_daemon_was_down_reaches_the_content_index() {
+    let mut s = Sandbox::new("downtime");
+    s.index();
+    assert!(s.content().contains("1 indexed"));
+
+    // One daemon, stopped again. Without this the checkpoint has no journal
+    // marker, the next start falls back to a pruned walk, and the change would
+    // still be found — the seed is what is under test, not the strategy.
+    s.serve(1);
+    s.stop();
+    assert!(!s.is_serving(), "the daemon is still answering");
+
+    fs::write(
+        s.root().join("docs").join("notes.txt"),
+        b"a zeppelin over the harbour\n",
+    )
+    .unwrap();
+
+    s.serve(1);
+
+    // No `content` call anywhere below. The only writer is the daemon's own
+    // follower, and the only thing that can tell it about this edit is the
+    // catch-up's work list.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut body = String::new();
+    while Instant::now() < deadline {
+        let out = s.run(&["search", "zeppelin", "--mode", "fulltext", "--json"]);
+        body = String::from_utf8_lossy(&out.stdout).into_owned();
+        if body.contains("notes.txt") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!(
+        "an edit made while the daemon was down never reached the content \
+         index:\n{body}\n{}",
         s.daemon_said()
     );
 }

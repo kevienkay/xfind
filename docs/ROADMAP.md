@@ -786,3 +786,21 @@ properties = runatload | inferred program
 顺带一个数据点，它验证了第 8 轮 P1 的另一半：这次 `doctor` 报的是 `+173 change(s) replayed from the log`，半小时前是 `+42,941`。日志在 3.78 MB 处撞上 4 MB 上限（`DELTA_MAX_BYTES`），守护进程保存一次并清空。`snapshot.bin` 的 `built` 时间**没有变**——那是「最后一次全盘扫描」的时间，由 `IndexBuilder::finish` 写入，增量保存不刷新它，这是对的，不是 bug。清空之后冷启动 **0.19 / 0.18 s**（第一次 0.26 s 是页缓存冷的），回到纯加载的地板：日志在这个规模上已经完全落在噪声里。
 
 > 至此 `docs/ROADMAP.md` 里**没有未验收项了**。剩下的只有两件本来就只能靠手感的事：热键/托盘的日常体感，以及「重启后按一次热键」这种一次性确认。
+
+### 第 9 轮：freshness / truth
+
+> 一次外部审阅给出的判断是：功能面已经够了，问题变成「正在运行的东西」和「磁盘上的东西」是不是同一个东西。下面按它排的 P0 顺序做，每条都要能自己验。
+
+**P0-1 —— 停机期间的变化，现在会被内容索引追上。** 这是本轮唯一一个**正确性** bug，而且它的形态比「失败」更难发现：**有时能追上，有时不能**。
+
+原因在两条路径的交界处：内容索引没有自己的日志，它只在实时 watcher 递来批次时才知道文件变了（`Watch::watch` 用 `notify` 的 `RecommendedWatcher`，FSEvents 流从**创建那一刻**开始，不重放历史）。而停机期间的变化只有启动时的 catch-up 看得到——`resume_index` 把它们应用进原生索引，然后只留下四个计数（`changes`/`upserts`/`removes`/`pruned_dirs`）。`ContentFollower` 是在这之后才构造的，`pending` 是空的。于是：名字索引知道文件变了，内容索引不知道。如果 watcher 碰巧也投递了同一次修改，它就会「自己好了」——这就是为什么它时好时坏。
+
+修法是把 catch-up 的结果**变成路径交出去**，而不是只交计数：
+
+- `Resumed` 新增 `touched: Vec<PathBuf>`，在 `live.apply` **之后**从表里解析（`table.node_for_frn` → `path_of`）——不能从 journal 的 path 列表拿，因为那只有 FSEvents 有；三种策略（FSEvents 重放、pruned walk、USN）最后都落成 `Change`，只有应用后的表知道节点在哪。必须在 apply 之后，因为一次重建会重新编号。
+- `ContentFollower::new` 多一个 `initial: &[PathBuf]`：种进 `pending`，并且把 `last` 往回拨一个间隔，让第一次 pass **立刻**到期。否则内容索引会继续旧上整整一个间隔（默认 30 秒），那正是这个参数要结束的状态。
+- 全量扫描那条路给空列表：它重读了每个文件，没有「变了但还没索引」这回事。
+
+测试 `a_change_made_while_the_daemon_was_down_reaches_the_content_index` 按失败形态设计：先起一次 daemon 再 `stop()`（要有 journal marker，否则下次会退回 pruned walk），**在没有任何进程看着的时候**改文件，再起 daemon，然后只等——全程不调 `content`。文件名不含 `zeppelin`，所以命中只可能来自内容。把种子去掉，它 26 秒后失败（验过）；有种子，1–2 秒通过。
+
+> 这一条值得记的是**为什么之前没被发现**：三轮 Windows 诊断都在追「子进程读不到那个文件」，而这是另一件事——文件从来没进过工作清单。前者是竞态，后者是漏账。竞态会自己好，漏账不会。
