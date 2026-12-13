@@ -113,12 +113,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 279 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 282 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 10 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 279 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 10 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 282 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 
@@ -128,7 +128,7 @@ UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 10 项
 - 停机追赶只保证**名字**准确：探测命中的目录里，文件的 `size`/`mtime` 可能是旧值（改内容不动父目录 mtime）。`fastfind index` 刷新全部元数据。
 - macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
 - 目录移动会触发一次全量重建（**2.09 s @3.07M 节点**）。这一次是语义上必须付的：一个目录换了父节点，它下面所有子树的连续区间都失效，没法局部修。变的是**谁来付** —— 写者付一次，然后立刻把基线发布出去并清空日志，所以不再每个启动的进程各付一遍。
-- 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。
+- 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。撞上上限的那一次不等 `--save-interval`：上限之后最多一分钟就写（`CAP_SAVE_GAP`），否则一次 `cargo build` 就能把 6 万条的上限顶到 8 万条。
 - 全文只覆盖 P0 文本格式（代码、Markdown、JSON/YAML、CSV/LOG、HTML/CSS）；PDF/Office 需要 P1 解析器。
 - 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。
 - 内容检索是**先过滤再截断**：早先「先取页再复核」在删掉一半文件后，默认查询只能看到应得的 45%。

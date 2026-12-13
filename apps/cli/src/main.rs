@@ -1548,6 +1548,47 @@ const DELTA_MAX_BYTES: u64 = 4 << 20;
 /// tests would have to generate 130k changes to see a save.
 const SAVE_MIN_CHANGES: usize = 0;
 
+/// The shortest gap between two rewrites that the cap asked for.
+///
+/// The cap says *when* a rewrite is owed; this says how often it can be paid.
+/// A burst that crosses the cap twice in ten seconds must not rewrite 289 MB
+/// twice, so the cap buys a minute, not an exemption.
+const CAP_SAVE_GAP: Duration = Duration::from_secs(60);
+
+/// Whether this turn of the writer loop should publish the baseline.
+///
+/// Two conditions, and they are not the same kind of thing.
+///
+/// `over` is the budget: the log has grown past what a start can afford to
+/// replay, so a rewrite is *owed*. Below it, nothing is written however long the
+/// log sits there — replaying 100 records is cheaper than rewriting 289 MB, and
+/// that is the whole reason the change log exists.
+///
+/// `save_every` then debounces the payment, and it used to be the only answer
+/// for both cases. That is how this machine came to hold 78,340 records in a
+/// 60,000-record log: one `cargo build` writes thousands of files in a minute,
+/// the gate only looked every five, and a cap that was crossed at t=0 was paid
+/// for at t=300 with whatever had accumulated by then. The overshoot was cheap
+/// (replay is flat at ~0.4 µs a record — 0.21 s for 78,340 against 0.18 s for
+/// 173) but a bound a burst can exceed by 30% is not a bound, and the number in
+/// `doctor` then needs an explanation it should not need.
+///
+/// So the cap gets its own floor, and it is shorter: a minute, not the
+/// interval. Still a floor — a burst that crosses the cap twice in ten seconds
+/// must not rewrite 289 MB twice.
+fn save_due(
+    changes: usize,
+    bytes: u64,
+    min_changes: usize,
+    since_last: Duration,
+    save_every: u64,
+) -> bool {
+    let cap_hit = changes >= DELTA_MAX_CHANGES || bytes >= DELTA_MAX_BYTES;
+    let over = cap_hit || (min_changes > 0 && changes >= min_changes);
+    (over && since_last >= Duration::from_secs(save_every.max(1)))
+        || (cap_hit && since_last >= CAP_SAVE_GAP)
+}
+
 /// Follow one volume's filesystem and persist its snapshot periodically.
 ///
 /// One of these per volume: a watcher is bound to a single root, and a save is
@@ -1632,7 +1673,7 @@ fn spawn_writer(
                         if let Err(e) = log.append(&changes) {
                             if !log_broken {
                                 eprintln!(
-                                    "cannot append to the change log ({e});                                      changes are in memory and in the journal only"
+                                    "cannot append to the change log ({e}); changes are in memory and in the journal only"
                                 );
                                 log_broken = true;
                             }
@@ -1647,13 +1688,16 @@ fn spawn_writer(
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let over = log.changes() >= DELTA_MAX_CHANGES
-                    || log.bytes() >= DELTA_MAX_BYTES
-                    || (min_changes > 0 && log.changes() >= min_changes);
                 // `publish_now` ignores the interval on purpose: it is not about
                 // volume, it is about a layout the log cannot represent.
-                if publish_now || (over && last_save.elapsed() >= Duration::from_secs(save_every.max(1)))
-                {
+                let due = save_due(
+                    log.changes(),
+                    log.bytes(),
+                    min_changes,
+                    last_save.elapsed(),
+                    save_every,
+                );
+                if publish_now || due {
                     match live.save(&snap_path) {
                         // Only after the baseline is renamed into place: the
                         // log is what covers the window between the two, and
@@ -4519,6 +4563,66 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A burst is what broke the cap. `cargo build` writes thousands of files
+    /// in a minute, and the gate used to look only every five — so the log ran
+    /// 30% past the budget it exists to enforce, and `doctor` reported a number
+    /// that needed explaining.
+    #[test]
+    fn a_log_that_crosses_the_cap_is_rewritten_without_waiting_the_interval() {
+        let interval = DEFAULT_SAVE_INTERVAL;
+        // Under the budget, nothing is written however long it has been: that
+        // is the trade the change log exists to make.
+        assert!(!save_due(
+            100,
+            8_000,
+            0,
+            Duration::from_secs(3_600),
+            interval
+        ));
+        // At the cap, a minute is enough — the interval is not consulted.
+        assert!(save_due(DELTA_MAX_CHANGES, 0, 0, CAP_SAVE_GAP, interval));
+        // A long `--save-interval` does not hold the cap hostage either. That
+        // is the regression: 300 s of it, and 78,340 records in the log.
+        assert!(save_due(DELTA_MAX_CHANGES, 0, 0, CAP_SAVE_GAP, 3_600));
+        // And the byte gate is a cap too — long names, fewer records.
+        assert!(save_due(0, DELTA_MAX_BYTES, 0, CAP_SAVE_GAP, interval));
+        // Just under both, the same elapsed time changes nothing.
+        assert!(!save_due(
+            DELTA_MAX_CHANGES - 1,
+            DELTA_MAX_BYTES - 1,
+            0,
+            CAP_SAVE_GAP,
+            interval
+        ));
+    }
+
+    /// The cap buys a minute, not an exemption. A build that crosses it twice
+    /// in ten seconds must not rewrite 289 MB twice.
+    #[test]
+    fn the_cap_still_leaves_a_minute_between_rewrites() {
+        let interval = DEFAULT_SAVE_INTERVAL;
+        let over = DELTA_MAX_CHANGES * 2;
+        assert!(!save_due(over, 0, 0, Duration::from_secs(10), interval));
+        assert!(!save_due(
+            over,
+            0,
+            0,
+            CAP_SAVE_GAP - Duration::from_secs(1),
+            interval
+        ));
+        assert!(save_due(over, 0, 0, CAP_SAVE_GAP, interval));
+    }
+
+    /// `--save-min-changes` is a test knob, not a bound: it must not inherit the
+    /// cap's shortcut, or a test that waits for a save would see one arrive
+    /// early and could not tell a rewrite from a race.
+    #[test]
+    fn the_min_changes_override_waits_out_the_interval() {
+        let interval = DEFAULT_SAVE_INTERVAL;
+        assert!(!save_due(10, 0, 10, Duration::from_secs(1), interval));
+        assert!(save_due(10, 0, 10, Duration::from_secs(interval), interval));
+    }
 
     /// The help and the parsers must agree, and the only way to keep them
     /// agreeing is for there to be one number. This test is the enforcement:

@@ -11,7 +11,7 @@
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。**279 项测试绿**（`cargo test --workspace --exclude fastfind-ui --all-targets`），`apps/ui` 另有 **10** 项（`cargo test -p fastfind-ui`，需 nightly + Metal），三平台 CI 全绿。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。**282 项测试绿**（`cargo test --workspace --exclude fastfind-ui --all-targets`），`apps/ui` 另有 **10** 项（`cargo test -p fastfind-ui`，需 nightly + Metal），三平台 CI 全绿。
 
 > 这里曾被写成「283 项」和「UI 另有 13 项」，两个都对不上任何一条命令：本机 `--all-targets` 是 269（后来是 279），`apps/ui` 里 `#[test]` 数出来是 10。：本机 `--all-targets` 是 269，加 doc test 是 272，Windows 那次 CI 的日志加起来是 263（还被新加的「跑六遍」那步抬高了 10）。以后这个位置一律连命令一起写。
 
@@ -874,7 +874,7 @@ daemon   up · /tmp/fastfind-….sock · STALE BUILD
 
 | 原来 | 现在 |
 |---|---|
-| `132 tests` | **279**，并附上产生它的命令 |
+| `132 tests` | **282**，并附上产生它的命令 |
 | `UI 不含测试` | `apps/ui` 里有 **10** 项（`cargo test -p fastfind-ui`）——原来的「13 项」也是错的，是数出来的 |
 | 活索引每 10 秒写全量快照 | 普通变更加进 `delta.bin`（几百字节），攒到 60,000 条 / 4 MB 或一次重建才写快照；1,000 个新文件只写 64 KB |
 | 目录移动 111.8 ms @51.9 万节点 | **2.09 s @3.07M 节点**，并且说明了「这次重建是必须的，变的是谁来付」 |
@@ -885,3 +885,36 @@ daemon   up · /tmp/fastfind-….sock · STALE BUILD
 `ARCHITECTURE.md` 里「Desktop UI 未开始 / Tauri」和 `CROSS-PLATFORM.md` §5 的「还没做」也一起处理了。前者换成了 GPUI 并说明为什么（WebView 起窗口过一次 JS 桥比查询本身大两个数量级），同时在开头加了一句「这份文档是某一轮的快照，§6/§7 保留原样是为了留下当时的判断」——**把过期文档整篇改写会抹掉它作为记录的价值**，标明时效比删掉诚实。后者的测量仍然成立（目录 stat 冷热差 25 倍），只有结论过期，所以加了一行时效说明。
 
 README 里的每条命令都真跑了一遍（临时库，`stats`/`verify`/`bench`/`search`/`--filter`/`--json`/`doctor`/`volumes`/`config`/`catchup` 全部 exit 0 且输出合理）。这一条比看起来重要：**文档里不能跑的命令和写错的数字是同一种错**。
+
+**P0-5 —— 一个能被超出去 30% 的上限，不是上限。** 这条不在审阅的清单里，它是 P0-4 验收时 `doctor` 自己报出来的：`+78,340 change(s) replayed from the log`，而上限写的是 60,000。半小时后再看，**82,016**。`delta.bin` 是 3,416,733 字节（3.26 MB，还在 4 MB 字节闸门下面），所以撞的是记录数那条。
+
+原因在闸门的形状：`over`（日志过预算了）**只在 `save_every` 的间隔里被求值**——
+
+```rust
+if publish_now || (over && last_save.elapsed() >= Duration::from_secs(save_every))
+```
+
+`save_every` 默认 300 秒。于是一次 `cargo build` 在十秒内写进几千个文件，日志在 t=0 就越过 60,000，而它要到 t=300 才被看第二眼；这 300 秒里每一秒都在继续追加。**超出多少只取决于那段时间有多忙**——这正好解释了 78,340 到 82,016 之间那段还在长的差。
+
+超标的代价是量过的，而且很小：重放是平的，约 **0.4 µs/条**，78,340 条的冷启动 **0.21–0.23 s**，173 条是 **0.18–0.19 s**。所以贵的不是那 30%，是「上限」这个词失真了——`doctor` 报出一个需要解释的数字，而它本来不需要解释。
+
+修法是把判断抽成一个纯函数，让两条闸门各归各位：
+
+```rust
+fn save_due(changes, bytes, min_changes, since_last, save_every) -> bool {
+    let cap_hit = changes >= DELTA_MAX_CHANGES || bytes >= DELTA_MAX_BYTES;
+    let over = cap_hit || (min_changes > 0 && changes >= min_changes);
+    (over && since_last >= Duration::from_secs(save_every.max(1)))
+        || (cap_hit && since_last >= CAP_SAVE_GAP)
+}
+```
+
+- **`over` 是预算**：日志长到重放不划算了，一次重写是**欠下的**。预算以下永远不写，无论过多久——重放 100 条比重写 289 MB 便宜，这正是变更日志存在的理由。
+- **`save_every` 只是给还款加个下限**，而它以前同时回答了两个问题。
+- **上限有自己更短的下限**：`CAP_SAVE_GAP = 60 s`。仍然是个下限，不是豁免——十秒内两次越过上限不能重写两遍 289 MB。
+- `--save-min-changes` 保留间隔那条路：它是测试旋钮，不是预算，不该继承上限的捷径。
+
+三条测试：上限不等间隔（含 `--save-interval 3600` 这个形状，也就是 300 秒那个回归）、上限之间仍隔一分钟、`--save-min-changes` 不走近路。
+
+> 一个没做成的验证值得记下来：想在临时库上用 6.5 万个新文件复现这次超标，结果它 **20 秒内就保存了**——不是因为上限，而是因为往一个只有 1 个节点的索引里灌 6.5 万条必然触发一次重建，`publish_now` 直接把闸门短路了。**小索引测不到这条路**，这也反过来说明本机那条 82,016 是真的：在一个 310 万节点的索引上，6 万条的突发**不会**触发重建，所以清空日志的只能是上限那条路，而它当时还在等 300 秒。
+
