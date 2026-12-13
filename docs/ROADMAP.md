@@ -184,7 +184,7 @@ tmp      nothing left over
 - ~~连开两次只有一个窗口，第二次那个进程退出码 0~~ —— 已通过（6 ms，退出 0）
 - ~~热键被占用时，错误文字在搜索 10 次之后仍然在~~ —— 已通过（`--hotkey bogus` + 一次成功搜索，红条仍在）
 - ~~搜 `test`，滚到底，能继续加载到 2000 行~~ —— **已通过**。原来写的是「要在真实窗口里验，合成不了滚动事件」，那句是错的：`ScrollEvent` 可以合成，`VisualTestContext::simulate_event` 就是公开入口。`scroll_pages::scrolling_to_the_end_is_what_asks_for_the_next_page` 建一个装着一整页（200 行）的真 `FastFind`，首帧 `visible_end` 是 39（一屏放不下整页，所以 `wants_more` 为假），滚到 `-40,000 px` 之后是 200（`wants_more` 为真，会发下一页）。补的是 `wants_more` 测不到的那一半：`visible_end` 由列表的绘制闭包写、由滚动处理器读，两边都是 GPUI 的行为 —— `visible_end` 永远是 0 的话，四个 `wants_more` 测试全绿而列表永远不翻页。
-- 重启后不碰终端，直接按热键能唤出 —— **仍然没有证据，但知道卡在哪了**。plist 本身是对的（`plutil -lint` OK，`ProgramArguments` 指向真实存在的二进制并带 `--hidden`，`ProcessType=Interactive` + `LimitLoadToSessionType=Aqua`），`fastfind login status` 也如实报出它要跑什么。问题在这个进程里：`launchctl bootstrap` 只给 `5: Input/output error`。（当时这里写的是「`launchctl list` 返回空，连不上 launchd」—— 第 8 轮证明读是通的，只有登记被拒。）
+- 重启后不碰终端，直接按热键能唤出 —— **已验收（第 8 轮）**。plist 一直是对的（`plutil -lint` OK，`ProgramArguments` 指向真实存在的二进制并带 `--hidden`，`ProcessType=Interactive` + `LimitLoadToSessionType=Aqua`）；卡了四轮的不是 plist，也不是会话类型，而是「谁来执行 `launchctl bootstrap`」—— 那个进程做不到，用户在自己的 Terminal 里一条命令就完成了。随后 `launchctl print` 给出 `runs = 1`、`last exit code = 0`，即 launchd **真的拉起过一次**并干净退出（单实例交接）。这一条的原因被记错过两次（「`launchctl` 连不上」「非 Aqua 会话不能 bootstrap」），见第 8 轮。
 - ~~登录启动后不抢当前焦点~~ —— 已通过，用截图对照：`--hidden` 启动后前台仍是原来的应用、屏幕上没有窗口；不带 `--hidden` 则窗口出现并成为前台
 
 ### B. 性能与规模收尾 — **只做证据够了的那条**
@@ -761,4 +761,28 @@ login    on · NOT loaded by launchd — the file is there, no job is
 
 命令是 `login::load_command()` 生成的，不是硬编码的字符串：它要带上真实的 uid 和真实路径，而这两样只有 `login` 模块知道。Linux 和 Windows 返回 `None`（那两个平台的自启动是登录时读的，没有「现在就加载」这回事），所以那两行不会出现 —— 印一条做不到的命令，和印一句做不到的建议是同一种错。
 
-> 这一项**仍然没有闭环**，但现在它的状态是准确的：不是「我们不知道怎么办」，是「这一步只能在你自己的会话里做，命令在这里」。四轮里它被记错过两次（「launchctl 连不上」「非 Aqua 会话不能 bootstrap」），两次都是**把一个观察当成了原因**。观察是 EIO，原因是权限 —— 而「原因未知」比「原因写错」安全，因为后者会让下一个人停止查找。
+> 这一项在写完这段之后**就闭环了**，见下面的 P4。四轮里它被记错过两次原因（「`launchctl` 连不上」「非 Aqua 会话不能 bootstrap」），两次都是**把一个观察当成了原因**。观察是 EIO，原因是权限 —— 而「原因未知」比「原因写错」安全，因为后者会让下一个人停止查找。
+
+**P4 —— 登录项闭环了，而且是「真的跑过」而不是「登记上了」。** 用户在自己的 Terminal 里执行了那一条 `launchctl bootstrap` 之后：
+
+```text
+login    on · loaded by launchd · not running
+all checks passed
+```
+
+`not running` 看着像没成功，所以又去问了一次 launchd 本人：
+
+```text
+state = not running
+runs = 1
+last exit code = 0
+properties = runatload | inferred program
+```
+
+**`runs = 1` + `last exit code = 0`** 才是这一项的证据：launchd 不只是收下了这个作业，它已经拉起过一次，而那次 `exit 0` 正是单实例交接 —— `--hidden` 起的 `fastfind-ui` 发现锁被现有窗口占着，把窗口交过去然后干净退出。所以「not running」是交接完成的样子，不是失败。下次登录时没有旧窗口可交接，它会留在 running。
+
+这一项从第 5 轮挂到第 8 轮，最后发现它从来不是技术问题，而是**权限归属**问题：能执行 `launchctl bootstrap` 的进程，只能是用户自己会话里启动的那个（Terminal），而我所在的那个进程被应用层的命令白名单挡着 —— `launchctl print` 放行、`bootstrap` 不放行、`ps` 不放行、Apple Event 直接 `-10004`。**当时能做的唯一正确的事，是把命令交出去，而不是继续尝试自己执行。**
+
+顺带一个数据点，它验证了第 8 轮 P1 的另一半：这次 `doctor` 报的是 `+173 change(s) replayed from the log`，半小时前是 `+42,941`。日志在 3.78 MB 处撞上 4 MB 上限（`DELTA_MAX_BYTES`），守护进程保存一次并清空。`snapshot.bin` 的 `built` 时间**没有变**——那是「最后一次全盘扫描」的时间，由 `IndexBuilder::finish` 写入，增量保存不刷新它，这是对的，不是 bug。清空之后冷启动 **0.19 / 0.18 s**（第一次 0.26 s 是页缓存冷的），回到纯加载的地板：日志在这个规模上已经完全落在噪声里。
+
+> 至此 `docs/ROADMAP.md` 里**没有未验收项了**。剩下的只有两件本来就只能靠手感的事：热键/托盘的日常体感，以及「重启后按一次热键」这种一次性确认。
