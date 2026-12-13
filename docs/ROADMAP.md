@@ -32,7 +32,7 @@ tmp      nothing left over
 
 **守护进程在不在，差 40 倍。** 实测同一台机器、同一个查询：没有守护进程时端到端 **161 ms**（每次都要自己 mmap 那 284 MB），有守护进程时 **4 ms**（159/161/162 与 4/4/4/4/5，各取中位数）。上一版写的是「1 ms 本地搜索」，那是引擎内的数字；用户按一次热键到看见结果，中间还有一次进程启动和一次 IPC。
 
-**登录启动这件事，之前是假的，现在是半真的。** `login status` 现在区分三种状态：plist 不存在、plist 在但 launchd 没加载、launchd 加载了并且在跑（报 pid）。这台机器上是第二种 —— 而且这一轮量清楚了为什么：**`launchctl bootstrap` 在任何非 Aqua 登录会话的进程里都失败**，报 `5: Input/output error`。证据不是猜的：换成一个两行的 plist 跑 `/bin/date`，在沙箱内外都同样失败，所以既不是我们的 plist 也不是沙箱。`login on` 因此多了一步：launchd 拒绝时**自己把窗口拉起来**，然后按 `flock` 实测确认它真的在跑（实测 pid 15054，30 秒内稳定，守护进程 10 秒内就绪）。下一次登录时 launchd 会自己读那个 plist —— 那才是它本来该走的路。
+**登录启动这件事，之前是假的，现在是半真的。** `login status` 现在区分三种状态：plist 不存在、plist 在但 launchd 没加载、launchd 加载了并且在跑（报 pid）。这台机器上是第二种 —— 而且量清楚了为什么：**`launchctl bootstrap` 在这个进程里被拒**，报 `5: Input/output error`。第 8 轮把这条又查了一遍，推翻了之前的解释（「非 Aqua 会话不能 bootstrap」）：同一个 shell 里 `launchctl managername` 答的是 `Aqua`，`launchctl print gui/501` 也通（`type = login`、`active count = 450`），查具体作业会老实说 `Could not find service`。**能读、不能登记**，所以不是「连不上 launchd」。同一 shell 里 `ps` 被拒（`operation not permitted`），说明这是一个权限受限的进程。plist 侧已经排除干净：属主 `ycy:staff`、模式 `644`、`plutil -lint` 通过、二进制存在可执行，换成两行只跑 `/bin/date` 的 plist 同样 EIO，`gui/501` 和 `user/501` 两种 domain 也同错。`login on` 因此多了一步：launchd 拒绝时**自己把窗口拉起来**，然后按 `flock` 实测确认它真的在跑（实测 pid 15054，30 秒内稳定，守护进程 10 秒内就绪）。剩下的只有一步：**在你自己的 Terminal 里粘一条命令**，现在 `doctor` 和 `login status` 都会把它印出来 —— 它们以前印的是「run `fastfind login on`」，而那正是刚刚被拒的那个调用。
 
 > 上一版这里写着「CI 的 macOS job 不再在每次 push 上跳过了」，那句仍然成立；写着「内容检索覆盖整个 `~/Documents`」，也仍然成立。这一轮没有动引擎。
 >
@@ -184,7 +184,7 @@ tmp      nothing left over
 - ~~连开两次只有一个窗口，第二次那个进程退出码 0~~ —— 已通过（6 ms，退出 0）
 - ~~热键被占用时，错误文字在搜索 10 次之后仍然在~~ —— 已通过（`--hotkey bogus` + 一次成功搜索，红条仍在）
 - ~~搜 `test`，滚到底，能继续加载到 2000 行~~ —— **已通过**。原来写的是「要在真实窗口里验，合成不了滚动事件」，那句是错的：`ScrollEvent` 可以合成，`VisualTestContext::simulate_event` 就是公开入口。`scroll_pages::scrolling_to_the_end_is_what_asks_for_the_next_page` 建一个装着一整页（200 行）的真 `FastFind`，首帧 `visible_end` 是 39（一屏放不下整页，所以 `wants_more` 为假），滚到 `-40,000 px` 之后是 200（`wants_more` 为真，会发下一页）。补的是 `wants_more` 测不到的那一半：`visible_end` 由列表的绘制闭包写、由滚动处理器读，两边都是 GPUI 的行为 —— `visible_end` 永远是 0 的话，四个 `wants_more` 测试全绿而列表永远不翻页。
-- 重启后不碰终端，直接按热键能唤出 —— **仍然没有证据，但知道卡在哪了**。plist 本身是对的（`plutil -lint` OK，`ProgramArguments` 指向真实存在的二进制并带 `--hidden`，`ProcessType=Interactive` + `LimitLoadToSessionType=Aqua`），`fastfind login status` 也如实报出它要跑什么。问题在这台机器的自动化 shell 里 **`launchctl list` 返回空**（正常会话有几百个作业），`launchctl bootstrap` 于是只能给 `5: Input/output error`。这不是 plist 的问题，是 launchctl 在这个环境里连不上 —— 换一个能连上的 shell 重跑一次 `launchctl bootstrap gui/$(id -u) <plist>` 就能收尾。
+- 重启后不碰终端，直接按热键能唤出 —— **仍然没有证据，但知道卡在哪了**。plist 本身是对的（`plutil -lint` OK，`ProgramArguments` 指向真实存在的二进制并带 `--hidden`，`ProcessType=Interactive` + `LimitLoadToSessionType=Aqua`），`fastfind login status` 也如实报出它要跑什么。问题在这个进程里：`launchctl bootstrap` 只给 `5: Input/output error`。（当时这里写的是「`launchctl list` 返回空，连不上 launchd」—— 第 8 轮证明读是通的，只有登记被拒。）
 - ~~登录启动后不抢当前焦点~~ —— 已通过，用截图对照：`--hidden` 启动后前台仍是原来的应用、屏幕上没有窗口；不带 `--hidden` 则窗口出现并成为前台
 
 ### B. 性能与规模收尾 — **只做证据够了的那条**
@@ -439,7 +439,7 @@ D1 保存闸门 → D2 增量落盘 → B3 按字比较 → C2 内容 GC → 验
 | D2 | 增量落盘：`delta.bin` + 启动重放 | §2D：每改一个节点写 14 MB | 待做（已降级） |
 | B3 | `contains_fold` 换成按字比较 | §1c：`"q"` 47.9 → 19.0 ms | **第 4 轮已完成**（47.0 → 21.5 ms） |
 | C2 | 内容索引 GC + `limit` 在过滤之后截断 | §2C：默认查询 50 → 9 | **第 4 轮已完成**（见 §2C） |
-| — | 验收：登录启动 | §2A：`launchctl bootstrap` 要换一个能连上 launchd 的 shell | **第 5 轮已查清**：不是「shell 不对」，是**非 Aqua 会话的进程根本不能 bootstrap** —— 两行 plist 跑 `/bin/date` 也报 `5: Input/output error`。所以 `login on` 改成自己拉起窗口，见第 5 轮表 |
+| — | 验收：登录启动 | §2A：`launchctl bootstrap` 要换一个能连上 launchd 的 shell | **第 5 轮已查清**：两行 plist 跑 `/bin/date` 也报 `5: Input/output error`，所以不是 plist。~~非 Aqua 会话的进程根本不能 bootstrap~~ —— **第 8 轮推翻了这半句**：同一个 shell 里 `managername` 答 `Aqua`、`print gui/501` 通，只有 `bootstrap` 被拒，且同一 shell 里 `ps` 也被拒 —— 是权限受限的进程，不是会话类型。`login on` 仍然改成自己拉起窗口，见第 5 轮表 |
 
 ### 第 4 轮（已完成，下面的顺序就是实际顺序）
 
@@ -487,7 +487,7 @@ doctor → login 三态 → login on 自己拉起窗口
 |---|---|---|---|
 | P0 | `fastfind doctor`：六行实测 + 退出码 | 判断状态要凑四条命令，其中一条在说谎 | **已完成** —— 六项全部是实测：`snapshot::load`（不是看文件大小）、`ipc::probe`（真 connect）、`single::window_is_open`（真抢 `flock`）、`launchctl print`（真问 launchd）、内容目录、`/tmp` 残留。三个集成测试：空安装报 4 个问题并 exit 1；建索引 + 起守护进程后降到 2 个；残留 socket 只报不判失败 |
 | P0 | `login status` 三态 + launchd 日志 | `on` 但 0 个进程 | **已完成** —— `Loaded::{Running{pid}, Loaded, NotLoaded, Unknown}`。问 domain 先问服务：`launchctl print gui/<uid>` 失败时回答「问不到」，而不是把「问不到」说成「没加载」。plist 加 `StandardOutPath`/`StandardErrorPath` 到 `~/.fastfind/log/agent.log`（launchd 默认把两者都丢掉，启动即崩等于零证据）；路径做 XML 转义。`status` 在未加载时退出码 1 |
-| P1 | `login on` 在 launchd 拒绝时自己拉起窗口 | 本会话什么都没跑 | **已完成** —— `launchctl bootstrap` 对**任何**非 Aqua 会话的调用者都报 `5: Input/output error`（两行 plist 跑 `/bin/date`，沙箱内外同样失败 → 既不是我们的 plist 也不是沙箱）。所以 `login on` 写 plist 之后，失败就自己 spawn UI（stdout/stderr 追加到同一个日志），再按 `flock` 轮询确认窗口真的起来了才报成功。plist 同时补上 `--db`，让登录项和手动启动跑的是同一条命令。实测 pid 15054，30 秒稳定，守护进程 10 秒内就绪 |
+| P1 | `login on` 在 launchd 拒绝时自己拉起窗口 | 本会话什么都没跑 | **已完成** —— `launchctl bootstrap` 在这个进程里报 `5: Input/output error`（两行 plist 跑 `/bin/date`，沙箱内外同样失败 → 既不是我们的 plist 也不是沙箱；第 8 轮又排除掉「会话类型」这个解释，见第 3 轮表的更正）。所以 `login on` 写 plist 之后，失败就自己 spawn UI（stdout/stderr 追加到同一个日志），再按 `flock` 轮询确认窗口真的起来了才报成功。plist 同时补上 `--db`，让登录项和手动启动跑的是同一条命令。实测 pid 15054，30 秒稳定，守护进程 10 秒内就绪 |
 | P1 | 有守护进程 vs 没有 | 上一版说「1 ms」 | **已完成（量，不改）** —— 端到端 161 ms → **4 ms**（各取中位数，5 次/3 次）。这个数字是 P1 的验收标准：`doctor` 里 `daemon up` 与 `daemon down` 不是两种措辞，是 40 倍 |
 | — | 测试退出时清理 socket | `/tmp` 里 111 个无主 socket，从 12-07 累积 | **已完成** —— `Sandbox::drop` 里删 `ipc::endpoint(db)`（`kill` 是 SIGKILL，守护进程自己的 `unlink` 跑不到）。存量 111 个已用 probe 逐个确认无主后删除，`doctor` 现在报 `nothing left over` |
 | — | 帮助文本里 `--limit` 出现两次 | F1 加了一行没删旧行，一行说 2000 一行说 50000 | **已完成** —— 删掉旧行，content 的 50,000 由 F1 那行负责 |
@@ -654,7 +654,7 @@ fastfind doctor   →   login    on · loaded by launchd · running (pid N)
 
 实测：一个数据库的守护进程 `kill -9`，再起另一个数据库的 —— `removed 1 socket(s) nothing was listening on`，`/tmp` 从 1 个变 0 个。残留属于同一个数据库的情况本来就被 `bind` 覆盖了：它会先删自己的路径。
 
-**这一轮没做的：** 登录项的真实重启验收。`launchctl print gui/501` 现在是通的（`type = login`、`session = Aqua`），但 `bootstrap` 仍然 `5: Input/output error`，连一个两行、只跑 `/bin/date` 的最小 plist 也一样 —— 所以卡住的不是 plist，是这个 shell 不是会话的 bootstrap 上下文。只能在 Terminal.app 里或重启之后做。
+**这一轮没做的：** 登录项的真实重启验收。`launchctl print gui/501` 现在是通的（`type = login`、`session = Aqua`），但 `bootstrap` 仍然 `5: Input/output error`，连一个两行、只跑 `/bin/date` 的最小 plist 也一样 —— 所以卡住的不是 plist。当时这里写的是「这个 shell 不是会话的 bootstrap 上下文」，**第 8 轮证明这句不成立**（`managername` 答 `Aqua`，读得到 domain，只有登记被拒；同一 shell 里 `ps` 也被拒）。只能在 Terminal.app 里或重启之后做。
 
 ### 第 8 轮（进行中）
 
@@ -737,3 +737,28 @@ content: nothing in ...\content-pending.txt is still in the index (1 gone)
 测试 `a_work_list_says_when_a_path_is_on_disk_but_not_indexed_yet` 两头都断言：先要退出码 3 和「on disk but not in the index yet」，再 `index` 一次让索引跟上，同一个清单必须变成 0 和 `1 indexed`——**这正是跟随者做的事**。把「盘上存在」的判断去掉，第一条立刻变成 `left: 0, right: 3`（验过）。
 
 > 三轮才结掉这个偶发，教训不是「Windows 不可靠」。是**日志比猜测便宜**：第 6 轮加子进程输出、第 7 轮把失败点拆成两半、这一轮把「哪条路径」印出来，每一次都让下一轮少猜一次。真正定案的那一行，是三轮诊断攒出来的。
+
+**P3 —— 登录项：把「我做不到」换成「你粘这一行」。** 这一项挂了四轮，一直记着一个解释：「非 Aqua 会话的进程不能 bootstrap」。第 8 轮顺手验了一次，**这个解释是错的**：
+
+| 从同一个 shell 里 | 结果 |
+|---|---|
+| `launchctl managername` | `Aqua` |
+| `launchctl print gui/501` | 通 —— `type = login`、`active count = 450` |
+| `launchctl print gui/501/dev.fastfind.agent` | `Could not find service` —— 老实回答，不是报错 |
+| `launchctl bootstrap gui/501 <plist>` | `5: Input/output error` |
+| `launchctl bootstrap user/501 <plist>` | 同上 |
+| `ps` | `operation not permitted` |
+
+读得到、查得到，**只有登记被拒**；同一个 shell 里连 `ps` 都不让用。所以这不是「会话类型不对」，是一个权限受限的进程 —— 而 launchd 对这件事只有一句话可说，就是那个 EIO。plist 侧早已排除干净：属主 `ycy:staff`、模式 `644`、`plutil -lint` 通过、二进制存在可执行、两行跑 `/bin/date` 的最小 plist 同样 EIO。
+
+**真正的问题不在诊断，在措辞。** 两个命令都在告诉用户去跑 `fastfind login on` —— 而 `login on` 写的就是这个 plist，紧接着调的就是这个 `bootstrap`，**所以它必然以同样的方式失败**，然后退回「直接拉起窗口」。让人再跑一遍，就是让人把同一个失败看两遍。这是这一轮唯一能改的东西，也就改了它：
+
+```text
+login    on · NOT loaded by launchd — the file is there, no job is
+         this session has no job; the next login reads the entry
+         to load it now, in a Terminal: launchctl bootstrap gui/501 /Users/ycy/Library/LaunchAgents/dev.fastfind.agent.plist
+```
+
+命令是 `login::load_command()` 生成的，不是硬编码的字符串：它要带上真实的 uid 和真实路径，而这两样只有 `login` 模块知道。Linux 和 Windows 返回 `None`（那两个平台的自启动是登录时读的，没有「现在就加载」这回事），所以那两行不会出现 —— 印一条做不到的命令，和印一句做不到的建议是同一种错。
+
+> 这一项**仍然没有闭环**，但现在它的状态是准确的：不是「我们不知道怎么办」，是「这一步只能在你自己的会话里做，命令在这里」。四轮里它被记错过两次（「launchctl 连不上」「非 Aqua 会话不能 bootstrap」），两次都是**把一个观察当成了原因**。观察是 EIO，原因是权限 —— 而「原因未知」比「原因写错」安全，因为后者会让下一个人停止查找。

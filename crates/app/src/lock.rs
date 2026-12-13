@@ -184,6 +184,14 @@ fn read_holder(path: &Path) -> Option<Holder> {
 mod tests {
     use super::*;
 
+    // One thing to know before adding a test to this binary: **do not spawn a
+    // process here.** `Command::output()` forks, fork copies every open file
+    // descriptor, and a copy keeps an `flock` alive until the child execs — so
+    // while any test is starting a subprocess, every lock in this binary looks
+    // held to the tests running beside it. The failures are exactly the two
+    // below, in the "still busy after it was dropped" direction, and they were
+    // 8 for 8 runs with one spawning test added and 0 for 8 without it. Put
+    // the spawn in an integration test, where it gets its own process.
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("ff-lock-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);

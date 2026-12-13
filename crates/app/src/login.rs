@@ -148,6 +148,20 @@ pub fn entry() -> PathBuf {
     entry_path()
 }
 
+/// The command that loads the entry into a session, for a person to run.
+///
+/// `None` where the platform has no such command: Linux's autostart file and the
+/// Windows `Run` value are read by the session at login and have no "now".
+///
+/// This exists because "run `fastfind login on`" is the wrong advice once the
+/// entry is written and the job is not loaded: `login on` *is* that write, and
+/// the bootstrap it attempts is the call that just got refused. Telling someone
+/// to run it again is telling them to watch the same failure twice — which is
+/// exactly what this tool printed for three rounds.
+pub fn load_command() -> Option<String> {
+    imp::load_command()
+}
+
 /// What `enable` did.
 pub struct Installed {
     /// The entry that was written.
@@ -168,10 +182,18 @@ pub struct Installed {
     /// passed through verbatim rather than summarised — nothing in it is
     /// redundant, and there is nothing better to say.
     ///
-    /// The reproduction also ruled out the plist: a process whose session is
-    /// not the Aqua login session cannot register *any* job with launchd, so
-    /// this is a property of the caller, not of the entry. `login on` therefore
-    /// starts the UI itself when this is set — see `cmd_login`.
+    /// The reproduction also ruled out the plist: a two-line entry that runs
+    /// `/bin/date` is refused identically, so this is a property of the caller,
+    /// not of the entry.
+    ///
+    /// It is *not* the session type, which is what this comment used to claim.
+    /// The shell that fails answers `Aqua` to `launchctl managername`, and is
+    /// refused `ps` as well — a restricted process, not a different session. So
+    /// the cause is a permission this process does not hold, and launchd does
+    /// not say which one: `5: Input/output error` is the whole diagnosis. The
+    /// honest thing to do is therefore not to explain it but to hand over the
+    /// command (`load_command`) and let `login on` start the UI itself, which
+    /// is what `cmd_login` does.
     pub load_error: Option<String>,
 }
 
@@ -238,6 +260,23 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// The macOS command that loads the entry, as a function of its two inputs.
+///
+/// Split out from `imp::load_command` so that a test can check the string
+/// without spawning `id -u`, and that is not tidiness. `Command::output()`
+/// forks; fork copies every open file descriptor; a copy keeps an `flock`
+/// alive until the child execs. So any test that spawns anything holds every
+/// lock in this binary open for the length of a process launch, and the lock
+/// tests run in parallel with it. Measured on a 24-thread run: **8 of 8 runs
+/// failed** with the spawn in the test, **0 of 8** without it, green at
+/// `--test-threads=2`. The failing assertion is always the same shape — "the
+/// lock is still busy after it was dropped" — and it is true: for those few
+/// milliseconds, it was.
+#[cfg(target_os = "macos")]
+fn macos_load_command(uid: u32, entry: &Path) -> String {
+    format!("launchctl bootstrap gui/{uid} {}", entry.display())
 }
 
 // ------------------------------------------------------------- macOS ----
@@ -370,6 +409,15 @@ mod imp {
         Ok(true)
     }
 
+    /// The command a person runs in their own session to load the entry.
+    ///
+    /// Not `fastfind login on`: that writes this same file and then makes this
+    /// same call, so it would fail identically. `gui/<uid>` rather than
+    /// `user/<uid>` because the entry is limited to the Aqua session.
+    pub fn load_command() -> Option<String> {
+        Some(macos_load_command(uid(), &entry_path()))
+    }
+
     /// Load the entry into the current session.
     ///
     /// `bootout` first: `bootstrap` fails with "already bootstrapped"
@@ -417,6 +465,13 @@ mod imp {
 
     pub fn entry_path() -> PathBuf {
         home().join(".config/autostart/fastfind.desktop")
+    }
+
+    /// Nothing to run: an autostart file is read by the session at login and
+    /// has no "load it now". The desktop's own tools (`gtk-launch`) start the
+    /// app rather than register the entry, which is a different thing.
+    pub fn load_command() -> Option<String> {
+        None
     }
 
     pub fn is_installed() -> bool {
@@ -474,6 +529,13 @@ mod imp {
         // There is no file. This is where one would be, so `status` can print
         // something; `is_installed` asks the registry instead.
         home().join("AppData/Roaming/fastfind/login.txt")
+    }
+
+    /// Nothing to run: the `Run` value is read by Explorer when the user logs
+    /// in. There is no "load it now" — starting the UI is the equivalent, and
+    /// that is what `login on` already falls back to.
+    pub fn load_command() -> Option<String> {
+        None
     }
 
     pub fn is_installed() -> bool {
@@ -588,6 +650,31 @@ mod tests {
         assert_eq!(xml_escape("/a & b/<c>"), "/a &amp; b/&lt;c&gt;");
         // `&` first, or the escape's own `&` gets escaped again.
         assert_eq!(xml_escape("&lt;"), "&amp;lt;");
+    }
+
+    /// The command this tool prints has to be one a person can paste, and it
+    /// must name both halves launchd needs: the domain and the entry.
+    ///
+    /// Takes the uid rather than calling `load_command()`: see
+    /// `macos_load_command` for why spawning anything in this binary is not a
+    /// detail.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_load_command_names_the_entry_and_the_session_domain() {
+        let entry = Path::new("/Users/a/Library/LaunchAgents/dev.fastfind.agent.plist");
+        assert_eq!(
+            macos_load_command(501, entry),
+            "launchctl bootstrap gui/501 /Users/a/Library/LaunchAgents/dev.fastfind.agent.plist"
+        );
+    }
+
+    /// Where the session reads the entry at login and offers no "now", there is
+    /// nothing to print — and printing `login on` again would be the advice
+    /// that cannot work.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn there_is_no_load_command_where_login_is_the_only_way() {
+        assert_eq!(load_command(), None);
     }
 
     /// The distinction this type exists for: the file is there, the job is not.

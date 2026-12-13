@@ -2568,6 +2568,13 @@ fn cmd_doctor(argv: &[String]) -> i32 {
             // state until you log out. The window check above is what decides
             // whether anything is wrong *right now*.
             println!("         this session has no job; the next login reads the entry");
+            // And for someone who does not want to log out to find out: the
+            // command, because `login on` cannot do this — it writes the same
+            // file and gets the same refusal. Printed only where a platform has
+            // one; on Linux and Windows the next login really is the only way.
+            if let Some(cmd) = fastfind_app::login::load_command() {
+                println!("         to load it now, in a Terminal: {cmd}");
+            }
         }
     }
 
@@ -3685,7 +3692,14 @@ fn cmd_login(argv: &[String]) -> i32 {
                 // there too, and launchd never got the job.
                 println!("  {}", st.loaded.describe());
                 if st.loaded.is_broken() {
-                    println!("  run `fastfind login on` to load it into this session");
+                    // Not "run `fastfind login on`": that writes this same file
+                    // and then makes this same bootstrap call, so it fails
+                    // identically and starts the window directly instead. The
+                    // command below is the one thing that has not been tried.
+                    match login::load_command() {
+                        Some(cmd) => println!("  to load it now, in a Terminal: {cmd}"),
+                        None => println!("  it starts at the next login"),
+                    }
                     1
                 } else {
                     0
