@@ -997,23 +997,7 @@ fn index_order_page(
     mut stats: SearchStats,
 ) -> (Vec<Hit>, SearchStats) {
     let want = limit.saturating_add(offset);
-    let mut hits: Vec<Hit> = Vec::with_capacity(want.min(1024));
-    let mut matches = 0usize;
-
-    for &nid in snap.index.all_names() {
-        if !contains_fold(snap.names.get(nid), needle) {
-            continue;
-        }
-        for &node in snap.index.nodes_with_name(nid) {
-            if snap.table.is_deleted(node) {
-                continue;
-            }
-            matches += 1;
-            if hits.len() < want {
-                hits.push(Hit { node, score: 0 });
-            }
-        }
-    }
+    let (mut matches, mut hits) = one_byte_scan(snap, needle, want);
 
     // Nodes inserted since the index was built have no postings, so the scan
     // above cannot see them. `delta` is exactly those nodes, and `rebuild_index`
@@ -1049,6 +1033,95 @@ fn index_order_page(
         hits.drain(..skip);
     }
     (hits, stats)
+}
+
+/// Scan the unique names for one byte and count every matching node.
+///
+/// A one-byte query matches millions of nodes and the answer is the count plus
+/// the first page, so this is one of the few loops whose cost is not a single
+/// candidate lookup. Split the immutable name list into ordered chunks and
+/// concatenate the per-chunk first pages: the result is byte-for-byte the same
+/// as the serial loop, including the first `want` in index order.
+fn one_byte_scan(snap: &Snapshot, needle: &[u8], want: usize) -> (usize, Vec<Hit>) {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if threads <= 1 || snap.index.all_names().len() < 100_000 {
+        return one_byte_scan_with(snap, needle, want, 1);
+    }
+    one_byte_scan_with(snap, needle, want, threads)
+}
+
+fn one_byte_scan_with(
+    snap: &Snapshot,
+    needle: &[u8],
+    want: usize,
+    threads: usize,
+) -> (usize, Vec<Hit>) {
+    let all = snap.index.all_names();
+    if threads <= 1 || all.len() < 2 {
+        let mut matches = 0usize;
+        let mut hits = Vec::with_capacity(want.min(1024));
+        for &nid in all {
+            if !contains_fold(snap.names.get(nid), needle) {
+                continue;
+            }
+            for &node in snap.index.nodes_with_name(nid) {
+                if snap.table.is_deleted(node) {
+                    continue;
+                }
+                matches += 1;
+                if hits.len() < want {
+                    hits.push(Hit { node, score: 0 });
+                }
+            }
+        }
+        return (matches, hits);
+    }
+
+    let chunk = all.len().div_ceil(threads);
+    let parts: Vec<(usize, Vec<NodeId>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for slice in all.chunks(chunk) {
+            handles.push(scope.spawn(move || {
+                let mut count = 0usize;
+                let mut nodes = Vec::new();
+                for &nid in slice {
+                    if !contains_fold(snap.names.get(nid), needle) {
+                        continue;
+                    }
+                    for &node in snap.index.nodes_with_name(nid) {
+                        if snap.table.is_deleted(node) {
+                            continue;
+                        }
+                        count += 1;
+                        if nodes.len() < want {
+                            nodes.push(node);
+                        }
+                    }
+                }
+                (count, nodes)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("one-byte scan worker"))
+            .collect()
+    });
+
+    let mut matches = 0usize;
+    let mut hits = Vec::with_capacity(want.min(1024));
+    for (count, nodes) in parts {
+        matches += count;
+        for node in nodes {
+            if hits.len() >= want {
+                break;
+            }
+            hits.push(Hit { node, score: 0 });
+        }
+    }
+    (matches, hits)
 }
 
 /// Order the candidate list, but only when something is going to binary-search
@@ -1097,4 +1170,37 @@ fn score(t: &FileTable, i: usize, name_len: usize, depth: i32, kind: MatchKind, 
         };
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::IndexBuilder;
+
+    #[test]
+    fn the_parallel_one_byte_scan_is_the_same_as_the_serial_one() {
+        let mut b = IndexBuilder::new(16, 1, b'/');
+        b.upsert(1, 1, "/", 0, 0, 0, ATTR_DIRECTORY);
+        for i in 0..2_000u32 {
+            let stem = match i % 4 {
+                0 => "alpha",
+                1 => "beta",
+                2 => "gamma",
+                _ => "xyz",
+            };
+            b.upsert(i as u64 + 2, 1, &format!("{stem}{i}.txt"), 0, 0, 0, 0);
+        }
+        let snap = b.finish();
+
+        for want in [1usize, 17, 3_000] {
+            let (serial_count, serial_hits) = one_byte_scan_with(&snap, b"a", want, 1);
+            for threads in [2usize, 4, 8] {
+                let (count, hits) = one_byte_scan_with(&snap, b"a", want, threads);
+                assert_eq!(count, serial_count, "want {want}, threads {threads}");
+                let serial: Vec<NodeId> = serial_hits.iter().map(|h| h.node).collect();
+                let got: Vec<NodeId> = hits.iter().map(|h| h.node).collect();
+                assert_eq!(got, serial, "want {want}, threads {threads}");
+            }
+        }
+    }
 }

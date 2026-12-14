@@ -1230,7 +1230,23 @@ catch-up        walking every directory under the root — minutes on a full dis
 `modified:<7d`、`created:>2024-01-01` 两条查询仍然有结果。
 `cargo test --workspace --all-targets`：347 passed。
 
+### hash 32-bit 与单字符并行计数
+
+- `NamePool` 的 `hashes` 从 `u64` 改为 `u32`（hash 只用于探测，字节比较决定相等）：
+  `probes` 44.2 → **38.2 MB**，`total RAM` 344.9 → **341.0 MB**。
+- 单字符查询 `index_order_page` 按 `all_names()` 的原有顺序切成 4–8 块计数，
+  再按块顺序拼回前 `want` 条。结果是原顺序的精确前缀（有 1 vs 2/4/8 线程的一致性测试）。
+
+| 查询 | 之前 | 之后 |
+|---|---:|---:|
+| `a`（2,119,614 match） | 35.3 ms | **10.4–12.9 ms** |
+
+`a` 现在也进了 16.7 ms 一帧。`ab` 仍是约 10 ms。`--no-daemon` 加载时间
+（~205 ms）没有变化。
+
 ### 还没做的
 
 - **名字 arena 前缀压缩**：审阅标 P2/高风险（随机访问变慢），同意。
-- **单字符并行计数**：`a` 真正的杠杆在这里，但它改的是产品语义（现在承诺「计数 + 索引序前 N 条」），要单独决定。
+  实测按插入序前向编码可省约 14.8 MB（29%），按 64-name block 排序省 18.5 MB；
+  但 `NamePool::get -> &[u8]` 的随机访问契约要改，会把 1.5M 次查询热点变成解压/拷贝，
+  不打算在没测吞吐前硬上。

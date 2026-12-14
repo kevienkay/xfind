@@ -38,7 +38,10 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
 pub struct NamePool {
     arena: Vec<u8>,
     spans: Vec<(u32, u32)>,
-    hashes: Vec<u64>,
+    /// 32-bit hashes. The hash only narrows the probe; an exact byte compare
+    /// still decides equality, so a collision costs one comparison and never a
+    /// wrong answer. Half the bytes of the u64 column: 6 MB at 1.6M names.
+    hashes: Vec<u32>,
     buckets: Vec<u32>,
     mask: usize,
 }
@@ -96,7 +99,7 @@ impl NamePool {
     }
 
     #[inline]
-    pub fn hash_of(&self, id: NameId) -> u64 {
+    pub fn hash_of(&self, id: NameId) -> u32 {
         self.hashes[id as usize]
     }
 
@@ -104,7 +107,7 @@ impl NamePool {
     /// `readme` stay distinct (displaying the user's real casing matters);
     /// case-insensitive matching is handled by folding at query time.
     pub fn intern(&mut self, name: &[u8]) -> NameId {
-        let h = hash_bytes(name);
+        let h = hash_bytes(name) as u32;
         let mut idx = (h as usize) & self.mask;
         loop {
             let slot = self.buckets[idx];
@@ -134,7 +137,7 @@ impl NamePool {
     }
 
     pub fn lookup(&self, name: &[u8]) -> Option<NameId> {
-        let h = hash_bytes(name);
+        let h = hash_bytes(name) as u32;
         let mut idx = (h as usize) & self.mask;
         loop {
             let slot = self.buckets[idx];
@@ -169,7 +172,7 @@ impl NamePool {
         self.hashes.clear();
         self.hashes.reserve(self.spans.len());
         for id in 0..self.spans.len() {
-            self.hashes.push(hash_bytes(self.get(id as NameId)));
+            self.hashes.push(hash_bytes(self.get(id as NameId)) as u32);
         }
         let cap = (self.spans.len().max(16) * 2).next_power_of_two();
         self.buckets = vec![0; cap];
@@ -225,7 +228,7 @@ impl NamePool {
     pub fn heap_bytes(&self) -> usize {
         self.arena.capacity()
             + self.spans.capacity() * 8
-            + self.hashes.capacity() * 8
+            + self.hashes.capacity() * 4
             + self.buckets.capacity() * 4
     }
 
@@ -239,7 +242,7 @@ impl NamePool {
         (
             self.arena.capacity(),
             self.spans.capacity() * 8,
-            self.hashes.capacity() * 8,
+            self.hashes.capacity() * 4,
             self.buckets.capacity() * 4,
         )
     }
