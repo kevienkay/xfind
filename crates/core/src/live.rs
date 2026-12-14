@@ -139,20 +139,23 @@ impl<'a> Mutator<'a> {
             // A node never changes between file and directory, and not every
             // backend's event record carries the directory bit. Keep it sticky
             // so a thin event cannot silently turn a directory into a file.
-            let is_dir_node = is_dir(self.snap.table.attrs[i]) || is_dir(attrs);
+            let is_dir_node = self.snap.table.is_dir_node(node) || is_dir(attrs);
             if was_deleted {
                 self.snap.table.flags[i] &= !FLAG_DELETED;
                 self.snap.tombs = self.snap.tombs.saturating_sub(1);
             }
             self.snap.table.name[i] = nid;
             self.snap.table.size[i] = size;
-            self.snap.table.mtime[i] = mtime;
-            self.snap.table.ctime[i] = ctime;
-            self.snap.table.attrs[i] = if is_dir_node {
-                attrs | ATTR_DIRECTORY
-            } else {
-                attrs
-            };
+            self.snap.table.set_mtime(node, mtime);
+            self.snap.table.set_ctime(node, ctime);
+            self.snap.table.set_attrs(
+                node,
+                if is_dir_node {
+                    attrs | ATTR_DIRECTORY
+                } else {
+                    attrs
+                },
+            );
             if parent != NODE_NONE {
                 if self.snap.table.flags[i] & FLAG_ROOT != 0 {
                     self.snap.table.flags[i] &= !FLAG_ROOT;
@@ -225,10 +228,10 @@ impl<'a> Mutator<'a> {
         self.snap.table.name[i] = nid;
         if new_parent_frn != frn {
             if let Some(p) = self.snap.table.node_for_frn(new_parent_frn) {
-                if self.snap.table.parent[i] != p && is_dir(self.snap.table.attrs[i]) {
+                if self.snap.table.parent[i] != p && self.snap.table.is_dir_node(node) {
                     self.structure_dirty = true;
                 }
-                if !is_dir(self.snap.table.attrs[i]) {
+                if !self.snap.table.is_dir_node(node) {
                     self.snap.table.depth[i] = self.snap.table.depth[p as usize].saturating_add(1);
                 }
                 self.snap.table.parent[i] = p;
@@ -252,9 +255,9 @@ impl<'a> Mutator<'a> {
         };
         let i = node as usize;
         self.snap.table.size[i] = size;
-        self.snap.table.mtime[i] = mtime;
+        self.snap.table.set_mtime(node, mtime);
         if let Some(a) = attrs {
-            self.snap.table.attrs[i] = a;
+            self.snap.table.set_attrs(node, a);
         }
         self.stats.updated += 1;
         true
@@ -431,8 +434,8 @@ impl LiveIndex {
                     node: h.node,
                     path: g.path_of(h.node),
                     size: g.table.size[i],
-                    mtime: g.table.mtime[i],
-                    attrs: g.table.attrs[i],
+                    mtime: g.table.mtime_at(h.node),
+                    attrs: g.table.attrs_of(h.node),
                     score: h.score,
                 }
             })

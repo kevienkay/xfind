@@ -8,8 +8,8 @@
 //! names    u32 arena_len | arena bytes
 //!          u32 count      | (u32 off, u32 len) * count
 //! table    u32 count      | frn u64* | parent u32* | name u32*
-//!                         | size u64* | mtime i64* | ctime i64*
-//!                         | attrs u32* | flags u8*
+//!                         | size u64* | mtime u32* | ctime u32*
+//!                         | attrs u16* | flags u8*
 //! roots    u32 count      | node u32*
 //! delta    u32 count      | node u32*
 //! subtree  u32 count      | (u32 dir, u32 end) * count
@@ -35,11 +35,11 @@ use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-/// Bumped for the bigram section. An older snapshot has no bigrams to read, so
-/// it is rejected rather than silently falling back to the name scan — a slow
-/// query is one thing, an index that answers differently depending on when it
-/// was built is another.
-pub const SNAPSHOT_VERSION: u32 = 6;
+/// v7 narrows the timestamp and attribute columns (u32/u16). v6 is still read
+/// and converted on load, so upgrading does not force an 85-second rebuild.
+pub const SNAPSHOT_VERSION: u32 = 7;
+/// The last layout before the narrowed columns.
+const SNAPSHOT_VERSION_V6: u32 = 6;
 
 pub fn save(snap: &Snapshot, path: &Path) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
@@ -103,9 +103,9 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     put_u32s(w, &t.parent, &mut buf)?;
     put_u32s(w, &t.name, &mut buf)?;
     put_u64s(w, &t.size, &mut buf)?;
-    put_i64s(w, &t.mtime, &mut buf)?;
-    put_i64s(w, &t.ctime, &mut buf)?;
-    put_u32s(w, &t.attrs, &mut buf)?;
+    put_u32s(w, &t.mtime, &mut buf)?;
+    put_u32s(w, &t.ctime, &mut buf)?;
+    put_u16s(w, &t.attrs, &mut buf)?;
     w.write_all(&t.flags)?;
     w.write_all(&t.depth)?;
 
@@ -194,7 +194,7 @@ fn put_u64s<W: Write>(w: &mut W, v: &[u64], buf: &mut Vec<u8>) -> io::Result<()>
     Ok(())
 }
 
-fn put_i64s<W: Write>(w: &mut W, v: &[i64], buf: &mut Vec<u8>) -> io::Result<()> {
+fn put_u16s<W: Write>(w: &mut W, v: &[u16], buf: &mut Vec<u8>) -> io::Result<()> {
     for chunk in v.chunks(8192) {
         buf.clear();
         for x in chunk {
@@ -224,9 +224,10 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
         return Err(Error::Corrupt("bad magic"));
     }
     let version = r.u32()?;
-    if version != SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V6 {
         return Err(Error::Corrupt("snapshot version mismatch"));
     }
+    let v6 = version == SNAPSHOT_VERSION_V6;
     let volume_id = r.u32()?;
     let generation = r.u64()?;
     let built_at = r.i64()?;
@@ -253,9 +254,23 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     table.parent = read_u32s(r, n)?;
     table.name = read_u32s(r, n)?;
     table.size = read_u64s(r, n)?;
-    table.mtime = read_i64s(r, n)?;
-    table.ctime = read_i64s(r, n)?;
-    table.attrs = read_u32s(r, n)?;
+    if v6 {
+        // The pre-narrowing layout stored i64 times and a u32 attribute word.
+        // Convert in place: the old column is read, then dropped before the next.
+        table.mtime = read_i64s(r, n)?
+            .into_iter()
+            .map(crate::model::encode_time)
+            .collect();
+        table.ctime = read_i64s(r, n)?
+            .into_iter()
+            .map(crate::model::encode_time)
+            .collect();
+        table.attrs = read_u32s(r, n)?.into_iter().map(|a| a as u16).collect();
+    } else {
+        table.mtime = read_u32s(r, n)?;
+        table.ctime = read_u32s(r, n)?;
+        table.attrs = read_u16s(r, n)?;
+    }
     table.flags = r.take(n)?.to_vec();
     table.depth = r.take(n)?.to_vec();
     mark("table-columns");
@@ -435,6 +450,22 @@ fn read_u32s(r: &mut R, n: usize) -> Result<Vec<u32>, Error> {
             buf[..k * 4]
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+        );
+    }
+    Ok(out)
+}
+
+fn read_u16s(r: &mut R, n: usize) -> Result<Vec<u16>, Error> {
+    let mut out = Vec::with_capacity(n);
+    let mut buf = [0u8; READ_CHUNK];
+    let per = READ_CHUNK / 2;
+    for _ in 0..n.div_ceil(per) {
+        let k = (n - out.len()).min(per);
+        r.fill(&mut buf[..k * 2])?;
+        out.extend(
+            buf[..k * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes(c.try_into().unwrap())),
         );
     }
     Ok(out)

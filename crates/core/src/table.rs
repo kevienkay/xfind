@@ -5,9 +5,10 @@
 //! predicate scan streams 13 bytes per file instead of 56, which is roughly a
 //! 4x reduction in memory bandwidth — the dominant cost of a substring scan.
 //!
-//! Per node: 8 (frn) + 4 (parent) + 4 (name) + 8 (size) + 8 (mtime) + 8 (ctime)
-//! + 4 (attrs) + 1 (flags) + 1 (depth) = 46 bytes, plus the interned name
-//! amortized once per *unique* name.
+//! Per node: 8 (frn) + 4 (parent) + 4 (name) + 8 (size) + 4 (mtime) + 4 (ctime)
+//! + 2 (attrs) + 1 (flags) + 1 (depth) = 36 bytes, plus the interned name
+//! amortized once per *unique* name. Times are seconds since the epoch in a
+//! u32 (1970..2106); attributes are the low 16 bits.
 
 use crate::model::*;
 
@@ -175,9 +176,13 @@ pub struct FileTable {
     pub parent: Vec<NodeId>,
     pub name: Vec<NameId>,
     pub size: Vec<u64>,
-    pub mtime: Vec<i64>,
-    pub ctime: Vec<i64>,
-    pub attrs: Vec<u32>,
+    /// Stored as seconds since the epoch; see [`crate::model::encode_time`].
+    /// A timestamp outside 1970..2106 is stored as unknown.
+    pub mtime: Vec<u32>,
+    pub ctime: Vec<u32>,
+    /// The low 16 bits of the file attributes. Everything the engine queries
+    /// (directory, hidden, system, reparse point) lives there.
+    pub attrs: Vec<u16>,
     pub flags: Vec<u8>,
     /// Distance from the root, saturating at 255.
     ///
@@ -253,12 +258,38 @@ impl FileTable {
 
     #[inline]
     pub fn attrs_of(&self, n: NodeId) -> u32 {
-        self.attrs[n as usize]
+        self.attrs[n as usize] as u32
+    }
+
+    /// Decoded timestamp for a node, with `TIME_UNKNOWN` for a missing one.
+    #[inline]
+    pub fn mtime_at(&self, n: NodeId) -> i64 {
+        decode_time(self.mtime[n as usize])
+    }
+
+    #[inline]
+    pub fn ctime_at(&self, n: NodeId) -> i64 {
+        decode_time(self.ctime[n as usize])
+    }
+
+    #[inline]
+    pub fn set_mtime(&mut self, n: NodeId, ts: i64) {
+        self.mtime[n as usize] = encode_time(ts);
+    }
+
+    #[inline]
+    pub fn set_ctime(&mut self, n: NodeId, ts: i64) {
+        self.ctime[n as usize] = encode_time(ts);
+    }
+
+    #[inline]
+    pub fn set_attrs(&mut self, n: NodeId, attrs: u32) {
+        self.attrs[n as usize] = attrs as u16;
     }
 
     #[inline]
     pub fn is_dir_node(&self, n: NodeId) -> bool {
-        is_dir(self.attrs[n as usize])
+        is_dir(self.attrs_of(n))
     }
 
     #[inline]
@@ -287,9 +318,9 @@ impl FileTable {
         self.parent.push(parent);
         self.name.push(name);
         self.size.push(size);
-        self.mtime.push(mtime);
-        self.ctime.push(ctime);
-        self.attrs.push(attrs);
+        self.mtime.push(encode_time(mtime));
+        self.ctime.push(encode_time(ctime));
+        self.attrs.push(attrs as u16);
         self.flags.push(flags);
         // Callers that know the parent fix this up (`Mutator::upsert`); the DFS
         // layout recomputes the whole column.
@@ -307,9 +338,9 @@ impl FileTable {
             + (self.parent.capacity() * 4)
             + (self.name.capacity() * 4)
             + (self.size.capacity() * 8)
-            + (self.mtime.capacity() * 8)
-            + (self.ctime.capacity() * 8)
-            + (self.attrs.capacity() * 4)
+            + (self.mtime.capacity() * 4)
+            + (self.ctime.capacity() * 4)
+            + (self.attrs.capacity() * 2)
             + self.flags.capacity()
             + self.depth.capacity()
             + self.frn_map.heap_bytes()
@@ -573,9 +604,9 @@ pub fn apply_layout(table: &mut FileTable, layout: &DfsLayout) -> Vec<(NodeId, u
             layout.parent[new],
             table.name[i],
             table.size[i],
-            table.mtime[i],
-            table.ctime[i],
-            table.attrs[i],
+            table.mtime_at(old),
+            table.ctime_at(old),
+            table.attrs_of(old),
             table.flags[i] & !FLAG_ROOT,
         );
     }
@@ -660,9 +691,9 @@ pub fn compact(table: &mut FileTable, roots: &[NodeId]) -> (FileTable, Vec<Optio
             NODE_NONE,
             table.name[node],
             table.size[node],
-            table.mtime[node],
-            table.ctime[node],
-            table.attrs[node],
+            table.mtime_at(node as NodeId),
+            table.ctime_at(node as NodeId),
+            table.attrs_of(node as NodeId),
             table.flags[node] & !FLAG_ROOT,
         );
         remap[node] = Some(new_id);

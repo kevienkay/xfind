@@ -100,9 +100,9 @@ pub fn diff_dir(
             let i = old_node as usize;
             if snap.table.frn[i] == f.frn
                 && snap.table.size[i] == f.size
-                && snap.table.mtime[i] == f.mtime
-                && snap.table.ctime[i] == f.ctime
-                && snap.table.attrs[i] == f.attrs
+                && snap.table.mtime_at(old_node) == f.mtime
+                && snap.table.ctime_at(old_node) == f.ctime
+                && snap.table.attrs_of(old_node) == f.attrs
             {
                 continue; // untouched
             }

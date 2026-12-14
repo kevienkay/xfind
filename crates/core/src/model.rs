@@ -23,6 +23,32 @@ pub const SIZE_UNKNOWN: u64 = u64::MAX;
 /// Timestamp is not available.
 pub const TIME_UNKNOWN: i64 = i64::MIN;
 
+/// Stored timestamp: seconds since the Unix epoch, with `u32::MAX` meaning
+/// unknown. This covers 1970-01-01 through 2106-02-07. A timestamp outside
+/// that range (or the `TIME_UNKNOWN` sentinel) is stored as unknown; the
+/// in-memory columns are half the size of `i64` at three million nodes.
+pub const TIME_STAMP_UNKNOWN: u32 = u32::MAX;
+
+/// Fold an `i64` timestamp into the two-u32-byte column representation.
+#[inline]
+pub fn encode_time(ts: i64) -> u32 {
+    if ts == TIME_UNKNOWN || ts < 0 || ts >= TIME_STAMP_UNKNOWN as i64 {
+        TIME_STAMP_UNKNOWN
+    } else {
+        ts as u32
+    }
+}
+
+/// The inverse of [`encode_time`]. Unknown stays `TIME_UNKNOWN`, not 1970.
+#[inline]
+pub fn decode_time(stamp: u32) -> i64 {
+    if stamp == TIME_STAMP_UNKNOWN {
+        TIME_UNKNOWN
+    } else {
+        stamp as i64
+    }
+}
+
 // FILE_ATTRIBUTE_* values, reused on POSIX for the directory bit so the core
 // never needs to branch on the host platform.
 pub const ATTR_READONLY: u32 = 0x0000_0001;
@@ -260,6 +286,16 @@ mod tests {
     #[test]
     fn folding() {
         assert_eq!(fold_case("Chrome.EXE"), "chrome.exe");
+    }
+
+    #[test]
+    fn timestamps_roundtrip_through_the_narrow_column() {
+        assert_eq!(encode_time(0), 0);
+        assert_eq!(decode_time(encode_time(1_700_000_000)), 1_700_000_000);
+        assert_eq!(decode_time(encode_time(TIME_UNKNOWN)), TIME_UNKNOWN);
+        assert_eq!(decode_time(encode_time(-1)), TIME_UNKNOWN);
+        assert_eq!(decode_time(encode_time(u32::MAX as i64)), TIME_UNKNOWN);
+        assert_eq!(decode_time(TIME_STAMP_UNKNOWN), TIME_UNKNOWN);
     }
 
     #[test]

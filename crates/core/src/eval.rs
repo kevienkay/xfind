@@ -323,9 +323,9 @@ impl ColPred {
                 }
                 TimeSpec::At(op, abs) => time_mask::<FIRST>(acc, &t.ctime, op, abs, |ts| ts),
             },
-            ColPred::Dir => set::<FIRST, _>(acc, &t.attrs, is_dir),
-            ColPred::File => set::<FIRST, _>(acc, &t.attrs, |a| !is_dir(a)),
-            ColPred::Hidden => set::<FIRST, _>(acc, &t.attrs, is_hidden),
+            ColPred::Dir => set::<FIRST, _>(acc, &t.attrs, |a| is_dir(a as u32)),
+            ColPred::File => set::<FIRST, _>(acc, &t.attrs, |a| !is_dir(a as u32)),
+            ColPred::Hidden => set::<FIRST, _>(acc, &t.attrs, |a| is_hidden(a as u32)),
         }
     }
 }
@@ -340,17 +340,27 @@ impl ColPred {
 #[inline]
 fn time_mask<const FIRST: bool>(
     acc: &mut [u8],
-    col: &[i64],
+    col: &[u32],
     op: CmpOp,
     bound: i64,
     v: impl Fn(i64) -> i64,
 ) {
     match op {
-        CmpOp::Lt => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) < bound),
-        CmpOp::Le => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) <= bound),
-        CmpOp::Gt => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) > bound),
-        CmpOp::Ge => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) >= bound),
-        CmpOp::Eq => set::<FIRST, _>(acc, col, |ts| ts != TIME_UNKNOWN && v(ts) == bound),
+        CmpOp::Lt => set::<FIRST, _>(acc, col, |ts| {
+            ts != TIME_STAMP_UNKNOWN && v(ts as i64) < bound
+        }),
+        CmpOp::Le => set::<FIRST, _>(acc, col, |ts| {
+            ts != TIME_STAMP_UNKNOWN && v(ts as i64) <= bound
+        }),
+        CmpOp::Gt => set::<FIRST, _>(acc, col, |ts| {
+            ts != TIME_STAMP_UNKNOWN && v(ts as i64) > bound
+        }),
+        CmpOp::Ge => set::<FIRST, _>(acc, col, |ts| {
+            ts != TIME_STAMP_UNKNOWN && v(ts as i64) >= bound
+        }),
+        CmpOp::Eq => set::<FIRST, _>(acc, col, |ts| {
+            ts != TIME_STAMP_UNKNOWN && v(ts as i64) == bound
+        }),
     }
 }
 
@@ -646,15 +656,15 @@ impl Ctx<'_> {
             }
             Matcher::Time(field, spec) => {
                 let ts = match field {
-                    TimeField::Modified => t.mtime[i],
-                    TimeField::Created => t.ctime[i],
+                    TimeField::Modified => t.mtime_at(node),
+                    TimeField::Created => t.ctime_at(node),
                 };
                 spec.test(ts, self.now)
             }
             Matcher::Type(want) => FileType::from_ext_bytes(snap.ext_of(node)) == *want,
             Matcher::Kind(Kind::Dir) => t.is_dir_node(node),
             Matcher::Kind(Kind::File) => !t.is_dir_node(node),
-            Matcher::Kind(Kind::Hidden) => is_hidden(t.attrs[i]),
+            Matcher::Kind(Kind::Hidden) => is_hidden(t.attrs_of(node)),
             Matcher::Unsupported(_) => false,
         }
     }
@@ -1067,11 +1077,11 @@ fn score(t: &FileTable, i: usize, name_len: usize, depth: i32, kind: MatchKind, 
     let name_len = name_len.min(32) as i32;
     let mut s = kind.base_score() + (32 - name_len) * 3 + (10 - depth) * 6;
 
-    if is_hidden(t.attrs[i]) {
+    if is_hidden(t.attrs_of(i as NodeId)) {
         s -= 40;
     }
 
-    let mtime = t.mtime[i];
+    let mtime = t.mtime_at(i as NodeId);
     if mtime != TIME_UNKNOWN {
         let age = now - mtime;
         s += if age < 3_600 {

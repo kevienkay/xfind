@@ -1213,8 +1213,24 @@ catch-up        walking every directory under the root — minutes on a full dis
 
 测试 313 → 315（`one_name_after_a_shrink_does_not_double_the_pool`、`a_pool_that_lost_names_gives_the_bucket_table_back`）。
 
+### 列宽：确认后落地（snapshot v7）
+
+用户确认后做了：`mtime`/`ctime` 从 `i64` 改成 `u32` 秒，`attrs` 从 `u32` 改成 `u16`（低 16 位；引擎查询的目录/隐藏/系统/重解析点都在里面）。
+读 v6 快照时在内存里转换，**不强制重建 85 秒**；新写的是 v7。
+
+| | 之前（3.235M 节点） | 之后（3.244M 节点） |
+|---|---:|---:|
+| `total RAM` | 376.2 MB | **344.9 MB** |
+| `table` | 160.1 MB | **128.9 MB** |
+| `columns` | 143.7 MB（46.6 B/node） | **112.5 MB（36.4 B/node）** |
+
+**-31.3 MB（-8.3%）**，和预测的 -32.4 MB 一致。时间范围是 1970-01-01..2106-02-07；
+范围外或 `TIME_UNKNOWN` 仍存为 unknown，所有时间过滤器都失败——和「后端不知道时间」语义相同，
+不会变成 1970。`decode_time` 的测试和现有时间过滤测试都过了；用当前 v6 快照迁移后
+`modified:<7d`、`created:>2024-01-01` 两条查询仍然有结果。
+`cargo test --workspace --all-targets`：347 passed。
+
 ### 还没做的
 
-- **列宽（mtime/ctime → u32、attrs → u16）**：约 -32 MB，但需要 snapshot v7、迁移和「1970 年前的时间怎么办」的产品决定。审阅自己标了「需要产品确认」，这一条等确认。
 - **名字 arena 前缀压缩**：审阅标 P2/高风险（随机访问变慢），同意。
 - **单字符并行计数**：`a` 真正的杠杆在这里，但它改的是产品语义（现在承诺「计数 + 索引序前 N 条」），要单独决定。

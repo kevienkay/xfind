@@ -439,9 +439,9 @@ impl IndexBuilder {
             let i = node as usize;
             self.table.name[i] = nid;
             self.table.size[i] = size;
-            self.table.mtime[i] = mtime;
-            self.table.ctime[i] = ctime;
-            self.table.attrs[i] = attrs;
+            self.table.set_mtime(node, mtime);
+            self.table.set_ctime(node, ctime);
+            self.table.set_attrs(node, attrs);
             self.table.flags[i] &= !FLAG_DELETED;
             self.parent_frn[i] = parent_frn;
             return node;

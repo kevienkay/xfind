@@ -482,7 +482,7 @@ pub fn catch_up(
         let mtime = mtime_of(&md);
         if !force && mtime != TIME_UNKNOWN && mtime < fence {
             if let Some(n) = node {
-                if snap.table.mtime[n as usize] == mtime {
+                if snap.table.mtime_at(n) == mtime {
                     // The entry list is exactly what the snapshot recorded, so
                     // there is nothing to diff here. Subdirectories still have
                     // to be probed: a change *inside* one of them does not bump
@@ -535,7 +535,7 @@ pub fn catch_up(
         // re-read on every single start — the prune path would never converge.
         // A metadata-only upsert does not touch the delta, so it is free.
         if let Some(n) = node {
-            if snap.table.mtime[n as usize] != mtime {
+            if snap.table.mtime_at(n) != mtime {
                 let parent_frn = match snap.table.parent[n as usize] {
                     fastfind_core::NODE_NONE => frn,
                     p => snap.table.frn[p as usize],
@@ -548,7 +548,7 @@ pub fn catch_up(
                     size: SIZE_UNKNOWN,
                     mtime,
                     ctime: ctime_of(&md),
-                    attrs: snap.table.attrs[n as usize],
+                    attrs: snap.table.attrs_of(n),
                 });
                 report.upserts += 1;
             }

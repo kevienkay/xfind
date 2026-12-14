@@ -2207,7 +2207,7 @@ fn survey_text(snap: &Snapshot, from: u32, hi: u32) -> (usize, u64) {
             n += 1;
             continue;
         }
-        if is_dir(snap.table.attrs[i]) {
+        if is_dir(snap.table.attrs_of(n)) {
             if is_noise_dir(snap.names.get(snap.table.name[i])) {
                 n = snap.subtree_end(n);
                 continue;
@@ -2655,7 +2655,7 @@ fn cmd_content(argv: &[String]) -> i32 {
                 node += 1;
                 continue;
             }
-            if is_dir(snap.table.attrs[i]) {
+            if is_dir(snap.table.attrs_of(node)) {
                 // A directory's subtree is a contiguous range, so skipping noise is
                 // a jump, not a filter.
                 if is_noise_dir(snap.names.get(snap.table.name[i])) {
@@ -2682,7 +2682,7 @@ fn cmd_content(argv: &[String]) -> i32 {
             considered += 1;
             let path = snap.path_of(node);
             let size = snap.table.size[i];
-            let mtime = snap.table.mtime[i];
+            let mtime = snap.table.mtime_at(node);
             match engine.index_file(snap.table.frn[i], Path::new(&path), size, mtime) {
                 Ok(fastfind_content::IndexOutcome::Indexed) => {
                     indexed += 1;
@@ -3648,18 +3648,18 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
         acc
     });
     let mtime_sum = scan(&mut || {
-        let mut acc = 0i64;
+        let mut acc = 0u64;
         for i in 0..n {
-            acc = acc.wrapping_add(t.mtime[i]);
+            acc = acc.wrapping_add(t.mtime[i] as u64);
         }
-        acc as u64
+        acc
     });
     let attr_sum = scan(&mut || {
-        let mut acc = 0u32;
+        let mut acc = 0u64;
         for i in 0..n {
-            acc = acc.wrapping_add(t.attrs[i]);
+            acc = acc.wrapping_add(t.attrs[i] as u64);
         }
-        acc as u64
+        acc
     });
 
     // The same comparison, written three ways. The predicate pre-filter has to

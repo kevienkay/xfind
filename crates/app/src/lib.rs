@@ -480,7 +480,8 @@ impl Engine {
         let i = node as usize;
         let name = String::from_utf8_lossy(snap.names.get(t.name[i])).into_owned();
         let size = (t.size[i] != SIZE_UNKNOWN).then_some(t.size[i]);
-        let modified_at = (t.mtime[i] != TIME_UNKNOWN).then_some(t.mtime[i]);
+        let mtime = t.mtime_at(node);
+        let modified_at = (mtime != TIME_UNKNOWN).then_some(mtime);
         SearchResult {
             file_id: t.frn[i],
             path: snap.path_of(node),
@@ -491,7 +492,7 @@ impl Engine {
             snippet: None,
             size,
             modified_at,
-            is_dir: is_dir(t.attrs[i]),
+            is_dir: is_dir(t.attrs_of(node)),
             // Set by the caller that knows the volumes: `Engine` searches one
             // snapshot and has no idea whether the disk under it is still there.
             volume_missing: false,
@@ -698,5 +699,5 @@ fn tokenize_needles(q: &str) -> Vec<String> {
 /// `true` when the node would be hidden from a default listing. Exposed because
 /// both the UI and the CLI need the same definition.
 pub fn is_hidden_node(snap: &Snapshot, node: NodeId) -> bool {
-    is_hidden(snap.table.attrs[node as usize])
+    is_hidden(snap.table.attrs_of(node))
 }
