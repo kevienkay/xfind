@@ -414,6 +414,11 @@ fn load_snapshot_stats(
     let mut rebuilt = false;
     if !log.is_empty() {
         rebuilt = fastfind_core::live::apply_changes(&mut snap, &log.changes).rebuilt;
+        // Replay can carry a child whose parent directory is not in the
+        // baseline (a full catch-up after downtime used to leave 25 of them on
+        // this machine). Those bare roots have no path; drop them as loading a
+        // saved snapshot already does.
+        snap.drop_orphan_roots();
     }
     Ok((snap, log, rebuilt))
 }
@@ -946,6 +951,11 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     let t = Instant::now();
     if !changes.is_empty() {
         live.apply(&changes);
+        // The same orphan cleanup after a full catch-up: a child whose parent
+        // the baseline does not contain must not survive as a bare-name root.
+        live.write(|s| {
+            s.drop_orphan_roots();
+        });
     }
     let apply = t.elapsed();
     // What the catch-up changed, as paths. Taken from the table rather than
