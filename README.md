@@ -153,12 +153,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 302 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 308 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 13 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 302 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 13 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 308 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 
@@ -170,6 +170,7 @@ UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 13 项
 - 目录移动会触发一次全量重建（**2.09 s @3.07M 节点**）。这一次是语义上必须付的：一个目录换了父节点，它下面所有子树的连续区间都失效，没法局部修。变的是**谁来付** —— 写者付一次，然后立刻把基线发布出去并清空日志，所以不再每个启动的进程各付一遍。
 - 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。撞上上限的那一次不等 `--save-interval`：上限之后最多一分钟就写（`CAP_SAVE_GAP`），否则一次 `cargo build` 就能把 6 万条的上限顶到 8 万条。
 - 全文只覆盖 P0 文本格式（代码、Markdown、JSON/YAML、CSV/LOG、HTML/CSS）；PDF/Office 需要 P1 解析器。
+- **硬链接**：macOS/Linux 上每个名字都是一条独立记录，三个名字三个结果（`docs/HARDLINKS.md`）。Windows 上仍然是每个文件记录一条 —— `$MFT` 记录可以带多个 `$FILE_NAME`，但 `parse_full` 只返回一个；`index`/`doctor` 会报 `N file(s) with more than one name`，把这个缺口变成数字而不是沉默。带 `$ATTRIBUTE_LIST` 的记录同理（`N record(s) carry an $ATTRIBUTE_LIST`）。
 - **Windows 的 `exclude` 只对目录遍历那条路生效**：`$MFT` 是直接读整张表的，记录里只有名字和父 FRN、没有路径，要认前缀就得把路径重建出来——那正是读表想省掉的事。所以 Windows 上排除靠的是遍历回退路径（`scan_path` 的非 MFT 分支），这一点写在 `crates/platform/src/windows/mod.rs` 里而不是藏着。
 - 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。
 - 内容检索是**先过滤再截断**：早先「先取页再复核」在删掉一半文件后，默认查询只能看到应得的 45%。

@@ -135,13 +135,19 @@ pub struct Scan {
     /// normal on a live system.
     pub denied: u64,
     pub mounts: u64,
+    /// Files with more than one name. See `ScanReport::hardlinks`: on POSIX
+    /// every name is indexed, on Windows one per record.
+    pub hardlinks: u64,
+    /// Records whose names may be split across extension records.
+    pub attr_list: u64,
     pub elapsed_ms: u128,
 }
 
 impl Scan {
     pub fn write(&self, dir: &Path) {
         let text = format!(
-            "finished {}\nroot {}\nfiles {}\ndirs {}\nskipped {}\ndenied {}\nmounts {}\nelapsed_ms {}\n",
+            "finished {}\nroot {}\nfiles {}\ndirs {}\nskipped {}\ndenied {}\nmounts {}\n\
+             hardlinks {}\nattr_list {}\nelapsed_ms {}\n",
             self.finished,
             self.root.replace('\n', " "),
             self.files,
@@ -149,6 +155,8 @@ impl Scan {
             self.skipped,
             self.denied,
             self.mounts,
+            self.hardlinks,
+            self.attr_list,
             self.elapsed_ms
         );
         let _ = write_atomic(&dir.join(SCAN_FILE), &text);
@@ -164,6 +172,8 @@ impl Scan {
             skipped: 0,
             denied: 0,
             mounts: 0,
+            hardlinks: 0,
+            attr_list: 0,
             elapsed_ms: 0,
         };
         let mut finished = false;
@@ -183,6 +193,8 @@ impl Scan {
                 "skipped" => s.skipped = n(),
                 "denied" => s.denied = n(),
                 "mounts" => s.mounts = n(),
+                "hardlinks" => s.hardlinks = n(),
+                "attr_list" => s.attr_list = n(),
                 "elapsed_ms" => s.elapsed_ms = n() as u128,
                 _ => {}
             }
@@ -330,6 +342,8 @@ mod tests {
             skipped: 7,
             denied: 5,
             mounts: 3,
+            hardlinks: 41,
+            attr_list: 2,
             elapsed_ms: 85_120,
         }
         .write(&d);
@@ -342,6 +356,7 @@ mod tests {
         assert_eq!(s.root, "/Users/alice");
         assert_eq!((s.files, s.dirs), (3_112_715, 402_188));
         assert_eq!((s.skipped, s.denied, s.mounts), (7, 5, 3));
+        assert_eq!((s.hardlinks, s.attr_list), (41, 2));
         let _ = std::fs::remove_dir_all(&d);
     }
 

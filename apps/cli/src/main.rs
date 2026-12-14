@@ -499,6 +499,8 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
         skipped: report.errors,
         denied: report.denied,
         mounts: report.mounts,
+        hardlinks: report.hardlinks,
+        attr_list: report.attr_list,
         elapsed_ms: report.elapsed_ms,
     }
     .write(&native_dir(&dir));
@@ -555,6 +557,28 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
         // `size:` result.
         if report.with_meta > 0 {
             println!("  metadata   {:>12} (from $MFT)", num(report.with_meta));
+        }
+        // Hard links, said out loud on both platforms because the two do
+        // different things: POSIX indexes every name (so this is "included"),
+        // Windows indexes one per record (so this is "how many are missing").
+        // A number that is silently zero on one platform and silently non-zero
+        // on the other is how the two backends drift apart.
+        if report.hardlinks > 0 {
+            println!(
+                "  hardlinks  {:>12} ({})",
+                num(report.hardlinks),
+                if cfg!(windows) {
+                    "one name per record indexed"
+                } else {
+                    "every name indexed"
+                }
+            );
+        }
+        if report.attr_list > 0 {
+            println!(
+                "  attr list  {:>12} (names in extension records, not read)",
+                num(report.attr_list)
+            );
         }
         println!(
             "  nodes      {:>12}\n  names      {:>12}  arena {}\n  index      {:>12}  {} trigrams / {} postings, {} bigrams / {} postings\n  total RAM  {:>12}",
@@ -2878,6 +2902,30 @@ fn cmd_doctor(argv: &[String]) -> i32 {
                         );
                         problems += 1;
                     }
+                }
+                // Hard links: a number on both platforms, because the two answer
+                // differently and the difference is otherwise invisible. POSIX
+                // indexed every name; Windows indexed one per record, and this is
+                // how many records had more. Not a problem either way — a problem
+                // is something that can be fixed, and this one cannot without an
+                // index format change (`docs/HARDLINKS.md`).
+                if scan.hardlinks > 0 {
+                    println!(
+                        "         {} file(s) with more than one name ({})",
+                        num(scan.hardlinks),
+                        if cfg!(windows) {
+                            "one name per record indexed"
+                        } else {
+                            "every name indexed"
+                        }
+                    );
+                }
+                if scan.attr_list > 0 {
+                    println!(
+                        "         {} record(s) carry an $ATTRIBUTE_LIST — some names live \
+                         in extension records and were not read",
+                        num(scan.attr_list)
+                    );
                 }
             }
         }

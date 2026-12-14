@@ -414,6 +414,19 @@ pub fn scan_volume_chunked(
             report.files += 1;
         }
         report.with_meta += 1;
+        // What this pass does *not* index. A record names one file in every
+        // directory it is hard-linked into, and `parse_full` returns one of
+        // those names — so a file with three links contributes one row here and
+        // three on POSIX. Counted rather than fixed: emitting an entry per name
+        // needs a path-derived identity (the record number is shared), and
+        // `docs/HARDLINKS.md` records why that is a separate change rather than
+        // a line in this loop.
+        if info.names > 1 && !dir {
+            report.hardlinks += 1;
+        }
+        if info.attr_list {
+            report.attr_list += 1;
+        }
         cb_ref(&Entry {
             frn,
             parent_frn: info.parent_frn,

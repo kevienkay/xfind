@@ -21,7 +21,35 @@ use fastfind_core::model::{
 #[cfg(unix)]
 fn identity(md: &fs::Metadata, path: &Path) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
-    let _ = path;
+    // A hardlink is several directory entries for one inode, and the index keys
+    // a node by identity: `IndexBuilder::upsert` matches by identity, so keying
+    // by inode made the *second* link rename the first. One node, one path, and
+    // the other names were unfindable — silently, because the index that
+    // resulted was perfectly consistent (`verify` said "ok").
+    //
+    // Measured before this changed, on three links to one file:
+    //
+    // ```text
+    // $ ls -li           31293993 link_a.txt  link_b.txt  original.txt
+    //   files 3 · nodes 2
+    //   search link_b   → 1 hit,  path .../link_b.txt
+    //   search link_a   → 0 hits
+    //   search original → 0 hits
+    //   verify          → ok
+    // ```
+    //
+    // So the question is not "does it matter" but "one node or three". The
+    // answer is three, and `docs/HARDLINKS.md` is the argument: this is a file
+    // *finder*, and the user who made a link wants to find the file by the name
+    // they remember. Keying by path costs a rename of a multi-link file one
+    // remove+insert, which is the same trade the FAT fallback already makes.
+    //
+    // Directories are excluded: `nlink > 1` is true for every directory (`.` and
+    // `..`), so without that check every directory in the tree would be keyed by
+    // path and every directory rename would be a delete plus an insert.
+    if !md.is_dir() && md.nlink() > 1 {
+        return (path_id(path), md.dev());
+    }
     // inode is unique per (device, inode); we index one volume at a time, so the
     // inode alone is a valid key. Multi-volume support keys on (dev, ino).
     (md.ino(), md.dev())
@@ -254,6 +282,16 @@ pub fn scan(
                 }
             } else {
                 report.files += 1;
+                // Counted here rather than in `identity` so the number means
+                // "entries with more than one link", which on this backend is
+                // also "entries that were all indexed".
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if md.nlink() > 1 {
+                        report.hardlinks += 1;
+                    }
+                }
             }
         }
     }

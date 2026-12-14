@@ -150,10 +150,14 @@ pub fn parse_full(record: &mut [u8], name: &mut String) -> Option<RecordInfo> {
     crate::ntfs::decode_utf16(&record[start..start + len], name);
     let parent_frn = a.parent_frn;
     let sequence = a.sequence;
+    let names = a.names;
+    let attr_list = a.attr_list;
     Some(RecordInfo {
         meta: a.finish(),
         parent_frn,
         sequence,
+        names,
+        attr_list,
     })
 }
 
@@ -235,6 +239,24 @@ pub struct RecordInfo {
     /// is the full 64 bits, so an entry built from the index alone would never
     /// match the parent that names it.
     pub sequence: u16,
+    /// How many `$FILE_NAME` attributes the record carries, 8.3 aliases
+    /// included.
+    ///
+    /// More than one means the file has hard links (or a DOS alias), and since
+    /// `parse_full` returns *one* name, the caller is indexing one directory
+    /// entry out of several. `docs/HARDLINKS.md` is why that is a number rather
+    /// than a silence: the POSIX walk indexes every entry, and a Windows volume
+    /// that quietly does something else makes `fastfind` two products.
+    ///
+    /// Counted in the attribute loop that already runs, so this costs nothing.
+    pub names: u32,
+    /// Whether the record has an `$ATTRIBUTE_LIST`, i.e. some of its attributes
+    /// — including possibly some of its `$FILE_NAME`s — live in extension
+    /// records this parser does not follow.
+    ///
+    /// `names` is then a lower bound, and `size` may be `SIZE_UNKNOWN`. Reported
+    /// so that "how much of this volume did we actually read" has an answer.
+    pub attr_list: bool,
 }
 
 /// What one pass over a record's attributes found.
@@ -258,6 +280,11 @@ struct Attrs {
     /// Whether `$DATA` was found — including a zero-length one, because an
     /// empty file really is zero bytes.
     size_from_data: bool,
+    /// `$FILE_NAME` attributes seen, 8.3 aliases included. See
+    /// [`RecordInfo::names`].
+    names: u32,
+    /// An `$ATTRIBUTE_LIST` was present. See [`RecordInfo::attr_list`].
+    attr_list: bool,
 }
 
 impl Attrs {
@@ -306,6 +333,8 @@ fn walk(record: &mut [u8]) -> Option<Attrs> {
         name_is_dos: false,
         file_name_size: SIZE_UNKNOWN,
         size_from_data: false,
+        names: 0,
+        attr_list: false,
     };
     if a.meta.is_dir {
         a.meta.attrs |= ATTR_DIRECTORY;
@@ -342,6 +371,7 @@ fn walk(record: &mut [u8]) -> Option<Attrs> {
             // anything — but it is better than dropping a file whose only name
             // happens to be one, so it is kept until a real name shows up.
             ATTR_FILE_NAME if !non_resident => {
+                a.names += 1;
                 if let Some((at, at_len)) = resident_range(attr) {
                     if at_len >= 0x42 {
                         let v = &attr[at..at + at_len];
@@ -368,6 +398,7 @@ fn walk(record: &mut [u8]) -> Option<Attrs> {
                 };
                 a.size_from_data = true;
             }
+            ATTR_ATTRIBUTE_LIST => a.attr_list = true,
             _ => {}
         }
 
@@ -1217,6 +1248,81 @@ mod tests {
         let mut r = build(FLAG_IN_USE, 0, &[a]);
         // Parsing terminates and simply finds nothing.
         assert_eq!(parse(&mut r).unwrap().size, SIZE_UNKNOWN);
+    }
+
+    /// A record that names one file in three directories is a hard link, and
+    /// `parse_full` returns one of those names — so the caller is indexing one
+    /// entry out of three. `names` is how it can say so.
+    ///
+    /// The count is free: it is incremented in the attribute loop that already
+    /// runs. What it buys is that the Windows walk can report "N files with more
+    /// than one name" instead of a number that is silently right on POSIX and
+    /// silently different here (`docs/HARDLINKS.md`).
+    #[test]
+    fn a_record_with_three_names_says_so() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "one.txt", 1, 5000),
+                file_name(43, "two.txt", 1, 5000),
+                file_name(44, "three.txt", 1, 5000),
+                resident(ATTR_DATA, &[0u8; 16]),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("three names parse");
+        assert_eq!(info.names, 3);
+        // One name is returned, and which one is arbitrary — that is the whole
+        // point of counting rather than assuming.
+        assert!(name.ends_with(".txt"), "{name:?}");
+        assert!(!info.attr_list);
+    }
+
+    /// The 8.3 alias is a second `$FILE_NAME` in the same record, so it counts
+    /// too. It is not a hard link, but it *is* a name that is not indexed, and a
+    /// counter that ignored it would under-report on every pre-Longhorn name.
+    #[test]
+    fn an_eight_dot_three_alias_counts_as_a_second_name() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                file_name(42, "Program Files", 1, 0),
+                file_name(42, "PROGRA~1", 2, 0),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record parses");
+        assert_eq!(info.names, 2);
+        // The alias must not win, even though it is the second attribute.
+        assert_eq!(name, "Program Files");
+    }
+
+    /// `$ATTRIBUTE_LIST` means the rest of the attributes — possibly including
+    /// more names — live in an extension record this parser does not follow.
+    /// Flagged rather than ignored: `names` is then a lower bound, and the walk
+    /// reports it as "N records whose names may be incomplete".
+    #[test]
+    fn an_attribute_list_is_flagged_even_when_the_record_looks_complete() {
+        let mut r = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info(1_700_000_000, 0x20)),
+                resident(ATTR_ATTRIBUTE_LIST, &[0u8; 0x30]),
+                file_name(42, "only-one-here.txt", 1, 5000),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut r, &mut name).expect("record parses");
+        assert!(info.attr_list, "the flag has to survive the walk");
+        assert_eq!(
+            info.names, 1,
+            "one name found — and possibly not all of them"
+        );
     }
 
     #[test]

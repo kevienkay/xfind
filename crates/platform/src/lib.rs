@@ -185,6 +185,19 @@ pub struct ScanReport {
     /// does not normally read (NTFS: the `$MFT` records). Zero on backends that
     /// report these anyway, which is why it is a counter and not a flag.
     pub with_meta: u64,
+    /// Files the walk saw with more than one name — hard links.
+    ///
+    /// On POSIX every entry is indexed, so this is a count of what was
+    /// *included*. On Windows it is a count of what was **not**: a base record
+    /// yields one entry, so a file with three links contributes one row and this
+    /// number says how many rows are missing. Same field, two meanings, because
+    /// the useful question on both is "how many of these are there" — see
+    /// `docs/HARDLINKS.md`.
+    pub hardlinks: u64,
+    /// Records carrying an `$ATTRIBUTE_LIST`: some attributes, possibly
+    /// including names, live in extension records the parser does not follow.
+    /// Zero on POSIX.
+    pub attr_list: u64,
     pub elapsed_ms: u128,
 }
 
