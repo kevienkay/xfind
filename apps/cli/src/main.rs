@@ -2724,6 +2724,20 @@ fn cmd_stats(argv: &[String]) -> i32 {
         human_bytes(s.name_arena_bytes as u64),
         human_bytes((s.name_pool_bytes - s.name_arena_bytes) as u64)
     );
+    // Split out, because "hash 106 MB" is a number nobody can act on: offsets,
+    // hashes and buckets are three separate allocations and only one of them is
+    // the one worth attacking.
+    {
+        let (arena, spans, hashes, buckets) = snap.names.parts_bytes();
+        let n = s.names.max(1) as f64;
+        println!(
+            "  parts     arena {:.1} B/name · spans {:.1} · hashes {:.1} · buckets {:.1}",
+            arena as f64 / n,
+            spans as f64 / n,
+            hashes as f64 / n,
+            buckets as f64 / n
+        );
+    }
     println!("table       {}", human_bytes(s.table_bytes as u64));
     println!(
         "  columns   {}  ({:.1} B/node)",

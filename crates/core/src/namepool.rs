@@ -198,6 +198,21 @@ impl NamePool {
             + self.buckets.capacity() * 4
     }
 
+    /// The four allocations separately: `(arena, spans, hashes, buckets)`.
+    ///
+    /// `heap_bytes` answers "how much", and that number is not actionable on its
+    /// own: 106 MB of "hash" could be offsets that are too wide, hashes that
+    /// could be 32-bit, or a bucket table sized at twice the count. Which one it
+    /// is decides whether anything can be done about it, so `stats` prints them.
+    pub fn parts_bytes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.arena.capacity(),
+            self.spans.capacity() * 8,
+            self.hashes.capacity() * 8,
+            self.buckets.capacity() * 4,
+        )
+    }
+
     // ---- serialization helpers (used by snapshot.rs) ----
 
     pub(crate) fn raw_parts(&self) -> (&[u8], &[(u32, u32)]) {
@@ -213,7 +228,35 @@ impl NamePool {
             mask: 0,
         };
         pool.rebuild_index();
+        pool.reserve_headroom();
         pool
+    }
+
+    /// Leave a little slack so the first name interned after a load does not
+    /// double three arrays.
+    ///
+    /// Measured, not assumed. A snapshot loads at *exactly* its capacity —
+    /// `vec![0; n]` and `Vec::with_capacity(n)` do not over-allocate — so the
+    /// very first `push` in `intern` crosses it and `Vec` does what it is
+    /// designed to do: `max(len + 1, 2 * cap)`. On the 3.09M-node index here
+    /// that is `arena` 45.5 MB → 94.5 MB, `spans` and `hashes` 12 MB → 24 MB
+    /// each, i.e. **+73 MB of resident memory for one new file**, paid by every
+    /// process that replays a change log with a single new name in it — and
+    /// every `search` invocation replays one.
+    ///
+    /// `reserve_exact`, not `reserve`: `reserve(1)` would ask for `2 * cap` and
+    /// reproduce the doubling this exists to avoid. 1/16 is the trade — 6% up
+    /// front (2.8 MB here) in exchange for 6% of growth being free, which is
+    /// thousands of new names on a real volume. Past that the pool doubles,
+    /// which by then is a pool that has genuinely grown.
+    fn reserve_headroom(&mut self) {
+        let extra = self.spans.len() / 16 + 64;
+        self.spans.reserve_exact(extra);
+        self.hashes.reserve_exact(extra);
+        // Names average 30 bytes on the machine this was measured on; the arena
+        // gets the same proportion rather than the same count, because one byte
+        // per name would be a rounding error.
+        self.arena.reserve_exact(self.arena.len() / 16 + 1024);
     }
 }
 
@@ -245,6 +288,66 @@ mod tests {
         for i in 0..10_000 {
             let n = format!("file-{i}.txt");
             assert_eq!(p.lookup(n.as_bytes()).unwrap(), i as NameId);
+        }
+    }
+
+    /// The measurement `stats` prints, pinned.
+    ///
+    /// A snapshot loads at exactly its capacity, so before the headroom the
+    /// first intern after a load doubled three arrays at once: on the 3.09M-node
+    /// index here, +73 MB of RSS for one new file. This asserts the *shape* of
+    /// the fix — one new name costs nothing — without hardcoding any particular
+    /// capacity, which would make it a test of `Vec`'s growth policy.
+    #[test]
+    fn one_name_after_a_load_does_not_double_the_pool() {
+        let mut p = NamePool::new();
+        for i in 0..4_000 {
+            p.intern(format!("name-{i}").as_bytes());
+        }
+        // Load it the way a snapshot does: exact-capacity vectors, no slack.
+        let (raw_arena, raw_spans) = p.raw_parts();
+        let mut loaded = NamePool::from_raw(raw_arena.to_vec(), raw_spans.to_vec());
+        // Same names, so the same probe structures — the load is faithful.
+        assert_eq!(loaded.len(), 4_000);
+        assert_eq!(loaded.lookup(b"name-17"), Some(17));
+
+        // Before the intern, and measured on the *loaded* pool: the pool it was
+        // copied from grew by doubling while it was being built, so its
+        // capacity is not the number to compare against.
+        let (a1, s1, h1, b1) = loaded.parts_bytes();
+        loaded.intern(b"one-new-file.txt");
+        let (a2, s2, h2, b2) = loaded.parts_bytes();
+
+        // The arena grows by the name; the three index arrays must not double.
+        assert!(a2 < a1 * 2, "arena doubled: {a1} -> {a2}");
+        assert!(s2 < s1 * 2, "spans doubled: {s1} -> {s2}");
+        assert!(h2 < h1 * 2, "hashes doubled: {h1} -> {h2}");
+        // Buckets are sized at twice the count on purpose (load factor 0.7), so
+        // they were never the problem — and shrinking them would raise it.
+        assert_eq!(b2, b1, "buckets changed size for one new name");
+    }
+
+    /// Headroom must not turn into a leak: after it is used up the pool still
+    /// grows, and still finds every name.
+    #[test]
+    fn the_headroom_runs_out_and_growth_still_works() {
+        let mut p = NamePool::new();
+        for i in 0..1_000 {
+            p.intern(format!("a-{i}").as_bytes());
+        }
+        let (raw_arena, raw_spans) = p.raw_parts();
+        let mut loaded = NamePool::from_raw(raw_arena.to_vec(), raw_spans.to_vec());
+        for i in 0..2_000 {
+            let n = format!("b-{i}");
+            let id = loaded.intern(n.as_bytes());
+            assert_eq!(loaded.get_str(id), n);
+        }
+        assert_eq!(loaded.len(), 3_000);
+        for i in 0..1_000 {
+            assert!(loaded.lookup(format!("a-{i}").as_bytes()).is_some());
+        }
+        for i in 0..2_000 {
+            assert!(loaded.lookup(format!("b-{i}").as_bytes()).is_some());
         }
     }
 }
