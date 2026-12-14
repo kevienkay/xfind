@@ -537,7 +537,10 @@ impl FastFind {
                 None,
                 Some(first_run::Panel {
                     scope: first_run::Scope::Home,
+                    content: false,
+                    phase: first_run::Phase::Names,
                     progress: None,
+                    content_progress: None,
                     running: false,
                     failed: None,
                 }),
@@ -595,6 +598,20 @@ impl FastFind {
         }
     }
 
+    /// Turn the text pass on or off. Same refusal as the scope cards while
+    /// something runs: the answer is already in the child's argv, and a checkbox
+    /// that moves after the pass has started is a checkbox that lies about what
+    /// is happening.
+    fn toggle_content(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.first_run.as_mut() {
+            if panel.running {
+                return;
+            }
+            panel.content = !panel.content;
+            cx.notify();
+        }
+    }
+
     /// Start `fastfind index` for the chosen scope.
     ///
     /// The child, not a call: the indexer is the CLI's own code path, and a
@@ -616,6 +633,9 @@ impl FastFind {
         panel.running = true;
         panel.failed = None;
         panel.progress = None;
+        panel.content_progress = None;
+        panel.phase = first_run::Phase::Names;
+        let content = panel.content;
 
         let bin = match std::env::current_exe()
             .ok()
@@ -635,7 +655,7 @@ impl FastFind {
         };
         let db = self.db.clone();
         let tx = self.first_run_tx.clone();
-        std::thread::spawn(move || first_run::run(&bin, &db, &root, tx));
+        std::thread::spawn(move || first_run::run(&bin, &db, &root, content, tx));
         cx.notify();
     }
 
@@ -647,6 +667,19 @@ impl FastFind {
         match event {
             first_run::Event::Progress(p) => {
                 panel.progress = Some(p);
+                cx.notify();
+            }
+            first_run::Event::Phase(phase) => {
+                panel.phase = phase;
+                // The name count belongs to the pass that just ended; leaving it
+                // set would let `status_line` fall back to it if the content
+                // pass never reports, and the two are not interchangeable.
+                panel.progress = None;
+                panel.content_progress = None;
+                cx.notify();
+            }
+            first_run::Event::ContentProgress(p) => {
+                panel.content_progress = Some(p);
                 cx.notify();
             }
             first_run::Event::Failed(e) => {
@@ -985,12 +1018,14 @@ impl Render for FastFind {
                 this.choose_scope(*scope, cx)
             });
             let on_start = cx.listener(|this, _: &(), _window, cx| this.start_first_run(cx));
+            let on_content = cx.listener(|this, _: &(), _window, cx| this.toggle_content(cx));
             let on_privacy = cx
                 .listener(|_: &mut Self, _: &(), _window, _cx| first_run::open_privacy_settings());
             first_run::render(
                 panel,
                 scope_root.as_deref(),
                 std::rc::Rc::new(move |scope, window, cx| on_scope(&scope, window, cx)),
+                move |window, cx| on_content(&(), window, cx),
                 move |window, cx| on_start(&(), window, cx),
                 move |window, cx| on_privacy(&(), window, cx),
             )
@@ -1785,7 +1820,10 @@ mod first_run_flow {
             db: PathBuf::from("/nonexistent"),
             first_run: Some(first_run::Panel {
                 scope: first_run::Scope::Home,
+                content: false,
+                phase: first_run::Phase::Names,
                 progress: None,
+                content_progress: None,
                 running: false,
                 failed: None,
             }),
@@ -1940,6 +1978,74 @@ mod first_run_flow {
             vx.update(|_, cx| view.read(cx).first_run.as_ref().unwrap().scope),
             first_run::Scope::Home
         );
+    }
+
+    /// The text pass takes the panel over: heading, line, and no name count left
+    /// behind. A phase change that kept `progress` would let the content
+    /// heading sit above a number about the pass that already finished.
+    #[gpui_kit::test]
+    fn the_second_pass_takes_the_panel_over(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(with_panel);
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let panel = v.first_run.as_mut().unwrap();
+                panel.content = true;
+                panel.running = true;
+                panel.progress = Some(first_run::Progress {
+                    files: 9_000,
+                    dirs: 400,
+                    ms: 30_000,
+                });
+                v.on_first_run(first_run::Event::Phase(first_run::Phase::Content), cx);
+            });
+        });
+        let panel = vx.update(|_, cx| {
+            let p = view.read(cx).first_run.as_ref().unwrap();
+            (p.phase, p.progress, p.status_line())
+        });
+        assert_eq!(panel.0, first_run::Phase::Content);
+        assert!(panel.1.is_none(), "the name count outlived its pass");
+        assert_eq!(panel.2, "Reading file contents…");
+
+        // And a report from the new pass lands where the line reads from.
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.on_first_run(
+                    first_run::Event::ContentProgress(first_run::ContentProgress {
+                        considered: 1_234,
+                        indexed: 1_200,
+                        total: 58_900,
+                        ms: 12_400,
+                    }),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(
+            vx.update(|_, cx| view.read(cx).first_run.as_ref().unwrap().status_line()),
+            "1,234 of 58,900 files read · 12 s"
+        );
+    }
+
+    /// Same rule as the scope cards: the answer is already in the child's argv,
+    /// so a checkbox that moves mid-pass would be describing work it did not
+    /// change.
+    #[gpui_kit::test]
+    fn the_content_checkbox_does_nothing_while_indexing(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(with_panel);
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                // Before: it flips.
+                v.toggle_content(cx);
+                assert!(v.first_run.as_ref().unwrap().content);
+                // During: it does not.
+                v.first_run.as_mut().unwrap().running = true;
+                v.toggle_content(cx);
+            });
+        });
+        assert!(vx.update(|_, cx| view.read(cx).first_run.as_ref().unwrap().content));
     }
 }
 

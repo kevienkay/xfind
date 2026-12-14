@@ -49,6 +49,8 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 
 第一次打开时窗口里没有索引，它会问你要索引多少：**我的文件**（主目录，不需要任何权限）或者**整块磁盘**。选完点"建立索引"，进度就地显示 —— 不需要终端，也不需要先读 README。整块磁盘需要"隐私与安全性 → 完全磁盘访问权限"，面板上有按钮直接打开那一页；不给的话受保护目录会被索引成空的，`doctor` 之后会报 `N path(s) unreadable … (M denied)`。
 
+面板上还有一个默认关闭的勾选：**同时搜索文件内容**。勾上之后，名字索引建完会接着跑第二遍，把文本文件的正文读进内容索引，进度显示的是"已读 / 总数"这个真分数 —— 分母由 `content --progress` 先数一遍得到，不是猜的。不勾的话，内容索引由守护进程在后台按变更慢慢跟上，只有改过的文件能被全文搜到。两遍都可以随时关窗口中断：名字索引已经落盘，`content` 边跑边提交，剩下的交给守护进程。
+
 要索引别的地方仍然走命令行：`fastfind index <path>`。
 
 ## 设置
@@ -157,12 +159,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 310 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 313 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 25 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 310 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 31 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 313 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

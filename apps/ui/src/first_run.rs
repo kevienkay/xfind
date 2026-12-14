@@ -20,6 +20,20 @@
 //! one of them is a checkbox. Three screens to set a checkbox is how a launcher
 //! becomes an app you configure instead of an app you use.
 //!
+//! # Why the content pass stays inside the panel
+//!
+//! Because the alternative is worse in both directions. Closing the panel after
+//! the names are indexed and reading text in the background gives the one thing
+//! the user cannot check: a window that searches names and silently finds no
+//! contents for the first hour. Keeping the panel but showing a spinner hides
+//! the only number that says whether it is nearly done. So the panel stays, the
+//! phase is named, and the fraction is real — the denominator is measured by
+//! `content --progress` rather than guessed, which is why that flag exists.
+//!
+//! It is finite and interruptible by closing the window: the name index is
+//! already saved, `content` commits as it goes, and the daemon's follower picks
+//! up whatever is left. Nothing here is a commitment.
+//!
 //! # Why two scopes and not a folder picker
 //!
 //! A folder picker is a dependency (a native dialog crate) and a fourth kind of
@@ -83,6 +97,45 @@ pub struct Progress {
     pub ms: u128,
 }
 
+/// What the content pass says it has read so far.
+///
+/// `total` is exact, unlike the scan's count: `content` surveys the table before
+/// reading anything (no file is opened, it is one pass over a contiguous array),
+/// so the window can draw a fraction. That asymmetry is why this is a separate
+/// type rather than three more fields on `Progress` — a denominator that is
+/// sometimes known and sometimes not is the kind of thing that ends up drawn as
+/// a bar at the wrong width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentProgress {
+    pub considered: u64,
+    pub indexed: u64,
+    pub total: u64,
+    pub ms: u128,
+}
+
+/// Which of the two passes the panel is showing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// Walking the disk, building the name index.
+    #[default]
+    Names,
+    /// Reading the text of the files the name index found.
+    Content,
+}
+
+impl Phase {
+    /// The heading. Changes with the phase because "nothing to search yet" stops
+    /// being true the moment the name index is saved — and a screen that keeps
+    /// saying it while a second pass runs is a screen that is not describing
+    /// itself.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Phase::Names => HEADING,
+            Phase::Content => "Now reading what is inside those files",
+        }
+    }
+}
+
 /// One line of `fastfind index --progress`, parsed.
 ///
 /// The format is `progress files=N dirs=N ms=N` on stderr, and it is parsed
@@ -118,6 +171,57 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
     (seen == 2).then_some(p)
 }
 
+/// One line of `fastfind content --progress`, parsed.
+///
+/// Same shape as [`parse_progress`] and for the same reason — one `key=value`
+/// grammar across the two commands means one reader in this file, and a newer
+/// `content` that adds a field cannot make the window say "failed". The three
+/// counts are required; a line with two of them is a line this function does not
+/// understand, and half a fraction is worse than none.
+pub fn parse_content_progress(line: &str) -> Option<ContentProgress> {
+    let rest = line.trim().strip_prefix("progress ")?;
+    let mut p = ContentProgress::default();
+    let mut seen = 0;
+    for field in rest.split_whitespace() {
+        let (key, value) = field.split_once('=')?;
+        let n: u64 = value.parse().ok()?;
+        match key {
+            "considered" => {
+                p.considered = n;
+                seen += 1;
+            }
+            "indexed" => {
+                p.indexed = n;
+                seen += 1;
+            }
+            "total" => {
+                p.total = n;
+                seen += 1;
+            }
+            "ms" => p.ms = n as u128,
+            _ => {}
+        }
+    }
+    (seen == 3).then_some(p)
+}
+
+/// The argv that builds the content index once the names are in.
+///
+/// `--yes` because both scopes resolve to the whole index — the index root is
+/// the scope root, so the range is `0..len` and `content` would otherwise stop
+/// and ask a question on a terminal that does not exist. `--progress` because
+/// this is the pass with a denominator.
+pub fn argv_content(db: &Path, root: &Path) -> Vec<String> {
+    vec![
+        "content".to_string(),
+        root.to_string_lossy().into_owned(),
+        "--db".to_string(),
+        db.to_string_lossy().into_owned(),
+        "--yes".to_string(),
+        "--progress".to_string(),
+    ]
+}
+
 /// The argv that builds the index for `scope`.
 ///
 /// Split out and tested: the argument list is the whole contract between this
@@ -138,62 +242,131 @@ pub fn argv(db: &Path, root: &Path) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub enum Event {
     Progress(Progress),
-    /// The child exited 0. The window reconnects; it does not need a node
+    /// The names are in; the text pass is starting. Sent only when the content
+    /// pass was asked for, so the panel does not announce a phase that will
+    /// never arrive.
+    Phase(Phase),
+    ContentProgress(ContentProgress),
+    /// Both passes are done. The window reconnects; it does not need a node
     /// count here, because the status bar reports the real one a moment later
     /// and two sources for one number is one source too many.
     Finished,
     Failed(String),
 }
 
-/// Run the indexer, reporting progress until it exits. Blocks: call it on a
-/// thread.
-pub fn run(bin: &Path, db: &Path, root: &Path, tx: async_channel::Sender<Event>) {
-    let args = argv(db, root);
-    let child = Command::new(bin)
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
+/// Run the indexer, then optionally the content pass, reporting as they go.
+/// Blocks: call it on a thread.
+pub fn run(bin: &Path, db: &Path, root: &Path, content: bool, tx: async_channel::Sender<Event>) {
+    let mut child = match spawn(bin, &argv(db, root)) {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send_blocking(Event::Failed(format!(
-                "cannot start {}: {e}",
-                bin.display()
-            )));
+            let _ = tx.send_blocking(Event::Failed(e));
             return;
         }
     };
     // Line by line, not read-to-end: the point is a number that moves while the
     // scan runs, and a `read_to_string` would deliver all of it at the end.
-    if let Some(stderr) = child.stderr.take() {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(stderr).lines() {
-            let Ok(line) = line else { break };
-            if let Some(p) = parse_progress(&line) {
-                if tx.send_blocking(Event::Progress(p)).is_err() {
-                    // The window is gone. Stop the child rather than let it
-                    // finish indexing for a process nobody is watching.
-                    let _ = child.kill();
-                    return;
-                }
-            }
-        }
+    if !pump(&mut child, &tx, |line| {
+        parse_progress(line).map(Event::Progress)
+    }) {
+        return;
     }
     match child.wait() {
-        Ok(s) if s.success() => {
-            let _ = tx.send_blocking(Event::Finished);
-        }
+        Ok(s) if s.success() => {}
         Ok(s) => {
             let _ = tx.send_blocking(Event::Failed(format!(
                 "the indexer exited with {}",
                 s.code().map(|c| c.to_string()).unwrap_or("a signal".into())
             )));
+            return;
         }
         Err(e) => {
             let _ = tx.send_blocking(Event::Failed(format!("cannot wait for the indexer: {e}")));
+            return;
         }
     }
+
+    if content {
+        if tx.send_blocking(Event::Phase(Phase::Content)).is_err() {
+            return;
+        }
+        let mut child = match spawn(bin, &argv_content(db, root)) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send_blocking(Event::Failed(format!(
+                    "{e} — file names are searchable, their contents are not indexed"
+                )));
+                return;
+            }
+        };
+        if !pump(&mut child, &tx, |line| {
+            parse_content_progress(line).map(Event::ContentProgress)
+        }) {
+            return;
+        }
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                // The name index is on disk and usable, so this is not "indexing
+                // failed" — it is a partial text index. Saying otherwise would
+                // offer a "try again" button that rebuilds names nobody
+                // complained about.
+                let _ = tx.send_blocking(Event::Failed(format!(
+                    "the text pass exited with {} — file names are searchable, \
+                     their contents are partly indexed",
+                    s.code().map(|c| c.to_string()).unwrap_or("a signal".into())
+                )));
+                return;
+            }
+            Err(e) => {
+                let _ =
+                    tx.send_blocking(Event::Failed(format!("cannot wait for the text pass: {e}")));
+                return;
+            }
+        }
+    }
+
+    let _ = tx.send_blocking(Event::Finished);
+}
+
+fn spawn(bin: &Path, args: &[String]) -> Result<std::process::Child, String> {
+    Command::new(bin)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", bin.display()))
+}
+
+/// Read stderr line by line, handing each line to `parse` and forwarding what it
+/// recognises. `false` means the window is gone and the child was killed.
+///
+/// Shared by both passes because the part that matters is not the parsing — it
+/// is the two rules around it: keep the child alive only as long as somebody is
+/// watching, and never let a line that does not parse be an error. A second copy
+/// of this loop for the content pass would be a second place to forget the
+/// second rule.
+fn pump(
+    child: &mut std::process::Child,
+    tx: &async_channel::Sender<Event>,
+    parse: impl Fn(&str) -> Option<Event>,
+) -> bool {
+    let Some(stderr) = child.stderr.take() else {
+        return true;
+    };
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(stderr).lines() {
+        let Ok(line) = line else { break };
+        if let Some(event) = parse(&line) {
+            if tx.send_blocking(event).is_err() {
+                // The window is gone. Stop the child rather than let it finish
+                // for a process nobody is watching.
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Open the Full Disk Access pane.
@@ -214,8 +387,16 @@ pub fn open_privacy_settings() {
 /// What the panel needs to draw itself.
 pub struct Panel {
     pub scope: Scope,
+    /// Whether to read the text inside the files as well. Off by default: it is
+    /// the slow half, and name search is the thing the product is.
+    pub content: bool,
+    pub phase: Phase,
     /// `None` before the indexer starts.
     pub progress: Option<Progress>,
+    /// `None` until the text pass reports. Separate from `progress` so a phase
+    /// change cannot leave the previous pass's numbers on screen under the new
+    /// phase's heading.
+    pub content_progress: Option<ContentProgress>,
     pub running: bool,
     pub failed: Option<String>,
 }
@@ -225,22 +406,50 @@ impl Panel {
     /// elsewhere.
     pub fn status_line(&self) -> String {
         if let Some(e) = &self.failed {
-            return format!("Indexing failed — {e}");
+            // The prefix follows the phase, because the two failures leave the
+            // machine in different states: a failed scan leaves nothing to
+            // search, a failed text pass leaves every file name searchable.
+            // One sentence for both would overstate the second.
+            return match self.phase {
+                Phase::Names => format!("Indexing failed — {e}"),
+                Phase::Content => format!("Text pass stopped — {e}"),
+            };
         }
-        match self.progress {
-            Some(p) if self.running => format!(
-                "{} files, {} folders · {:.0} s",
-                thousands(p.files),
-                thousands(p.dirs),
-                p.ms as f64 / 1000.0
-            ),
-            Some(p) => format!(
-                "{} files, {} folders",
-                thousands(p.files),
-                thousands(p.dirs)
-            ),
-            None if self.running => "Starting…".to_string(),
-            None => "Nothing indexed yet.".to_string(),
+        match self.phase {
+            Phase::Names => match self.progress {
+                Some(p) if self.running => format!(
+                    "{} files, {} folders · {:.0} s",
+                    thousands(p.files),
+                    thousands(p.dirs),
+                    p.ms as f64 / 1000.0
+                ),
+                Some(p) => format!(
+                    "{} files, {} folders",
+                    thousands(p.files),
+                    thousands(p.dirs)
+                ),
+                None if self.running => "Starting…".to_string(),
+                None => "Nothing indexed yet.".to_string(),
+            },
+            Phase::Content => match self.content_progress {
+                // "of" only when the denominator is real. `total` is 0 when the
+                // survey found no text files at all, and "0 of 0" reads as a
+                // stuck pass rather than an empty one.
+                Some(c) if self.running && c.total > 0 => format!(
+                    "{} of {} files read · {:.0} s",
+                    thousands(c.considered),
+                    thousands(c.total),
+                    c.ms as f64 / 1000.0
+                ),
+                Some(c) if self.running => format!(
+                    "{} files read · {:.0} s",
+                    thousands(c.considered),
+                    c.ms as f64 / 1000.0
+                ),
+                Some(c) => format!("{} files read", thousands(c.considered)),
+                None if self.running => "Reading file contents…".to_string(),
+                None => "Nothing read yet.".to_string(),
+            },
         }
     }
 }
@@ -273,6 +482,11 @@ pub const HEADING: &str = "FastFind has nothing to search yet";
 /// button is there, and the text it shows is a function of state the test sets.
 pub const START_LABEL: &str = "Build the index";
 
+/// The checkbox's accessible name. Fixed across checked and unchecked so a test
+/// asks "is the checkbox there" and the state it reports is the one the panel
+/// was given.
+pub const CONTENT_LABEL: &str = "Also search inside files";
+
 /// The panel itself.
 ///
 /// Rendered from the view's state, with two callbacks rather than a view
@@ -286,6 +500,7 @@ pub fn render(
     // — so a generic `+ Clone` bound cannot be satisfied by the thing the view
     // actually has.
     on_scope: ScopeHandler,
+    on_content: impl Fn(&mut Window, &mut App) + 'static,
     on_start: impl Fn(&mut Window, &mut App) + 'static,
     on_privacy: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -382,7 +597,7 @@ pub fn render(
             div()
                 .text_lg()
                 .text_color(rgb(0xe6e8ec))
-                .child(HEADING),
+                .child(panel.phase.heading()),
         )
         .child(
             div()
@@ -397,6 +612,71 @@ pub fn render(
                 .text_color(rgb(0x5f6a7d))
                 .child(format!("Will index: {root_line}")),
         );
+
+    // The second decision, and the only one that costs time rather than
+    // permission. A checkbox and not a second screen: see the note at the top
+    // about wizards.
+    let checked = panel.content;
+    let mut toggle = div()
+        .id("first-run-content")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            // A box drawn rather than a widget: this crate has no checkbox, and
+            // the state that matters is the one in `Panel`, not in a control.
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_4()
+                .h_4()
+                .rounded_sm()
+                .border_1()
+                .border_color(if checked {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x2f3644)
+                })
+                .bg(if checked {
+                    rgb(0x2563eb)
+                } else {
+                    rgb(0x15181f)
+                })
+                .text_xs()
+                .text_color(rgb(0xffffff))
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(if panel.running {
+                            rgb(0x6b7280)
+                        } else {
+                            rgb(0xe6e8ec)
+                        })
+                        .child(CONTENT_LABEL),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8b93a7))
+                        .child("Reads the text of documents, notes and code, so search can look inside them. The slow half."),
+                ),
+        );
+    if !panel.running {
+        toggle = toggle
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(0x1b2130)))
+            .on_click(move |_, window, cx| on_content(window, cx));
+    }
+    body = body.child(toggle);
 
     // The one permission that changes the outcome, offered only when it
     // matters: on the home folder a missing Full Disk Access costs a few
@@ -494,6 +774,70 @@ mod tests {
         }
     }
 
+    /// The two passes are announced in order, and `Finished` comes last.
+    ///
+    /// This is the half of `run` that can go wrong without any visible symptom:
+    /// send `Finished` before `Phase(Content)` and the view closes the panel and
+    /// reconnects, so the text pass runs with nowhere to report — the window
+    /// searches names and silently finds no contents, which is the exact state
+    /// the panel exists to avoid.
+    ///
+    /// Driven by a stand-in for `fastfind` rather than the real binary: this
+    /// crate cannot name it (`CARGO_BIN_EXE_` is per-package), and what is under
+    /// test here is the ordering, not the indexing. The script answers by
+    /// looking at its first argument, which is the same thing the two `argv`
+    /// functions decide and which they have their own tests for.
+    #[cfg(unix)]
+    #[test]
+    fn the_two_passes_are_announced_in_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("ff-fr-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bin = base.join("fastfind");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = content ]; then\n\
+               echo 'progress considered=3 indexed=3 total=7 ms=9' >&2\n\
+             else\n\
+               echo 'progress files=10 dirs=2 ms=5' >&2\n\
+             fi\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        run(&bin, &base, &base, true, tx);
+
+        let mut seen = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            seen.push(e);
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(matches!(seen[0], Event::Progress(p) if p.files == 10 && p.dirs == 2));
+        assert!(matches!(seen[1], Event::Phase(Phase::Content)));
+        assert!(matches!(seen[2], Event::ContentProgress(c) if c.total == 7));
+        assert!(matches!(seen[3], Event::Finished));
+
+        // And without the opt-in there is no second pass at all — not a phase
+        // announced and never entered, which would leave the panel on a heading
+        // that never resolves.
+        let (tx, rx) = async_channel::unbounded();
+        run(&bin, &base, &base, false, tx);
+        let mut seen = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            seen.push(e);
+        }
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(seen[0], Event::Progress(_)));
+        assert!(matches!(seen[1], Event::Finished));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The argument list is the entire contract with the binary next to this
     /// app. A wrong one fails on the first run, on a machine whose owner has no
     /// terminal to read the error in.
@@ -532,7 +876,10 @@ mod tests {
     fn the_status_line_says_what_is_happening() {
         let mut p = Panel {
             scope: Scope::Home,
+            content: false,
+            phase: Phase::Names,
             progress: None,
+            content_progress: None,
             running: false,
             failed: None,
         };
@@ -549,5 +896,97 @@ mod tests {
         // reads as "still working".
         p.failed = Some("disk full".into());
         assert_eq!(p.status_line(), "Indexing failed — disk full");
+    }
+
+    /// The text pass has a denominator, and the two phases must not borrow each
+    /// other's numbers — a name count left on screen under "now reading what is
+    /// inside those files" is a number about the wrong pass.
+    #[test]
+    fn the_content_phase_reports_a_fraction_not_a_count() {
+        let mut p = Panel {
+            scope: Scope::Home,
+            content: true,
+            phase: Phase::Content,
+            progress: Some(Progress {
+                files: 9_000,
+                dirs: 400,
+                ms: 30_000,
+            }),
+            content_progress: None,
+            running: true,
+            failed: None,
+        };
+        // No report yet: the heading is the content one, so the line must be
+        // too — the name count above is right there in `progress` and must not
+        // be used.
+        assert_eq!(p.status_line(), "Reading file contents…");
+        p.content_progress = Some(ContentProgress {
+            considered: 1_234,
+            indexed: 1_200,
+            total: 58_900,
+            ms: 12_400,
+        });
+        assert_eq!(p.status_line(), "1,234 of 58,900 files read · 12 s");
+        // A survey that found nothing is 0 of 0, which reads as a stuck pass.
+        p.content_progress = Some(ContentProgress {
+            considered: 0,
+            indexed: 0,
+            total: 0,
+            ms: 0,
+        });
+        assert_eq!(p.status_line(), "0 files read · 0 s");
+        // A failure in the second pass must not claim the first one failed:
+        // every name is indexed and searchable at that point.
+        p.failed = Some("the text pass exited with 2".into());
+        assert_eq!(
+            p.status_line(),
+            "Text pass stopped — the text pass exited with 2"
+        );
+    }
+
+    #[test]
+    fn the_two_progress_lines_parse_into_their_own_types() {
+        let c = parse_content_progress("progress considered=42 indexed=40 total=900 ms=2500")
+            .expect("a content line");
+        assert_eq!(
+            c,
+            ContentProgress {
+                considered: 42,
+                indexed: 40,
+                total: 900,
+                ms: 2_500,
+            }
+        );
+        // The name-index line is not a content line, and vice versa: the two
+        // commands share a prefix, so a reader that only looked at the prefix
+        // would report zeroes for the other pass.
+        assert!(parse_content_progress("progress files=1 dirs=1 ms=1").is_none());
+        assert!(parse_progress("progress considered=1 indexed=1 total=1 ms=1").is_none());
+        // Two of three counts is half a fraction.
+        assert!(parse_content_progress("progress considered=1 indexed=1 ms=1").is_none());
+        // Unknown keys are still ignored, so a newer `content` cannot break the
+        // window it is being watched from.
+        assert!(
+            parse_content_progress("progress considered=1 indexed=1 total=2 ms=0 bytes=7")
+                .is_some()
+        );
+    }
+
+    /// The two passes are two different commands, and the content one has to be
+    /// told `--yes`: both scopes resolve to the whole index, so without it
+    /// `content` stops to ask a question on a stdin that is not a terminal.
+    #[test]
+    fn the_text_pass_is_asked_for_progress_and_told_yes() {
+        assert_eq!(
+            argv_content(Path::new("/tmp/db"), Path::new("/Users/alice")),
+            vec![
+                "content",
+                "/Users/alice",
+                "--db",
+                "/tmp/db",
+                "--yes",
+                "--progress",
+            ]
+        );
     }
 }

@@ -154,6 +154,8 @@ OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
   --progress        index: print `progress files=N dirs=N ms=N` to stderr while
                     scanning (every 250 ms, and immediately on the first entry)
+  --progress        content: print `progress considered=N indexed=N total=N ms=N`
+                    to stderr while reading (same cadence; `total` is exact)
   --limit <n>       max results (default {limit})
   --offset <n>      skip the first n results
   --mode <m>        filename (default) | fulltext | combined
@@ -2260,6 +2262,10 @@ const CONTENT_NOT_YET_ATTEMPTS: u32 = 5;
 
 fn cmd_content(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
+    // Read once: the flag decides three things below (the survey, the `\r`
+    // chatter, and the progress lines themselves), and a pass that answered
+    // differently in two of them would be a pass nobody can watch.
+    let progress_flag = args.has("progress");
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
     let snap_path = native_dir(&dir).join("snapshot.bin");
@@ -2541,6 +2547,25 @@ fn cmd_content(argv: &[String]) -> i32 {
         }
     }
     let ranges = merged;
+    // Whether the ranges add up to the entire table. Computed here because two
+    // things ask: the confirm question below, and the survey the question is
+    // asked with.
+    let covers_the_index = ranges.len() == 1 && ranges[0] == (0, snap.table.len() as u32);
+
+    // One survey, two readers. The confirm question needs the number to ask
+    // with, and `--progress` needs it as the denominator — and two surveys could
+    // disagree, which on a live index they eventually would, because the table
+    // is being appended to while this runs. One pass over a contiguous array
+    // that opens no file is cheap enough to do whenever either wants it.
+    let surveyed: Option<(usize, u64)> =
+        if progress_flag || (limit.is_none() && covers_the_index && !args.has("yes")) {
+            Some(ranges.iter().fold((0usize, 0u64), |(n, b), &(lo, hi)| {
+                let (n2, b2) = survey_text(&snap, lo, hi);
+                (n + n2, b + b2)
+            }))
+        } else {
+            None
+        };
 
     // The one target that is not a subtree: the whole index. With no default
     // limit, that pass reads every text file there is, and how many that is is
@@ -2551,9 +2576,9 @@ fn cmd_content(argv: &[String]) -> i32 {
     // Only when there is no `--limit`: a limit is already an answer about how
     // much the user wants, and asking again would be asking them to confirm what
     // they just typed.
-    let covers_the_index = ranges.len() == 1 && ranges[0] == (0, snap.table.len() as u32);
     if limit.is_none() && covers_the_index && !args.has("yes") {
-        let (files, bytes) = survey_text(&snap, ranges[0].0, ranges[0].1);
+        let (files, bytes) =
+            surveyed.unwrap_or_else(|| survey_text(&snap, ranges[0].0, ranges[0].1));
         let target = snap
             .root_path()
             .map(|r| String::from_utf8_lossy(r).into_owned())
@@ -2604,6 +2629,20 @@ fn cmd_content(argv: &[String]) -> i32 {
     // with a work list the tail is the rest of this range plus every range after
     // it, and a number that ignores the rest would be the same lie as before.
     let mut stopped_in: Option<(u32, usize)> = None;
+    // The denominator. `--progress` is the only reader, and it is exact — the
+    // survey counts the same text candidates the loop will, so the fraction is
+    // a fraction and not an estimate. Without it the field is 0 and the caller
+    // knows to show a count instead.
+    let total_text = surveyed.map(|(n, _)| n).unwrap_or(0);
+    let mut progress = Progress::new(progress_flag);
+    let pass_started = Instant::now();
+    // Before the first file rather than on it: loading a 3M-node index and
+    // surveying the table both happen up front, and a window that says nothing
+    // for the first second reads as a hang. This also fixes `last`, so the next
+    // line is a full interval later instead of immediately after.
+    if progress.due(Instant::now()) {
+        eprintln!("progress considered=0 indexed=0 total={total_text} ms=0");
+    }
     'pass: for (range, &(lo, hi)) in ranges.iter().enumerate() {
         let mut node = lo;
         while node < hi {
@@ -2659,8 +2698,21 @@ fn cmd_content(argv: &[String]) -> i32 {
                 eprintln!("content: commit failed: {e}");
                 return 1;
             }
-            if considered % 500 == 0 {
+            // Carriage returns, not lines: this is for a terminal, where
+            // rewriting one row in place is the whole point. A pipe never sees
+            // them as lines at all — `\r` without `\n` stays in the buffer until
+            // something else ends the line — so with `--progress` they would
+            // concatenate onto the next `progress …` line and make it
+            // unparseable. One of the two outputs has to go, and the one a
+            // machine can read is the one that stays.
+            if !progress_flag && considered % 500 == 0 {
                 eprint!("\r  {considered} considered · {indexed} indexed · {skipped} skipped",);
+            }
+            if progress.due(Instant::now()) {
+                eprintln!(
+                    "progress considered={considered} indexed={indexed} total={total_text} ms={}",
+                    pass_started.elapsed().as_millis()
+                );
             }
             node += 1;
         }
