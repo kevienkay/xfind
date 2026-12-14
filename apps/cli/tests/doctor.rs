@@ -166,3 +166,66 @@ fn leftover_sockets_are_reported_but_never_fail_the_check() {
         "the tmp line has to say one thing or the other:\n{out}"
     );
 }
+
+/// The scan's `skipped N (unreadable)` was printed once and forgotten, so the
+/// only moment anyone could learn that a directory had been dropped was while
+/// watching the scan run. Days later the symptom is "some of my files are not
+/// searchable", and by then the number that explains it is gone.
+///
+/// The count is the assertion, not the wording: the same install is checked
+/// before and after the unreadable directory exists, so this fails if the line
+/// is printed but does not count as a problem — which is the difference between
+/// a note and a check.
+///
+/// Unix only: the trigger is a directory this process cannot read, and Windows
+/// has no `chmod`. `denied` is also what makes the macOS hint fire, and that
+/// hint is the actionable half.
+#[cfg(unix)]
+#[test]
+fn a_directory_the_scan_could_not_read_is_still_visible_days_later() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn problems(out: &str) -> usize {
+        // The last line is "all checks passed" or "N problem(s)".
+        out.lines()
+            .last()
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
+    let s = Sandbox::new("denied");
+    s.index();
+    let (before, _) = s.doctor();
+    assert!(
+        !before.contains("unreadable when this index was built"),
+        "nothing was unreadable yet:\n{before}"
+    );
+
+    let locked = s.root().join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("inside.txt"), b"hidden").unwrap();
+    // 000, not 700: the walk must be refused, and the test runs as the owner.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let indexed = s.run(&["index", s.root().to_str().unwrap()]);
+    // Restored before any assertion: a panic here would leave a 000 directory
+    // in the temp dir, and the sandbox's own cleanup would fail on it.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        indexed.status.success(),
+        "an unreadable directory is a hole, not a failed index: {}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+
+    let (after, code) = s.doctor();
+    assert!(
+        after.contains("1 path(s) unreadable when this index was built (1 denied)"),
+        "doctor does not report what the scan dropped:\n{after}"
+    );
+    assert_eq!(
+        problems(&after),
+        problems(&before) + 1,
+        "an index with a hole in it is one more problem than one without:\n{before}\n---\n{after}"
+    );
+    assert_eq!(code, 1, "{after}");
+}

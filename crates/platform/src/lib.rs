@@ -160,6 +160,16 @@ pub struct ScanReport {
     pub files: u64,
     pub dirs: u64,
     pub errors: u64,
+    /// The subset of `errors` the filesystem refused: `EACCES` / `EPERM`.
+    ///
+    /// Split out because the two kinds of failure are not the same problem.
+    /// A permission denial is *stable* — on macOS it is usually Full Disk
+    /// Access not granted, and the same directories are missing from every
+    /// index until it is — while a file that vanished between `readdir` and
+    /// `stat` is normal on a live system and means nothing about the index.
+    /// Reporting them as one number makes a healthy machine look broken and a
+    /// broken one look healthy.
+    pub denied: u64,
     /// Directories that were indexed as entries but not descended into,
     /// because another filesystem is grafted there.
     pub mounts: u64,
@@ -168,6 +178,21 @@ pub struct ScanReport {
     /// report these anyway, which is why it is a counter and not a flag.
     pub with_meta: u64,
     pub elapsed_ms: u128,
+}
+
+impl ScanReport {
+    /// Count a path the walk could not read, and note whether the filesystem
+    /// said no.
+    ///
+    /// One place, because the two walks (full scan and prune) each have three
+    /// failure sites and a count that is added in six places is a count that
+    /// will disagree with itself.
+    pub(crate) fn failed(&mut self, e: &io::Error) {
+        self.errors += 1;
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            self.denied += 1;
+        }
+    }
 }
 
 /// Enumerate everything under `path`, feeding records to `cb`.

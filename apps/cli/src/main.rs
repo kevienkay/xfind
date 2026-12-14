@@ -468,6 +468,21 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
     // Written before the snapshot, so an index that exists is always one that
     // says what it is an index *of*. `native_dir` above is what creates `dir`.
     fastfind_app::paths::write_root(&dir, root);
+    // What the scan could not read, written down. `index` prints it once and a
+    // terminal scrolls; `doctor` is asked this question days later, when the
+    // symptom is "my files are not searchable" and the cause was a directory
+    // dropped on the day the index was built.
+    status::Scan {
+        finished: now_unix(),
+        root: root.to_string_lossy().into_owned(),
+        files: report.files,
+        dirs: report.dirs,
+        skipped: report.errors,
+        denied: report.denied,
+        mounts: report.mounts,
+        elapsed_ms: report.elapsed_ms,
+    }
+    .write(&native_dir(&dir));
     if let Err(e) = snapshot::save(&snap, &snap_path) {
         eprintln!("cannot write snapshot: {e}");
         return None;
@@ -505,7 +520,15 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
             ms(build_ms)
         );
         if report.errors > 0 {
-            println!("  skipped    {:>12} (unreadable)", num(report.errors));
+            println!(
+                "  skipped    {:>12} (unreadable{})",
+                num(report.errors),
+                if report.denied > 0 {
+                    format!(", {} permission denied", num(report.denied))
+                } else {
+                    String::new()
+                }
+            );
         }
         // Windows only: sizes and timestamps come from a second pass over the
         // raw $MFT. Printing it is how a user (and CI) can tell whether that
@@ -2744,6 +2767,30 @@ fn cmd_doctor(argv: &[String]) -> i32 {
                 problems += 1;
             }
             println!("         {}", snap_path.display());
+            // What the scan that built this baseline could not read. Silent
+            // when there is no report: an index built by a build that did not
+            // write one has nothing to say, and a zero would be a claim about a
+            // scan nobody recorded.
+            if let Some(scan) = status::Scan::read(&native_dir(&dir)) {
+                if scan.skipped > 0 {
+                    println!(
+                        "         {} path(s) unreadable when this index was built ({} denied) — {}",
+                        num(scan.skipped),
+                        num(scan.denied),
+                        fmt_time(scan.finished)
+                    );
+                    if scan.denied > 0 {
+                        // The one cause worth naming, because it is the one the
+                        // user can fix and the one that silently drops whole
+                        // subtrees rather than single files.
+                        #[cfg(target_os = "macos")]
+                        println!(
+                            "         grant Full Disk Access to FastFind, then `fastfind index --all`"
+                        );
+                        problems += 1;
+                    }
+                }
+            }
         }
         Err(e) => {
             println!("index    unusable — {e}");

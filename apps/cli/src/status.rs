@@ -1,24 +1,32 @@
-//! What the content index last did, in two files a reader can open cheaply.
+//! What the background work last did, in files a reader can open cheaply.
 //!
 //! The question `doctor` could not answer was "is the content index current?".
 //! The numbers that answer it lived in one process's memory (`ContentFollower`)
 //! and in a log nothing pointed at (`content-pass.log`), so the honest answer
-//! was a path to a directory.
+//! was a path to a directory. The same was true of the scan: `skipped N
+//! (unreadable)` was printed once by `index` and then forgotten, so nothing
+//! could answer "did this machine lose directories to Full Disk Access?"
+//! afterwards.
 //!
-//! Two files, both next to `content-state.bin`:
+//! Everything here is written once and read by `doctor`; none of it is a log.
 //!
-//! * `content-last-pass` — rewritten at the end of every pass, including the
-//!   ones that find nothing to do. Written by `content`, which is also the
-//!   child the follower spawns, so a pass started by the daemon reports itself
-//!   exactly the way a hand-typed one does.
-//! * `content-follow-problem` — a latch. Written by the follower when it stops
-//!   (or drops paths), removed by the follower when a pass succeeds. It is not
-//!   a log: only the current problem is in it, and its presence means the
-//!   daemon has stopped keeping the content index fresh.
+//! Files, and where they live:
+//!
+//! * `content-last-pass` — next to `content-state.bin`. Rewritten at the end of
+//!   every pass, including the ones that find nothing to do. Written by
+//!   `content`, which is also the child the follower spawns, so a pass started
+//!   by the daemon reports itself exactly the way a hand-typed one does.
+//! * `content-follow-problem` — the same directory. A latch: written by the
+//!   follower when it stops (or drops paths), removed by the follower when a
+//!   pass succeeds. Only the current problem is in it, and its presence means
+//!   the daemon has stopped keeping the content index fresh.
+//! * `scan-report` — next to `snapshot.bin`. What the last full scan saw,
+//!   including what it could not read.
 //!
 //! Plain text rather than JSON on purpose: this crate has no serde, and a file
 //! with one reader does not need a schema. One `key value` per line; every
-//! value is a single token except `what`, which takes the rest of its line.
+//! value is a single token except `what` and `root`, which take the rest of
+//! their line.
 
 use std::path::Path;
 
@@ -27,6 +35,9 @@ const PASS_FILE: &str = "content-last-pass";
 
 /// Where the follower says it has stopped.
 const PROBLEM_FILE: &str = "content-follow-problem";
+
+/// Where the last full scan left its numbers.
+const SCAN_FILE: &str = "scan-report";
 
 /// One completed pass.
 ///
@@ -105,6 +116,78 @@ impl Pass {
             }
         }
         finished.then_some(p)
+    }
+}
+
+/// What the last full scan saw, including what it could not read.
+///
+/// `index` printed `skipped N (unreadable)` once and then forgot it, so the
+/// only moment anyone could learn that a directory had been dropped was while
+/// watching the scan run. This is the same number, written down.
+pub struct Scan {
+    pub finished: i64,
+    pub root: String,
+    pub files: u64,
+    pub dirs: u64,
+    /// Paths the walk could not read at all.
+    pub skipped: u64,
+    /// How many of those the filesystem refused. The rest raced away, which is
+    /// normal on a live system.
+    pub denied: u64,
+    pub mounts: u64,
+    pub elapsed_ms: u128,
+}
+
+impl Scan {
+    pub fn write(&self, dir: &Path) {
+        let text = format!(
+            "finished {}\nroot {}\nfiles {}\ndirs {}\nskipped {}\ndenied {}\nmounts {}\nelapsed_ms {}\n",
+            self.finished,
+            self.root.replace('\n', " "),
+            self.files,
+            self.dirs,
+            self.skipped,
+            self.denied,
+            self.mounts,
+            self.elapsed_ms
+        );
+        let _ = write_atomic(&dir.join(SCAN_FILE), &text);
+    }
+
+    pub fn read(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join(SCAN_FILE)).ok()?;
+        let mut s = Scan {
+            finished: 0,
+            root: String::new(),
+            files: 0,
+            dirs: 0,
+            skipped: 0,
+            denied: 0,
+            mounts: 0,
+            elapsed_ms: 0,
+        };
+        let mut finished = false;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let n = || value.trim().parse::<u64>().unwrap_or(0);
+            match key {
+                "finished" => {
+                    s.finished = value.trim().parse().ok()?;
+                    finished = true;
+                }
+                "root" => s.root = value.to_string(),
+                "files" => s.files = n(),
+                "dirs" => s.dirs = n(),
+                "skipped" => s.skipped = n(),
+                "denied" => s.denied = n(),
+                "mounts" => s.mounts = n(),
+                "elapsed_ms" => s.elapsed_ms = n() as u128,
+                _ => {}
+            }
+        }
+        finished.then_some(s)
     }
 }
 
@@ -233,6 +316,43 @@ mod tests {
         let d = scratch("oneline");
         Problem::record(&d, "line one\nline two");
         assert_eq!(Problem::read(&d).unwrap().what, "line one line two");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_scan_reads_back_as_what_it_wrote() {
+        let d = scratch("scan");
+        Scan {
+            finished: 1_796_000_000,
+            root: "/Users/alice".into(),
+            files: 3_112_715,
+            dirs: 402_188,
+            skipped: 7,
+            denied: 5,
+            mounts: 3,
+            elapsed_ms: 85_120,
+        }
+        .write(&d);
+
+        let s = Scan::read(&d).expect("a written scan must read back");
+        assert_eq!(s.finished, 1_796_000_000);
+        // The root is the one value with spaces in it, and the one a reader
+        // compares against `read_root` — a truncated path would silently turn
+        // every scan into "a different tree".
+        assert_eq!(s.root, "/Users/alice");
+        assert_eq!((s.files, s.dirs), (3_112_715, 402_188));
+        assert_eq!((s.skipped, s.denied, s.mounts), (7, 5, 3));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Denied is a subset of skipped, and a reader that ever sees it larger is
+    /// reading a file from a build that disagreed with itself.
+    #[test]
+    fn a_scan_without_a_denied_line_reports_none() {
+        let d = scratch("scan-old");
+        std::fs::write(d.join(SCAN_FILE), "finished 17\nroot /\nskipped 4\n").unwrap();
+        let s = Scan::read(&d).unwrap();
+        assert_eq!((s.skipped, s.denied), (4, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

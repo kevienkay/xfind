@@ -167,16 +167,16 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
     while let Some((dir, dir_id)) = stack.pop() {
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(_) => {
-                report.errors += 1;
+            Err(e) => {
+                report.failed(&e);
                 continue;
             }
         };
         for ent in rd {
             let ent = match ent {
                 Ok(e) => e,
-                Err(_) => {
-                    report.errors += 1;
+                Err(e) => {
+                    report.failed(&e);
                     continue;
                 }
             };
@@ -184,8 +184,8 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
             // symlink_metadata: never follow links, so we cannot loop.
             let md = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
-                Err(_) => {
-                    report.errors += 1;
+                Err(e) => {
+                    report.failed(&e);
                     continue;
                 }
             };
@@ -278,12 +278,23 @@ pub struct CatchUpReport {
     pub dirs_pruned: usize,
     pub files_seen: u64,
     pub errors: u64,
+    /// The subset of `errors` the filesystem refused. Same split, same reason,
+    /// as [`crate::ScanReport::denied`].
+    pub denied: u64,
     pub elapsed_ms: u128,
 }
 
 impl CatchUpReport {
     pub fn changes(&self) -> usize {
         self.upserts + self.removes
+    }
+
+    /// See [`crate::ScanReport::failed`].
+    pub(crate) fn failed(&mut self, e: &std::io::Error) {
+        self.errors += 1;
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            self.denied += 1;
+        }
     }
 }
 
@@ -436,8 +447,8 @@ pub fn catch_up(
 
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(_) => {
-                report.errors += 1;
+            Err(e) => {
+                report.failed(&e);
                 continue;
             }
         };
@@ -472,16 +483,16 @@ pub fn catch_up(
         for ent in rd {
             let ent = match ent {
                 Ok(e) => e,
-                Err(_) => {
-                    report.errors += 1;
+                Err(e) => {
+                    report.failed(&e);
                     continue;
                 }
             };
             let path = ent.path();
             let md = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
-                Err(_) => {
-                    report.errors += 1;
+                Err(e) => {
+                    report.failed(&e);
                     continue;
                 }
             };
