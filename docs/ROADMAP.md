@@ -1244,6 +1244,13 @@ catch-up        walking every directory under the root — minutes on a full dis
 `a` 现在也进了 16.7 ms 一帧。`ab` 仍是约 10 ms。`--no-daemon` 加载时间
 （~205 ms）没有变化。
 
+重启时还发现一个真实回归：v6 基线 + 8 万条 delta 重放之后，`doctor` 报
+`25 roots on a whole-volume index (expected 1)`（`app.bundle`、`app.js` 这些裸名字）。
+重放/追赶后的孤儿根没有被 `drop_orphan_roots` 处理——它只在读基线快照时调用。
+在 `load_snapshot_stats` 的 delta 重放之后和 `resume_index` 的 `live.apply` 之后各补一次，
+重启后 `doctor` 回到 `all checks passed`。最终：`stats` 352.5 MB、snapshot 289.1 MB（v7）、
+daemon 物理占用 381.9 MB + UI 32.9 MB = **414.8 MB**；`a --no-daemon` 13.4 ms。
+
 ### 还没做的
 
 - **名字 arena 前缀压缩**：审阅标 P2/高风险（随机访问变慢），同意。
