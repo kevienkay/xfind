@@ -41,6 +41,7 @@
 //! system-wide hotkey (see `hotkey.rs`) and a hide that is not a quit (see
 //! `summon.rs`). Esc dismisses; ⌘Q quits.
 
+mod first_run;
 mod hotkey;
 mod summon;
 mod tray;
@@ -201,7 +202,8 @@ fn main() {
             let hotkey_error = match (hotkey_error, unknown_settings.is_empty()) {
                 (Some(e), _) => Some(e),
                 (None, false) => Some(format!(
-                    "config: unknown setting {} (known: hotkey)",
+                    "config: unknown setting {} (known: {})",
+                    fastfind_app::config::known().join(", "),
                     unknown_settings
                         .iter()
                         .map(|k| format!("{k:?}"))
@@ -302,6 +304,29 @@ fn main() {
                                     }
                                     Err(_) => {}
                                 })
+                            })
+                            .is_ok();
+                        if !reached {
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+
+            // The first-run indexer's progress. One task for the life of the
+            // window, awaiting a channel the worker thread feeds — the same
+            // shape as the two loops above, and the reason a click only has to
+            // spawn the child.
+            cx.spawn({
+                let view = view.clone();
+                async move |cx: &mut gpui_kit::AsyncApp| {
+                    let rx = view.update(cx, |v, _| v.first_run_rx.clone());
+                    loop {
+                        let Ok(event) = rx.recv().await else { break };
+                        let reached = handle
+                            .update(cx, |_, _, cx| {
+                                view.update(cx, |view, cx| view.on_first_run(event, cx))
                             })
                             .is_ok();
                         if !reached {
@@ -461,6 +486,20 @@ struct FastFind {
     /// The last page came back shorter than `PAGE`: there is nothing after
     /// `results`, and asking again would return an empty page forever.
     exhausted: bool,
+    /// Where the index lives. Kept because the first-run panel has to hand it
+    /// to `fastfind index --db …`.
+    db: PathBuf,
+    /// The panel that replaces a dead window when there is no index yet.
+    /// `None` once one exists — including on every run after the first.
+    first_run: Option<first_run::Panel>,
+    /// The worker thread's channel. The receiver is cloned out in `run` and
+    /// drained by one task for the life of the window, so a click only has to
+    /// spawn the child, not a listener.
+    first_run_tx: async_channel::Sender<first_run::Event>,
+    /// Cloned by `run` into the task that drains it. It lives in the view
+    /// rather than being handed to `run` because `new` is what creates it and
+    /// `run` only has the entity.
+    first_run_rx: async_channel::Receiver<first_run::Event>,
     /// The last row the list actually painted, written by the render closure.
     ///
     /// This is how "the viewport has reached the end" gets from the element
@@ -486,10 +525,32 @@ impl FastFind {
             // search before the connection exists.
             input.update(cx, |state, cx| state.set_value(query.clone(), window, cx));
         }
-        let (conn, pending, notice) = connect_or_start(&db);
+        let (conn, pending, notice, first_run) = match connect_or_start(&db) {
+            Connect::Ready(c) => (Some(c), None, None, None),
+            Connect::Starting(rx) => (None, Some(rx), None, None),
+            // Not a startup *problem*: a problem is something that is wrong.
+            // This is a thing that has not happened yet, and the panel is where
+            // it happens.
+            Connect::NoIndex => (
+                None,
+                None,
+                None,
+                Some(first_run::Panel {
+                    scope: first_run::Scope::Home,
+                    progress: None,
+                    running: false,
+                    failed: None,
+                }),
+            ),
+        };
+        let (first_run_tx, first_run_rx) = async_channel::unbounded();
         let mut this = Self {
             conn,
             pending,
+            db,
+            first_run,
+            first_run_tx,
+            first_run_rx,
             input,
             results: Rc::new(Vec::new()),
             list: UniformListScrollHandle::new(),
@@ -518,6 +579,112 @@ impl FastFind {
 
         this.search(cx);
         this
+    }
+
+    /// Pick a scope on the first-run panel.
+    fn choose_scope(&mut self, scope: first_run::Scope, cx: &mut Context<Self>) {
+        if let Some(panel) = self.first_run.as_mut() {
+            // Not while it runs: the root is already in the child's argv, and a
+            // selection that changes the label but not the work is worse than
+            // one that refuses to move.
+            if panel.running {
+                return;
+            }
+            panel.scope = scope;
+            cx.notify();
+        }
+    }
+
+    /// Start `fastfind index` for the chosen scope.
+    ///
+    /// The child, not a call: the indexer is the CLI's own code path, and a
+    /// second implementation of "walk the disk and build a snapshot" inside the
+    /// window would be a second thing to get wrong. It is also what makes the
+    /// progress number on screen the same number a terminal would print.
+    fn start_first_run(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.first_run.as_mut() else {
+            return;
+        };
+        if panel.running {
+            return;
+        }
+        let Some(root) = panel.scope.root(fastfind_app::paths::home().as_deref()) else {
+            panel.failed = Some("no home directory".into());
+            cx.notify();
+            return;
+        };
+        panel.running = true;
+        panel.failed = None;
+        panel.progress = None;
+
+        let bin = match std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join(exe_name())))
+            .filter(|b| b.exists())
+        {
+            Some(b) => b,
+            None => {
+                if let Some(panel) = self.first_run.as_mut() {
+                    panel.running = false;
+                    panel.failed =
+                        Some("cannot find the `fastfind` binary next to this app".into());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let db = self.db.clone();
+        let tx = self.first_run_tx.clone();
+        std::thread::spawn(move || first_run::run(&bin, &db, &root, tx));
+        cx.notify();
+    }
+
+    /// One event from the indexer.
+    fn on_first_run(&mut self, event: first_run::Event, cx: &mut Context<Self>) {
+        let Some(panel) = self.first_run.as_mut() else {
+            return;
+        };
+        match event {
+            first_run::Event::Progress(p) => {
+                panel.progress = Some(p);
+                cx.notify();
+            }
+            first_run::Event::Failed(e) => {
+                panel.running = false;
+                panel.failed = Some(e);
+                cx.notify();
+            }
+            first_run::Event::Finished => {
+                panel.running = false;
+                // The panel's job is done: from here the window is the window
+                // it always was. It does not report a node count, because the
+                // status bar reports the real one a moment later and two
+                // sources for one number is one too many.
+                self.first_run = None;
+                match connect_or_start(&self.db) {
+                    Connect::Ready(c) => {
+                        self.conn = Some(c);
+                        self.pending = None;
+                    }
+                    Connect::Starting(rx) => {
+                        self.conn = None;
+                        self.pending = Some(rx);
+                    }
+                    Connect::NoIndex => {
+                        // The child said it succeeded and there is still no
+                        // index: that is a failure worth showing, not a panel to
+                        // put back — putting it back would offer the same
+                        // button that just lied.
+                        self.startup = Some(
+                            "the index was built but cannot be loaded — run `fastfind doctor`"
+                                .into(),
+                        );
+                    }
+                }
+                self.search(cx);
+                cx.notify();
+            }
+        }
     }
 
     /// The hotkey's whole purpose: one key, either here or gone.
@@ -809,7 +976,29 @@ impl Render for FastFind {
         // nothing to have matched *yet*, and "No matches" would be a lie about
         // a query that has not run.
         let starting = self.pending.is_some();
-        let body = if count == 0 {
+        // The first run takes the whole body. Not a modal over the search box:
+        // there is nothing to search, so a search box above a panel that says
+        // so is a field that swallows keystrokes and answers nothing.
+        let first_run_panel = self.first_run.as_ref().map(|panel| {
+            let scope_root = panel.scope.root(fastfind_app::paths::home().as_deref());
+            let on_scope = cx.listener(|this, scope: &first_run::Scope, _window, cx| {
+                this.choose_scope(*scope, cx)
+            });
+            let on_start = cx.listener(|this, _: &(), _window, cx| this.start_first_run(cx));
+            let on_privacy = cx
+                .listener(|_: &mut Self, _: &(), _window, _cx| first_run::open_privacy_settings());
+            first_run::render(
+                panel,
+                scope_root.as_deref(),
+                std::rc::Rc::new(move |scope, window, cx| on_scope(&scope, window, cx)),
+                move |window, cx| on_start(&(), window, cx),
+                move |window, cx| on_privacy(&(), window, cx),
+            )
+            .into_any_element()
+        });
+        let body = if let Some(panel) = first_run_panel {
+            panel
+        } else if count == 0 {
             div()
                 .flex_1()
                 .p_4()
@@ -1199,23 +1388,15 @@ type Pending = async_channel::Receiver<Result<Conn, String>>;
 /// is being started. The split is what keeps the window instant: `Conn::open`
 /// on a warm daemon is a socket connect, while *starting* one means resuming a
 /// multi-million-node index.
-fn connect_or_start(db: &Path) -> (Option<Conn>, Option<Pending>, Option<String>) {
+fn connect_or_start(db: &Path) -> Connect {
     let dir = find_index_dir(db, None);
     // The daemon's endpoint is the *database*: it serves every volume indexed
     // under it. `dir` is only used to answer "is there anything indexed at all".
     if let Ok(c) = Conn::open(db) {
-        return (Some(c), None, None);
+        return Connect::Ready(c);
     }
     if !has_native(&dir) {
-        return (
-            None,
-            None,
-            Some(format!(
-                "no index in {} — run: fastfind index --all --db {}",
-                db.display(),
-                db.display()
-            )),
-        );
+        return Connect::NoIndex;
     }
 
     let (tx, rx) = async_channel::bounded(1);
@@ -1223,7 +1404,20 @@ fn connect_or_start(db: &Path) -> (Option<Conn>, Option<Pending>, Option<String>
     std::thread::spawn(move || {
         let _ = tx.send_blocking(start_daemon(&db));
     });
-    (None, Some(rx), None)
+    Connect::Starting(rx)
+}
+
+/// What `connect_or_start` found.
+///
+/// `NoIndex` used to be a string in the third slot of a tuple, which meant the
+/// window could only render it — a sentence with a shell command in it, on the
+/// screen of somebody who installed an app. It is a variant now because it has
+/// a *response*: the first-run panel, which is the only place in this program
+/// that can turn "nothing to search" into "there is".
+enum Connect {
+    Ready(Conn),
+    Starting(Pending),
+    NoIndex,
 }
 
 /// Start a daemon for a database and wait until it answers.
@@ -1491,9 +1685,14 @@ mod scroll_pages {
     /// test is about the scroll reaching the decision, not about the wire.
     fn one_page(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        let (first_run_tx, first_run_rx) = async_channel::unbounded();
         FastFind {
             conn: None,
             pending: None,
+            db: PathBuf::from("/nonexistent"),
+            first_run: None,
+            first_run_tx,
+            first_run_rx,
             input,
             results: Rc::new((0..PAGE).map(result).collect()),
             list: UniformListScrollHandle::new(),
@@ -1562,6 +1761,188 @@ mod scroll_pages {
 /// second. It is "Tab moves between two modes that both search names", which
 /// looks like a working toggle and silently makes the content index unreachable
 /// from the window.
+/// The first run: what the window decides, and what it does with the answer.
+///
+/// The panel's buttons are not asserted by finding them. GPUI's test harness
+/// only sees elements that opt into observation (`.test_support()`), and this
+/// project does not opt production elements in for the sake of a test — the row
+/// menu is tested by clicking a point instead, and the same reasoning applies
+/// here. So this covers the halves that can be wrong invisibly: the decision to
+/// show the panel at all, and the state machine that ends it.
+#[cfg(test)]
+mod first_run_flow {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+
+    /// A view with a first-run panel and no connection, built field by field:
+    /// `FastFind::new` would call `connect_or_start`, which can spawn a daemon.
+    fn with_panel(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        let (first_run_tx, first_run_rx) = async_channel::unbounded();
+        FastFind {
+            conn: None,
+            pending: None,
+            db: PathBuf::from("/nonexistent"),
+            first_run: Some(first_run::Panel {
+                scope: first_run::Scope::Home,
+                progress: None,
+                running: false,
+                failed: None,
+            }),
+            first_run_tx,
+            first_run_rx,
+            input,
+            results: Rc::new(Vec::new()),
+            list: UniformListScrollHandle::new(),
+            selected: 0,
+            scroll_to: None,
+            nodes: 0,
+            matches: 0,
+            unranked: false,
+            took_ms: 0.0,
+            mode: SearchMode::Filename,
+            startup: None,
+            query_notice: None,
+            hotkey: None,
+            exhausted: false,
+            visible_end: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// The decision the whole round turns on: a database with nothing indexed
+    /// in it is a *first run*, not an error.
+    ///
+    /// It used to be a string — `run: fastfind index --all --db …` — rendered
+    /// in red on the screen of somebody who installed an app and has no
+    /// terminal to type it in.
+    #[test]
+    fn a_database_with_no_index_is_a_first_run_and_not_an_error() {
+        let base = std::env::temp_dir().join(format!("ff-ui-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        match connect_or_start(&base) {
+            Connect::NoIndex => {}
+            Connect::Ready(_) => panic!("a daemon answered for an empty database"),
+            Connect::Starting(_) => panic!("it tried to start a daemon over no index"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Drawing the panel must not panic.
+    ///
+    /// Not a layout assertion — a smoke test with teeth: `render` builds the
+    /// callbacks, the scope rows and the button on every frame, and anything
+    /// that panics in there takes the whole window down. A first run that
+    /// crashes is worse than the dead end this replaces, because the dead end
+    /// at least explains itself.
+    #[gpui_kit::test]
+    fn the_panel_renders_without_taking_the_window_down(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_view, vx) = cx.add_window_view(with_panel);
+        // Three frames: the first lays out, the second re-renders from the same
+        // state, and the third is after a state change — the shape a click
+        // produces.
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.update(|_, cx| {
+            _view.update(cx, |v, cx| {
+                v.on_first_run(
+                    first_run::Event::Progress(first_run::Progress {
+                        files: 12,
+                        dirs: 3,
+                        ms: 250,
+                    }),
+                    cx,
+                )
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+    }
+
+    /// A failure is a failure: the panel stays, says what happened, and stops
+    /// claiming to be working. A stale "Indexing…" beside an error is how a
+    /// first run turns into a hang nobody can explain.
+    #[gpui_kit::test]
+    fn a_failed_index_leaves_the_panel_saying_so(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(with_panel);
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.first_run.as_mut().unwrap().running = true;
+                v.on_first_run(first_run::Event::Failed("disk full".into()), cx);
+            });
+        });
+        let (running, failed) = vx.update(|_, cx| {
+            let p = view
+                .read(cx)
+                .first_run
+                .as_ref()
+                .expect("the panel must stay");
+            (p.running, p.failed.clone())
+        });
+        assert!(!running, "it still claims to be indexing");
+        assert_eq!(failed.as_deref(), Some("disk full"));
+    }
+
+    /// ...and success ends it. The panel's whole job is to make itself
+    /// unnecessary.
+    #[gpui_kit::test]
+    fn a_finished_index_takes_the_panel_away(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(with_panel);
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.first_run.as_mut().unwrap().running = true;
+                v.on_first_run(first_run::Event::Finished, cx);
+            });
+        });
+        assert!(
+            vx.update(|_, cx| view.read(cx).first_run.is_none()),
+            "the panel outlived the index it exists to build"
+        );
+    }
+
+    /// Progress replaces the previous number rather than accumulating: it is a
+    /// snapshot of what the indexer last said, not a counter.
+    #[gpui_kit::test]
+    fn progress_is_what_the_indexer_last_said(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(with_panel);
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                for (files, dirs, ms) in [(10, 1, 0), (900, 40, 250), (4_000, 120, 500)] {
+                    v.on_first_run(
+                        first_run::Event::Progress(first_run::Progress { files, dirs, ms }),
+                        cx,
+                    );
+                }
+            });
+        });
+        let p = vx.update(|_, cx| view.read(cx).first_run.as_ref().unwrap().progress.unwrap());
+        assert_eq!((p.files, p.dirs, p.ms), (4_000, 120, 500));
+    }
+
+    /// A scope click is ignored while the indexer runs. The root is already in
+    /// the child's argv, so a selection that moved the highlight but not the
+    /// work would be a lie the progress bar then contradicts.
+    #[gpui_kit::test]
+    fn a_scope_click_does_nothing_while_indexing(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(with_panel);
+        vx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.first_run.as_mut().unwrap().running = true;
+                v.choose_scope(first_run::Scope::WholeDisk, cx);
+            });
+        });
+        assert_eq!(
+            vx.update(|_, cx| view.read(cx).first_run.as_ref().unwrap().scope),
+            first_run::Scope::Home
+        );
+    }
+}
+
 #[cfg(test)]
 mod mode_toggle {
     use super::*;

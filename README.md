@@ -45,7 +45,11 @@ bundle 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`In
 ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 ```
 
-签名是 ad-hoc（`codesign --sign -`），够本机运行，Gatekeeper 会如实说"未识别开发者"。首次启动仍需要在"隐私与安全性 → 完全磁盘访问权限"里勾上 FastFind，否则 `doctor` 会报 `N path(s) unreadable … (M denied)` 并给出提示。
+签名是 ad-hoc（`codesign --sign -`），够本机运行，Gatekeeper 会如实说"未识别开发者"。
+
+第一次打开时窗口里没有索引，它会问你要索引多少：**我的文件**（主目录，不需要任何权限）或者**整块磁盘**。选完点"建立索引"，进度就地显示 —— 不需要终端，也不需要先读 README。整块磁盘需要"隐私与安全性 → 完全磁盘访问权限"，面板上有按钮直接打开那一页；不给的话受保护目录会被索引成空的，`doctor` 之后会报 `N path(s) unreadable … (M denied)`。
+
+要索引别的地方仍然走命令行：`fastfind index <path>`。
 
 ## 设置
 
@@ -153,12 +157,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 308 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 310 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 13 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 308 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 25 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 310 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

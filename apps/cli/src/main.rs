@@ -152,6 +152,8 @@ USAGE
 
 OPTIONS
   --db <dir>        index directory (default: ~/.fastfind)
+  --progress        index: print `progress files=N dirs=N ms=N` to stderr while
+                    scanning (every 250 ms, and immediately on the first entry)
   --limit <n>       max results (default {limit})
   --offset <n>      skip the first n results
   --mode <m>        filename (default) | fulltext | combined
@@ -227,7 +229,7 @@ fn cmd_index(argv: &[String]) -> i32 {
     // produced. That is what lets the daemon keep them separate and still
     // answer one query over all of them; see `Ctx::answer`.
     if args.has("all") {
-        return index_all(&db);
+        return index_all(&db, args.has("progress"));
     }
 
     let target = match args.pos.first() {
@@ -242,14 +244,14 @@ fn cmd_index(argv: &[String]) -> i32 {
     let Some(lock) = lock_volume(&dir) else {
         return 1;
     };
-    match build_index(&root, &db, false, &lock) {
+    match build_index(&root, &db, false, args.has("progress"), &lock) {
         Some(_) => 0,
         None => 1,
     }
 }
 
 /// Index every volume this machine has.
-fn index_all(db: &Path) -> i32 {
+fn index_all(db: &Path, progress: bool) -> i32 {
     let volumes = fastfind_platform::volumes::volumes();
     if volumes.is_empty() {
         eprintln!("index --all: no indexable volumes found");
@@ -266,7 +268,7 @@ fn index_all(db: &Path) -> i32 {
             failed += 1;
             continue;
         };
-        match build_index(&v.root, db, false, &lock) {
+        match build_index(&v.root, db, false, progress, &lock) {
             Some(_) => {}
             None => failed += 1,
         }
@@ -438,10 +440,59 @@ fn configured_excludes(db: &Path) -> fastfind_platform::Excludes {
     fastfind_platform::Excludes::new(paths)
 }
 
+/// When to print a `progress` line during a scan.
+///
+/// Time-based, not count-based: the point is a number that moves on a slow
+/// scan, and how many files that takes depends entirely on the disk — 250 ms is
+/// ~5,000 entries on a warm APFS cache and a few hundred on a cold spinning
+/// disk. A count-based threshold would either flood a fast machine or say
+/// nothing for a minute on a slow one.
+///
+/// Extracted so the decision is testable with an injected clock. The alternative
+/// is a test that sleeps, which is a test that fails on a loaded CI machine for
+/// a reason that has nothing to do with this code.
+struct Progress {
+    every: Duration,
+    last: Option<Instant>,
+    enabled: bool,
+}
+
+impl Progress {
+    fn new(enabled: bool) -> Self {
+        Self {
+            every: Duration::from_millis(250),
+            // `None`, not `now()`: the first entry prints immediately. A scan of
+            // a small tree finishes in under 250 ms, and "started and then said
+            // nothing" is exactly the case where a progress line matters.
+            last: None,
+            enabled,
+        }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.last {
+            Some(t) if now.duration_since(t) < self.every => false,
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+}
+
 /// Scan `root`, build a snapshot and persist it with a matching checkpoint.
 ///
 /// The caller holds the volume lock; `_lock` exists so that it has to.
-fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Option<Snapshot> {
+fn build_index(
+    root: &Path,
+    db: &Path,
+    quiet: bool,
+    progress: bool,
+    _lock: &VolumeLock,
+) -> Option<Snapshot> {
     let volume_id = fnv32(root.to_string_lossy().as_bytes());
     let excludes = configured_excludes(db);
     let mut builder = IndexBuilder::new(1 << 16, volume_id, fastfind_platform::separator());
@@ -458,7 +509,24 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
     #[cfg(not(target_os = "macos"))]
     let journal_marker: Option<u64> = None;
     let scan_started = Instant::now();
+    let mut progress = Progress::new(progress);
+    let mut files = 0u64;
+    let mut dirs = 0u64;
     let report = match fastfind_platform::scan(root, &excludes, &mut |e| {
+        if e.attrs & fastfind_core::ATTR_DIRECTORY != 0 {
+            dirs += 1;
+        } else {
+            files += 1;
+        }
+        // stderr, and one `key=value` per field: the window reads this while the
+        // index is being built, and stdout is the human report. Counted here
+        // rather than taken from `report`, which does not exist yet.
+        if progress.due(Instant::now()) {
+            eprintln!(
+                "progress files={files} dirs={dirs} ms={}",
+                scan_started.elapsed().as_millis()
+            );
+        }
         builder.upsert(
             e.frn,
             e.parent_frn,
@@ -691,7 +759,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
 
     let delta_path = native_dir(&dir).join("delta.bin");
     let fresh_build = |rebuilt: bool, strategy: Strategy| -> Option<Resumed> {
-        build_index(root, db, true, lock)?;
+        build_index(root, db, true, false, lock)?;
         // Each of these used to be `.ok()?`, and the three of them together
         // turned "the index cannot be read back" into a process that exited 1
         // with an empty screen. A Windows-only bug in `DeltaLog::open` hid
@@ -3880,7 +3948,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let resumed = if args.has("no-catchup") {
         let loaded = match load_snapshot(&dir) {
             Ok((s, _)) if s.describes(root_bytes.as_bytes()) => Some((s, false)),
-            _ => build_index(&root, &db, true, &lock).map(|s| (s, true)),
+            _ => build_index(&root, &db, true, false, &lock).map(|s| (s, true)),
         };
         let Some((snap, rebuilt)) = loaded else {
             return 1;
@@ -5080,6 +5148,37 @@ mod tests {
         let interval = DEFAULT_SAVE_INTERVAL;
         assert!(!save_due(10, 0, 10, Duration::from_secs(1), interval));
         assert!(save_due(10, 0, 10, Duration::from_secs(interval), interval));
+    }
+
+    /// Progress has to say something *immediately*, and then not flood.
+    ///
+    /// The first case is the one that matters and the one a naive
+    /// "print every 250 ms" gets wrong: a scan of a small tree finishes in
+    /// under 250 ms, so it would print nothing at all — and "started, then
+    /// silence" is indistinguishable from a hung index in the window that is
+    /// waiting for it.
+    #[test]
+    fn progress_prints_at_once_then_waits_for_the_interval() {
+        let mut p = Progress::new(true);
+        let t0 = Instant::now();
+        assert!(p.due(t0), "the first entry must print");
+        assert!(!p.due(t0 + Duration::from_millis(10)));
+        assert!(!p.due(t0 + Duration::from_millis(249)));
+        assert!(p.due(t0 + Duration::from_millis(250)));
+        assert!(!p.due(t0 + Duration::from_millis(400)));
+        assert!(p.due(t0 + Duration::from_millis(500)));
+    }
+
+    /// Off means off. The window passes the flag; `index` run by hand does not,
+    /// and a progress line on every manual build is noise in a report that is
+    /// meant to be read at the end.
+    #[test]
+    fn progress_prints_nothing_when_it_is_not_asked_for() {
+        let mut p = Progress::new(false);
+        let t0 = Instant::now();
+        for ms in [0, 250, 500, 10_000] {
+            assert!(!p.due(t0 + Duration::from_millis(ms)), "at {ms} ms");
+        }
     }
 
     /// The help and the parsers must agree, and the only way to keep them

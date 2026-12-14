@@ -1112,3 +1112,32 @@ Windows 是同一个问题的反面：NTFS 的 `FILE` 记录可以带多个 `$FI
 `doctor` 里这两行**不计入 `problems`**：问题应该是能修的东西，而这两个在索引格式改掉之前修不了。
 
 测试 302 → 308：`apps/cli/tests/hardlinks.rs` 3 项（三个名字都找得到、目录仍按 inode、删一个链接不连带别的；**验过会失败** —— 把分支改成 `false &&` 之后前两项立刻挂），`mft_record` 3 项合成字节测试（三个名字、8.3 别名、`$ATTRIBUTE_LIST` 标记）。
+**P2-2 —— 首次启动向导：把「跑一条命令」换成三个可以点的地方。**
+
+在此之前，没有索引的窗口是一行红字：
+
+```text
+no index in /Users/me/.fastfind — run: fastfind index --all --db /Users/me/.fastfind
+```
+
+对从源码构建的人这是完整答案。对把 `FastFind.app` 拖进 `/Applications` 的人这不是答案：他没有终端，而这个产品唯一会做的事 —— 搜索 —— 永远什么也不做，从窗口里面没有任何出路。P2-1 把安装做成了 bundle，这一条是它的下半句：装上之后得能用。
+
+现在第一次打开是一个面板：说明要做什么、两个范围、一个按钮、一行会动的数字、一个权限入口。
+
+**范围只有两个，没有文件夹选择器。** 选择器是一个依赖（原生对话框）加一类新状态（选中的路径），而 `fastfind index <path>` 早就覆盖了那种情况。人实际只有两个答案：我的文件，或者整块磁盘。第三个答案按定义就是一条命令。
+
+**不做多步向导。** 向导是「一串界面配一串决定」。这里只有两个决定（多少磁盘、要不要索引正文），其中一个是个复选框（正文索引留到 P2-3 之后的设置里）。为了一个复选框开三个屏，是把启动器变成需要配置的应用。
+
+**进度来自子进程的 stderr，不是 IPC。** 因为没有守护进程 —— 「没有索引」就是这个意思。索引器就是 `fastfind index --progress`，和命令行跑的同一个二进制，所以屏幕上的数字就是终端会打出来的数字，不存在第二份「扫到哪了」的实现可以漂移。
+
+CLI 那边加了 `--progress`：每 250 ms 一行 `progress files=N dirs=N ms=N` 到 stderr，**而且第一条立刻打**。立刻这一半是关键的：一棵小树 250 ms 内就扫完了，只按间隔打的话它一行也不会打 —— 而「启动了然后沉默」和一个卡住的索引在等它的窗口看来一模一样。节流决策抽成 `Progress::due(now)` 并注入时钟测试（`progress_prints_at_once_then_waits_for_the_interval`、`progress_prints_nothing_when_it_is_not_asked_for`）：需要 sleep 的测试就是会在负载高的 CI 上因为无关原因失败的测试。
+
+`index` 的输出契约因此有两个通道：stdout 是给人的报告，stderr 是给窗口的 `key=value`。解析器（`first_run::parse_progress`）对不是进度的行返回 `None` 而不是错误 —— `index` 还会往 stderr 写 `excluding …` 和完全磁盘访问的提示，把「不是进度」当失败会在每一台配了排除的机器上报告索引器坏了。
+
+**成功之后不报节点数。** 面板的职责是让自己变得不必要：`Finished` 之后面板消失、重新 `connect_or_start`，节点数由状态栏报 —— 一个数字两个来源就是一个来源太多。
+
+UI 这边新增 `apps/ui/src/first_run.rs`（纯函数 + 面板渲染）和 `FastFind` 里的一个状态机（`choose_scope` / `start_first_run` / `on_first_run`），事件走一条 `async_channel`，由一个和另外两个循环同形的 `cx.spawn` 泵送。
+
+**测试没有去「找按钮」。** GPUI 的测试框架只能看见主动 opt-in 观察的元素（`.test_support()`），而这个项目自己的规矩是不为了测试去改生产元素（右键菜单那个测试宁可算坐标）。所以测的是两半可以无声出错的东西：**要不要显示面板**（`connect_or_start` 对一个空数据库必须返回 `NoIndex`，而不是错误也不是去起守护进程），以及**结束它的状态机**（失败时面板留下并说明原因、成功时面板消失、进度是最后一条而不是累加、索引中改范围被忽略）。另外加了一个 `the_panel_renders_without_taking_the_window_down`：连画三帧，因为 `render` 里构造回调和按钮，那里 panic 会带走整个窗口 —— 一个会崩的首次启动比一个会解释自己的死胡同更糟。
+
+测试 308 → 310（CLI 2 项），UI 13 → 25（`first_run` 6 项 + 状态机 5 项 + 渲染 1 项）。
