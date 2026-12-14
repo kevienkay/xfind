@@ -86,7 +86,9 @@ cargo build --release
 # 常驻：加载一次，之后每次查询 ~22 µs（search 自动走 daemon，连不上就回落）
 ./target/release/fastfind serve   ~/Documents --db ~/.fastfind
 ./target/release/fastfind search  chrome --db ~/.fastfind
-./target/release/fastfind bench
+./target/release/fastfind bench          # 全套延迟；最后一段是 catch-up 走盘，整盘上要几分钟
+./target/release/fastfind bench --skip-catchup        # 只测查询，做 A/B 用这个
+./target/release/fastfind bench --only a -n 400       # 单条查询，给 profiler 用
 ./target/release/fastfind verify
 ./target/release/fastfind stats        # 规模、内存构成、roots
 
@@ -159,12 +161,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 313 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 315 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 31 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 313 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 31 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 315 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

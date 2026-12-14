@@ -1157,3 +1157,64 @@ UI 这边新增 `apps/ui/src/first_run.rs`（纯函数 + 面板渲染）和 `Fas
 **面板留着，不关。** 名字建完就关面板、正文在后台跑，会得到用户唯一查不出来的那种状态：能搜到名字、搜不到正文，而且没有任何地方说明正在发生什么。留面板、报阶段、报分数，是一个屏幕把话说完。代价是整块磁盘 + 正文时窗口要等一两分钟 —— 但这本来就是用户勾的那个选项，而且随时可以关窗口中断：名字索引已落盘，`content` 边跑边提交，剩下的守护进程会接上。
 
 CLI 侧新增 `apps/cli/tests/content_progress.rs`（3 项：分母准确、回车被抑制、不传 flag 就没有进度行）。测试 310 → 313，UI 25 → 31（`parse_content_progress` / `argv_content` / 阶段状态机 / 复选框在索引中不动 / 两遍的顺序）。
+
+## 内存与 profile：一份外部审阅的四条建议，两条成立两条不成立
+
+审阅给了优先级列表，P0 是「修 NamePool 的 106 MB」和「先 profile 再决定 SIMD」。逐条复核之后，两条的核心假设都不成立 —— 但复核过程本身找出了两个真问题。
+
+### 「buckets 被历史大表撑大，重建能拿回 40–60 MB」：不成立
+
+实测这台机器（320 万节点 / 155 万名字）：
+
+```
+names       1,553,941 unique (arena 47.5 MB, probes 43.7 MB)
+  parts     arena 33.8 B/name · spans 8.5 · hashes 8.5 · buckets 10.8
+  buckets   4,194,304 slots · load 0.37 · 2x names needs 4,194,304
+```
+
+槽位数**已经等于**「2×names 取下一个 2 的幂」—— 重建一个字节都拿不回来。审阅引用的 429 MB 是 `cd8c3f3` 之前的数字；那一轮把 arena/spans/hashes 从「加载后正好等于容量」的翻倍状态修掉，总 RAM 已经到 373.6 MB。所谓「106 MB 的 hash」是 spans + hashes + buckets 三项之和，三项都在设计值上。
+
+不过它指出的**诊断问题是真的**：`stats` 原来把三项之和打成 `hash`，而「16 MB 的表是这份名字数的最小值还是四倍」在字节数里看不出来。所以加了 `buckets N slots · load L · 2x names needs M` 一行 —— 现在工具自己回答「重建有没有用」，不用人去算。
+
+### 但 `shrink()` 里有个更糟的问题：它把翻倍 bug 放回来了
+
+`shrink()` 是三行 `shrink_to_fit`，而 `IndexBuilder::finish` 会调它。**之后快照就上活了** —— 活索引看到的第一个新文件要 intern 一个名字，而此时三个数组的长度正好等于容量，`Vec` 一次把三个全翻倍。
+
+这正是 `cd8c3f3` 用 `reserve_exact` 在加载路径上修掉的 bug，被 `shrink()` 从构建路径上原样放回来。测试先失败（`arena doubled: 34890 -> 69780`），再修：`shrink()` 末尾补 `reserve_headroom()`。
+
+顺带按审阅的要求加了桶表回收，但闸门是「重建至少能减半」，不是「负载因子不理想」—— 后者会把上面那个 load 0.37 的表重建一遍，什么也不省，代价是全表重新探测。这条分支用 `with_capacity` 构造：按上次快照估 10 万名字、重扫只找到 1 千个，正是它存在的理由。
+
+### 「profile 显示 contains_fold 占比高就上 SIMD」：门槛过了，但结论反了
+
+`bench --only a -n 400` 采样 8 秒（`sample`）：
+
+| 符号 | 采样 | 占比 |
+|---|---|---|
+| `contains_fold` | 4739 | **70.0 %** |
+| `search_page` | 1994 | 29.5 % |
+| 其余 | 38 | 0.6 % |
+
+70% 远超审阅设的 50% 门槛。**但 `find_fold_byte` 已经是 8 字节 SWAR**，不是朴素逐字节 —— 所以「换 SIMD」不是把 8 提到 16 或 32 那么简单，那已经是同一类优化。两个更便宜的实验：
+
+- `#[inline]` 加在 `contains_fold` 上：33.7 → 33.3 ms，噪声内。
+- 单字节快路径（`n == 1` 直接返回，去掉外层循环、切片、`zip().all()` 复核）：33.7 → **31.5 ms，约 6%**。
+
+6% 才是关键信息：`a` 的 33 ms 花在 **210 万个候选**上（每个约 15 ns），不是花在字节比较上。**杠杆是候选数，不是比较宽度。** 所以审阅预期的「SIMD 让 a 从 35 到 25–28 ms」不成立；要动这个数得动单字符查询的语义（并行计数或产品降级），而那是它自己标成 P2 的事。单字节快路径留着了 —— 六行代码，去掉一次不可能需要的切片。
+
+### `bench` 跑不完是产品问题，不是测量问题
+
+审阅说「跑了 8 分钟仍在 read_dir，最后终止」—— 那一段是 `bench_catchup`，它在整盘上要 `read_dir` 三百多万个目录。留着它做默认值是对的（CI 三平台唯一给这条走盘计时的位置），但它必须在**开始之前**说自己要干什么：
+
+```
+catch-up        walking every directory under the root — minutes on a full disk; --skip-catchup leaves it out
+```
+
+加 `--skip-catchup`（跳过）和 `--only <query>`（只跑一条，给 profiler 和 A/B 用）。有了 `--only`，上面那次采样才可能落在 `a` 上 —— 之前采的是十三条查询的平均，答案是「大概在这堆代码里」。
+
+测试 313 → 315（`one_name_after_a_shrink_does_not_double_the_pool`、`a_pool_that_lost_names_gives_the_bucket_table_back`）。
+
+### 还没做的
+
+- **列宽（mtime/ctime → u32、attrs → u16）**：约 -32 MB，但需要 snapshot v7、迁移和「1970 年前的时间怎么办」的产品决定。审阅自己标了「需要产品确认」，这一条等确认。
+- **名字 arena 前缀压缩**：审阅标 P2/高风险（随机访问变慢），同意。
+- **单字符并行计数**：`a` 真正的杠杆在这里，但它改的是产品语义（现在承诺「计数 + 索引序前 N 条」），要单独决定。

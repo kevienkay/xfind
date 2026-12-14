@@ -220,6 +220,24 @@ pub fn contains_fold(hay: &[u8], folded: &[u8]) -> bool {
         return false;
     }
     let f = folded[0];
+    // One byte is the whole query in the most common case by far — a person
+    // types `a` and waits. The general path below costs the outer loop, a
+    // re-slice and a `zip().all()` verify per candidate, and for one byte that
+    // is all overhead around a single `find_fold_byte`.
+    //
+    // Measured on 3.2M nodes, 200 iterations: 33.7 ms -> 31.5 ms, about 6%. Not
+    // the third of the query that the shape of the code suggests, which is the
+    // useful part of the measurement: `a` spends its time on 2.1M candidates
+    // rather than on the byte comparison, so the lever is the candidate count
+    // and not the scan. Kept anyway — it is six lines and it removes a slice
+    // that cannot be needed.
+    if n == 1 {
+        return if f.is_ascii_lowercase() {
+            find_fold_byte(hay, f).is_some()
+        } else {
+            hay.contains(&f)
+        };
+    }
     let last = hay.len() - n;
     let mut i = 0;
     while i <= last {
