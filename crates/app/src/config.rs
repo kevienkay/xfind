@@ -148,7 +148,13 @@ fn expand(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
         return home.map(|h| h.join(rest));
     }
     let p = PathBuf::from(raw);
-    if p.is_absolute() {
+    // `has_root`, not just `is_absolute`. On Windows `/build` and `\build` have
+    // a root and no prefix — `is_absolute()` is false for both — so the strict
+    // test joined them onto the home directory and turned a path the user typed
+    // with a leading separator into one under their profile. The rule this
+    // function promises is "a relative path has no working directory to be
+    // relative to", and a rooted path is not relative on any platform.
+    if p.is_absolute() || p.has_root() {
         return Some(p);
     }
     home.map(|h| h.join(p))
