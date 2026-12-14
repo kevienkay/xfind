@@ -11,7 +11,7 @@
 
 ## 0. 现状
 
-引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。**282 项测试绿**（`cargo test --workspace --exclude fastfind-ui --all-targets`），`apps/ui` 另有 **10** 项（`cargo test -p fastfind-ui`，需 nightly + Metal），三平台 CI 全绿。
+引擎和窗口都在，链路完整：索引 → 常驻服务 → IPC → GPUI 窗口 → 热键唤出 → 虚拟列表。**292 项测试绿**（`cargo test --workspace --exclude fastfind-ui --all-targets`），`apps/ui` 另有 **10** 项（`cargo test -p fastfind-ui`，需 nightly + Metal），三平台 CI 全绿。
 
 > 这里曾被写成「283 项」和「UI 另有 13 项」，两个都对不上任何一条命令：本机 `--all-targets` 是 269（后来是 279），`apps/ui` 里 `#[test]` 数出来是 10。：本机 `--all-targets` 是 269，加 doc test 是 272，Windows 那次 CI 的日志加起来是 263（还被新加的「跑六遍」那步抬高了 10）。以后这个位置一律连命令一起写。
 
@@ -874,7 +874,7 @@ daemon   up · /tmp/fastfind-….sock · STALE BUILD
 
 | 原来 | 现在 |
 |---|---|
-| `132 tests` | **282**，并附上产生它的命令 |
+| `132 tests` | **292**，并附上产生它的命令 |
 | `UI 不含测试` | `apps/ui` 里有 **10** 项（`cargo test -p fastfind-ui`）——原来的「13 项」也是错的，是数出来的 |
 | 活索引每 10 秒写全量快照 | 普通变更加进 `delta.bin`（几百字节），攒到 60,000 条 / 4 MB 或一次重建才写快照；1,000 个新文件只写 64 KB |
 | 目录移动 111.8 ms @51.9 万节点 | **2.09 s @3.07M 节点**，并且说明了「这次重建是必须的，变的是谁来付」 |
@@ -917,4 +917,65 @@ fn save_due(changes, bytes, min_changes, since_last, save_every) -> bool {
 三条测试：上限不等间隔（含 `--save-interval 3600` 这个形状，也就是 300 秒那个回归）、上限之间仍隔一分钟、`--save-min-changes` 不走近路。
 
 > 一个没做成的验证值得记下来：想在临时库上用 6.5 万个新文件复现这次超标，结果它 **20 秒内就保存了**——不是因为上限，而是因为往一个只有 1 个节点的索引里灌 6.5 万条必然触发一次重建，`publish_now` 直接把闸门短路了。**小索引测不到这条路**，这也反过来说明本机那条 82,016 是真的：在一个 310 万节点的索引上，6 万条的突发**不会**触发重建，所以清空日志的只能是上限那条路，而它当时还在等 300 秒。
+
+### 第 9 轮 P1：把「自动」做成可查的
+
+> 审阅对 P1 的说法是「把内容索引做成真正自动」。做下来发现真正缺的不是自动化程度，是**证据**：三件事都已经在自动运行，但没有一处能回答「它上次跑得怎么样、有没有停下、那块盘还在不在」。
+
+**P1-1 —— 内容索引现在会说自己有多新。** 之前 `doctor` 的全部答案是一个路径：
+
+```text
+content  present · /Users/ycy/.fastfind/root/content-index
+```
+
+这个答案不假，但它回答的是「有没有」，而问题是「新不新」。数字都在 `ContentFollower` 的内存里，唯一的痕迹是 `content-pass.log`——子进程的 stderr，没有任何东西指向它。
+
+两个文件，一个模块（`apps/cli/src/status.rs`）：
+
+- `content-index/content-last-pass`：每次 pass 结束时重写，包括什么都没找到的那些。**写入者是 `content`**，也就是守护进程 spawn 的那个子进程——所以守护进程发起的 pass 和自己手敲的一条一模一样地汇报自己，不需要第二套代码。
+- `content-index/content-follow-problem`：一个**闩锁**，不是日志。跟随者放弃时写，成功一次才清。它只由跟随者清，因为手动 `content` 能修好「内容索引落后」，修不好「跟随者停了」——被别人的成功清掉的闩锁，下次会以没有解释的方式重新出现。
+
+`doctor` 因此能说三行：
+
+```text
+content  present · /Users/ycy/.fastfind/root/content-index
+         66,447 indexed · 0 pending · 321 skipped · 17 failed
+         last pass 3m ago · 1,234 file(s) · 1,200 indexed · trigger work-list
+```
+
+计数来自**状态表**（`content-state.bin`，4.3 MB），不是 Tantivy 的 `num_docs`：为打印一个数字打开 203 MB 的索引会把一次「应当瞬间完成」的检查变成一次加载，而且状态表回答的是「**应该**有什么」，那才是「新不新」的问题，`num_docs` 回答的是「现在有什么」。
+
+一个容易漏的分支：工作清单**全部失效**时 `content` 会提前返回，那也是**一次 pass**。不记的话，「last pass」会在 pass 一直正常运行时继续变老——那正好读作「跟随者死了」。
+
+测试是穿过守护进程做的（`a_pass_the_daemon_started_records_itself_where_doctor_reads`）：先手动跑一次 `content`，断言文件里是 `trigger manual`——这是对照，没有它，上次运行留下的文件会让断言白白通过；再让守护进程处理一个新文件，等文件变成 `trigger work-list`，然后要求 `doctor` 的两行都在。
+
+**P1-2 —— 扫描漏掉了什么，现在是写下来的。** `ScanReport.errors` 只被 `index` 打印一次就没了，所以「这台机器有没有因为 Full Disk Access 漏掉目录」在事后无法回答，而这恰好是「我的文件搜不到」最常见的成因。
+
+`native-index/scan-report` 记下 files / dirs / skipped / denied / mounts / elapsed 和扫描完成时间。
+
+顺带把 `errors` 拆开：`denied`（`EACCES`/`EPERM`）是**稳定**的——macOS 上通常就是没给全盘访问权限，同样的目录在每次索引里都缺；而 `readdir` 与 `stat` 之间消失的文件在活系统上是常态，它不说明索引有洞。**合成一个数字，会让健康的机器看着像坏的，坏的机器看着像健康的。** 六处错误点收进一个 `failed(&e)`，因为两个遍历各三处、加六次的计数迟早会自己跟自己不一致。
+
+`doctor` 因此：
+
+```text
+index    4 nodes · 1.1 KB · built 2026-12-14 08:44
+         1 path(s) unreadable when this index was built (1 denied) — 2026-12-14 08:44
+         grant Full Disk Access to FastFind, then `fastfind index --all`
+```
+
+**只在 `denied > 0` 时算一个 problem**。只有 `errors > 0` 就报错是不行的：活系统上扫描必然会撞上几个刚被删掉的文件，那会让 `doctor` 在每台正常机器上都退出 1。
+
+测试用 `chmod 000` 造一个读不了的目录，`index` 必须成功（一个洞不是一次失败的索引），然后**同一份安装前后对比 problem 计数**：恰好 +1。断言的是计数而不是措辞——打印了一行但不计入检查，等于一句注释。
+
+跟随者的失败也一起进了闩锁：子进程非零退出、`gave_up`、起不来、路径反复不在索引里被丢弃。`LockBusy` **故意不算**：那是用户自己开的 `content` 赢了锁，不是故障；它的后果（一次完成的 pass 都没有）会以「last pass 越来越老」的形式露出来。
+
+**P1-3 —— 拔掉的盘，不再假装能点。** 外置盘拔掉后，它的快照还在内存里，行还在答案里，路径全都打不开。三个地方各说一句：
+
+- `SearchResult.volume_missing`（`#[serde(default)]`，理由和 `Reply.build` 一样：旧 daemon 必须还能回答）。由守护进程**每个卷每次查询一次 `stat`** 决定，也由 CLI 的单次加载路径决定——否则这个标记只在「恰好开着 app」时为真。
+- `doctor`：`volume  /Volumes/Ext is indexed but not mounted — its results cannot be opened`。**不算 problem**，理由和 `tmp` 里那行残留 socket 一样：什么都没坏，只是盘在包里。但它是搜索「说谎」的解释，所以必须有人先说出来。
+- 搜索：文本输出加一行 stderr 提示（带条数），`--json` 只在为真时加 `"volume_missing":true`——路径列是要被复制的，在它后面追加文字会让复制结果错得像是文件名的一部分。
+- 窗口：行尾一个琥珀色 `offline`，并且**点击不做事**。一次静默失败的点击正是这个字段要消灭的东西。
+
+判据用 `root.exists()` 而不是挂载表：`fastfind index /tmp/x` 索引的是一个目录，它永远不是挂载点，挂载表会把它判成「卷不在了」。代价是 Linux 上 `umount` 之后留下的空挂载点 `exists()` 仍为真——所以 `doctor` 用了两个信号（不在挂载表**且**不存在），而守护进程的每查询标记只用一个。这是已知的不对称，写在这里而不是假装没有。
+
 

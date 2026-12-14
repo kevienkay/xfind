@@ -1270,7 +1270,17 @@ fn cmd_search(argv: &[String]) -> i32 {
         Engine::new(snap)
     };
 
-    let resp = engine.search(&req);
+    let mut resp = engine.search(&req);
+    // The daemon sets this per volume; a one-shot load answers for exactly one,
+    // so the same one `stat` does it here. Without this the flag would be true
+    // only when a daemon was up, which is the difference between "works" and
+    // "works when you happen to be running the app".
+    if let Some(root) = read_root(&dir) {
+        let missing = !root.exists();
+        for row in &mut resp.results {
+            row.volume_missing = missing;
+        }
+    }
     render(&resp, Some(load_us), &args);
     0
 }
@@ -1318,6 +1328,15 @@ fn render(resp: &SearchResponse, load_us: Option<u128>, args: &Args) {
     }
     for w in &resp.warnings {
         eprintln!("note: {w}");
+    }
+    // Rows whose volume is not mounted. A note rather than a suffix on each
+    // path: the path column is what people copy, and appending to it would make
+    // the copy wrong in a way that looks like part of the name.
+    let stranded = resp.results.iter().filter(|r| r.volume_missing).count();
+    if stranded > 0 {
+        eprintln!(
+            "note: {stranded} of these are on a volume that is not mounted — the paths cannot be opened"
+        );
     }
     let load = match load_us {
         Some(us) => ms(std::time::Duration::from_micros(us as u64)),
@@ -1509,7 +1528,11 @@ fn cmd_serve(argv: &[String]) -> i32 {
         ) {
             writers.push(w);
         }
-        volumes.push(ipc::Volume { live, content });
+        volumes.push(ipc::Volume {
+            live,
+            content,
+            root: root.to_path_buf(),
+        });
     }
 
     // The endpoint is the database, not a volume directory. A client that had
@@ -2893,6 +2916,17 @@ fn cmd_doctor(argv: &[String]) -> i32 {
         println!("content  not built — `fastfind content <path>` builds it");
     }
 
+    // Volumes that are indexed and not there. Not a problem, for the same
+    // reason a leftover socket is not: nothing is broken, a disk is in a bag.
+    // But a search that returns paths nobody can open is a search that lies,
+    // and this is the line that explains it before the user clicks.
+    for (_, root) in missing_volumes(&db) {
+        println!(
+            "volume   {} is indexed but not mounted — its results cannot be opened",
+            root.display()
+        );
+    }
+
     // Leftover sockets. Not counted as a problem: nothing is broken, but a
     // number that only grows is a cleanup path that is not running.
     #[cfg(windows)]
@@ -2924,6 +2958,25 @@ fn cmd_doctor(argv: &[String]) -> i32 {
         );
         1
     }
+}
+
+/// Volumes that are indexed and not currently there.
+///
+/// Two signals, and both have to agree, because either one alone is wrong in a
+/// case that happens. The mount table alone calls a directory that was indexed
+/// directly (`fastfind index /tmp/x`) a missing volume, and `exists` alone
+/// calls a Linux mount point that stayed as an empty directory after `umount`
+/// a mounted one. Together they answer the question the user asks: is the disk
+/// still on this machine.
+fn missing_volumes(db: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mounted: Vec<PathBuf> = fastfind_platform::volumes::volumes()
+        .into_iter()
+        .map(|v| v.root)
+        .collect();
+    indexed_volumes(db)
+        .into_iter()
+        .filter(|(_, root)| !mounted.iter().any(|m| m == root) && !root.exists())
+        .collect()
 }
 
 /// The content block of `doctor`: how much is in the index, when it last moved,
@@ -4553,7 +4606,7 @@ fn print_json(resp: &SearchResponse, load_us: Option<u128>) {
             })
             .collect();
         out.push_str(&format!(
-            "{{\"path\":\"{}\",\"name\":\"{}\",\"file_id\":{},\"score\":{:.6},\"matched\":[{}],\"snippet\":{},\"size\":{},\"modified_at\":{},\"is_dir\":{}}}",
+            "{{\"path\":\"{}\",\"name\":\"{}\",\"file_id\":{},\"score\":{:.6},\"matched\":[{}],\"snippet\":{},\"size\":{},\"modified_at\":{},\"is_dir\":{}{}}}",
             escape(&r.path),
             escape(&r.name),
             r.file_id,
@@ -4569,7 +4622,15 @@ fn print_json(resp: &SearchResponse, load_us: Option<u128>) {
             },
             r.size.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             r.modified_at.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            r.is_dir
+            r.is_dir,
+            // Present only when true: the field is a warning, and a `false` in
+            // every row of every response is noise for a consumer that only
+            // reads it to decide whether to grey a row out.
+            if r.volume_missing {
+                ",\"volume_missing\":true"
+            } else {
+                ""
+            }
         ));
     }
     let warnings: Vec<String> = resp

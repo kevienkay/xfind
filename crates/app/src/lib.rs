@@ -261,6 +261,19 @@ pub struct SearchResult {
     pub size: Option<u64>,
     pub modified_at: Option<i64>,
     pub is_dir: bool,
+    /// The volume this file is on is not mounted right now.
+    ///
+    /// Not a property of the file — it is a property of the machine at the
+    /// moment of the query — so it is set by whoever knows the volumes, after
+    /// the search. `serde(default)` for the same reason `build` has it: a
+    /// daemon from before this field must still answer.
+    ///
+    /// Why it exists: an external disk that is unplugged leaves its rows in the
+    /// index, and a row that looks exactly like every other row but cannot be
+    /// opened is worse than no row. A client that knows can say so; one that
+    /// does not is guessing from `stat` on a path it was about to open anyway.
+    #[serde(default)]
+    pub volume_missing: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -479,6 +492,9 @@ impl Engine {
             size,
             modified_at,
             is_dir: is_dir(t.attrs[i]),
+            // Set by the caller that knows the volumes: `Engine` searches one
+            // snapshot and has no idea whether the disk under it is still there.
+            volume_missing: false,
         }
     }
 

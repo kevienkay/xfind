@@ -298,6 +298,15 @@ pub struct Volume {
     /// is opened for one volume and refuses documents from another, so this
     /// cannot be shared across volumes.
     pub content: Option<ContentEngine>,
+    /// The tree this volume's snapshot describes.
+    ///
+    /// Kept so a query can say whether the disk is still there: an external
+    /// volume that is unplugged leaves its snapshot in memory, and its rows in
+    /// every answer, with paths that no longer open. The check is one `stat`
+    /// per volume per query — the alternative is asking the mount table, which
+    /// would call a directory that was indexed directly (`index /tmp/x`) a
+    /// missing volume.
+    pub root: PathBuf,
 }
 
 /// Everything a request handler needs. One per daemon, shared by connections.
@@ -309,6 +318,20 @@ struct Ctx {
     engine: Engine,
     started: Instant,
     last_request: AtomicU64,
+}
+
+/// Is the disk this volume lives on still here?
+///
+/// The root is the only path that answers it, and one `stat` per volume per
+/// query is the price. The mount table would be the other way, and it is the
+/// wrong one: a directory that was indexed directly (`fastfind index /tmp/x`)
+/// is not a mount point and never will be.
+///
+/// An empty root means the snapshot did not record one. Not knowing is not the
+/// same as knowing it is gone — claiming it would mark every row of a working
+/// index as unopenable.
+fn volume_gone(root: &Path) -> bool {
+    !root.as_os_str().is_empty() && !root.exists()
 }
 
 impl Ctx {
@@ -354,13 +377,20 @@ impl Ctx {
         for slot in &self.volumes {
             let vol = slot.lock().unwrap_or_else(|e| e.into_inner());
             nodes += vol.live.node_count();
+            // One `stat`, once per volume per query. The root is the only path
+            // that answers "is this disk still here", and a query that returns
+            // rows nobody can open is the failure this flag exists to name.
+            let missing = volume_gone(&vol.root);
             // Search inside the read lock: a rebuild renumbers nodes, so
             // resolving ids outside it can name a different file. See
             // `LiveIndex::search_rows`.
-            let r = vol.live.read(|s| {
+            let mut r = vol.live.read(|s| {
                 self.engine
                     .search_with(s, vol.content.as_ref(), &per_volume)
             });
+            for row in &mut r.results {
+                row.volume_missing = missing;
+            }
             candidates += r.candidates;
             all_unranked &= r.unranked;
             warnings.extend(r.warnings);
@@ -460,7 +490,25 @@ pub fn serve(
     db: &Path,
     opts: ServeOptions,
 ) -> std::io::Result<()> {
-    serve_volumes(vec![Volume { live, content }], db, opts)
+    // Derived from the snapshot rather than taken as an argument: this wrapper
+    // serves one index, and the snapshot already says which tree that is. An
+    // index with no recorded root leaves it empty, which `answer` reads as "not
+    // known" rather than as a missing volume.
+    let root = live
+        .read(|s| {
+            s.root_path()
+                .map(|r| PathBuf::from(String::from_utf8_lossy(r).into_owned()))
+        })
+        .unwrap_or_default();
+    serve_volumes(
+        vec![Volume {
+            live,
+            content,
+            root,
+        }],
+        db,
+        opts,
+    )
 }
 
 /// Serve one index per disk.
@@ -1086,6 +1134,25 @@ use transport::{accept, bind, connect, unlink};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three answers, and the third is the one that has to be distinguishable:
+    /// "no root recorded" is not "the disk is gone". A daemon that conflates
+    /// them marks every row of a working index as unopenable.
+    #[test]
+    fn a_volume_is_gone_only_when_its_root_is_missing() {
+        let base = std::env::temp_dir().join(format!("ff-vol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(!volume_gone(&base), "a mounted tree is not gone");
+        assert!(!volume_gone(Path::new("")), "no recorded root is not gone");
+
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(
+            volume_gone(&base),
+            "an unplugged volume leaves a root that no longer exists"
+        );
+    }
 
     /// A daemon started before the field existed sends a reply without it.
     /// Refusing to parse that would turn "I cannot tell you my build" into

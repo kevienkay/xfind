@@ -939,6 +939,11 @@ impl Render for FastFind {
 
 fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
     let content_hit = r.matched.contains(&MatchedField::Content);
+    // An unplugged disk leaves its rows in the index. They look exactly like
+    // every other row and none of them can be opened, so the row says so and
+    // the click does nothing — a click that silently fails is the behaviour
+    // this flag exists to stop.
+    let offline = r.volume_missing;
     let path = SharedString::from(r.path.clone());
     let menu_path = SharedString::from(r.path.clone());
     let menu_name = SharedString::from(r.name.clone());
@@ -958,7 +963,11 @@ fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
         .text_sm()
         .when(selected, |d| d.bg(rgb(0x1f2937)))
         .hover(|d| d.bg(rgb(0x181d26)))
-        .on_click(move |_, _window, _cx| open_path(&path))
+        .on_click(move |_, _window, _cx| {
+            if !offline {
+                open_path(&path)
+            }
+        })
         .context_menu(move |menu, _window, _cx| {
             row_menu(menu, menu_path.clone(), menu_name.clone())
         })
@@ -987,6 +996,11 @@ fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
         )
         .when(content_hit, |d| {
             d.child(div().text_xs().text_color(rgb(0x4ade80)).child("text"))
+        })
+        .when(offline, |d| {
+            // Same slot as the "text" chip, different colour: this one is a
+            // warning, and it has to survive the row being selected or hovered.
+            d.child(div().text_xs().text_color(rgb(0xf59e0b)).child("offline"))
         })
         .child(
             div()
@@ -1314,6 +1328,7 @@ mod menu {
             size: Some(2048),
             modified_at: Some(0),
             is_dir: false,
+            volume_missing: false,
         }
     }
 
@@ -1464,6 +1479,7 @@ mod scroll_pages {
             size: Some(1),
             modified_at: Some(0),
             is_dir: false,
+            volume_missing: false,
         }
     }
 

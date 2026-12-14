@@ -167,6 +167,54 @@ fn leftover_sockets_are_reported_but_never_fail_the_check() {
     );
 }
 
+/// An index of a disk that is no longer there still answers, and every path it
+/// answers with is unopenable.
+///
+/// The rows are not wrong — the files existed when the index was built, and an
+/// unplugged disk does not make them imaginary. What was wrong is that nothing
+/// said so: `search` printed paths exactly like the ones that work, and
+/// `doctor` said `all checks passed` about an index half of which was gone.
+///
+/// The root is *moved* rather than emptied, so the snapshot stays valid and the
+/// rows stay in it — which is what an unplugged volume looks like from here.
+#[test]
+fn a_volume_that_is_gone_is_named_by_search_and_by_doctor() {
+    let s = Sandbox::new("gone");
+    s.index();
+
+    // Control: while the tree is there, nothing claims otherwise.
+    let out = s.run(&["search", "seed", "--no-daemon", "--json"]);
+    let json = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(json.contains("seed.txt"), "{json}");
+    assert!(!json.contains("volume_missing"), "{json}");
+    let (before, _) = s.doctor();
+    assert!(!before.contains("not mounted"), "{before}");
+
+    let moved = s.root().with_extension("unplugged");
+    fs::rename(s.root(), &moved).unwrap();
+
+    let out = s.run(&["search", "seed", "--no-daemon", "--json"]);
+    let json = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        json.contains("volume_missing"),
+        "a row nobody can open is not marked:\n{json}"
+    );
+    let out = s.run(&["search", "seed", "--no-daemon"]);
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        text.contains("on a volume that is not mounted"),
+        "the note that explains it is missing:\n{text}"
+    );
+
+    let (after, _) = s.doctor();
+    assert!(
+        after.contains("is indexed but not mounted"),
+        "doctor does not name the volume:\n{after}"
+    );
+
+    fs::rename(&moved, s.root()).unwrap();
+}
+
 /// The scan's `skipped N (unreadable)` was printed once and forgotten, so the
 /// only moment anyone could learn that a directory had been dropped was while
 /// watching the scan run. Days later the symptom is "some of my files are not
