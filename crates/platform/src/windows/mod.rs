@@ -30,7 +30,19 @@ pub use volume::{list_volumes, Volume};
 use crate::{Entry, ScanReport};
 
 /// Enumerate `path`, preferring the MFT path when it is a drive root.
-pub fn scan_path(path: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport> {
+///
+/// `excludes` reaches the walk but **not** the `$MFT` pass: the records in the
+/// raw table carry a name and a parent reference, never a path, so comparing
+/// them against a path prefix would mean rebuilding every path first — the one
+/// thing reading the table directly exists to avoid. The consequence is
+/// documented rather than hidden: on Windows an excluded subtree is honoured by
+/// the live watcher and by the fallback walk, and a whole-volume index has to
+/// be restricted with `fastfind index <subdir>` instead.
+pub fn scan_path(
+    path: &Path,
+    excludes: &crate::Excludes,
+    cb: &mut dyn FnMut(&Entry<'_>),
+) -> io::Result<ScanReport> {
     if let Some(letter) = drive_letter(path) {
         // Probe only. `Volume::open` needs administrator; on failure we fall
         // back to a walk rather than failing the whole index run.
@@ -38,7 +50,7 @@ pub fn scan_path(path: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<Scan
             return scan_volume(letter, cb);
         }
     }
-    crate::walk::scan(path, cb)
+    crate::walk::scan(path, excludes, cb)
 }
 
 /// The NTFS file reference number behind `path`.

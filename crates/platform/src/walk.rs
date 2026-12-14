@@ -132,7 +132,11 @@ fn is_hidden_name(_name: &str) -> bool {
     false
 }
 
-pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::ScanReport> {
+pub fn scan(
+    root: &Path,
+    excludes: &crate::Excludes,
+    cb: &mut dyn FnMut(&Entry<'_>),
+) -> io::Result<crate::ScanReport> {
     let started = std::time::Instant::now();
     let mut report = crate::ScanReport::default();
 
@@ -181,6 +185,14 @@ pub fn scan(root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<crate::Sc
                 }
             };
             let path = ent.path();
+            // Excluded: not recorded and not descended into, and the `stat`
+            // below is not even paid for. Both halves matter — a directory that
+            // is recorded but not walked appears in search as an empty folder,
+            // which reads as "the exclusion did not work".
+            if excludes.matches(&path) {
+                report.excluded += 1;
+                continue;
+            }
             // symlink_metadata: never follow links, so we cannot loop.
             let md = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
@@ -318,6 +330,7 @@ pub fn catch_up(
     root: &Path,
     snap: &fastfind_core::Snapshot,
     fence: i64,
+    excludes: &crate::Excludes,
     out: &mut Vec<fastfind_core::Change>,
 ) -> io::Result<CatchUpReport> {
     use fastfind_core::catchup::{diff_dir, Fresh};
@@ -366,6 +379,26 @@ pub fn catch_up(
     let mut alive: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let start = out.len();
 
+    // An exclusion added after the index was built leaves nodes behind, and
+    // this walk would not notice them: it only reports what changed on disk,
+    // and nothing under an excluded path changed. Removing them here is what
+    // makes `exclude` take effect at the next start instead of at the next
+    // rebuild — the difference between a setting and a rebuild instruction.
+    //
+    // Pushed before `start`, so the recycled-identity filter below cannot
+    // cancel them: these are not removals caused by anything the walk saw.
+    for path in excludes.paths() {
+        let bytes = path.to_string_lossy();
+        if let Some(n) = snap.resolve_path(bytes.as_bytes()) {
+            if !snap.table.is_deleted(n) {
+                out.push(fastfind_core::Change::Remove {
+                    frn: snap.table.frn[n as usize],
+                });
+                report.removes += 1;
+            }
+        }
+    }
+
     // (path, old node, identity, force)
     let mut stack: Vec<(PathBuf, Option<fastfind_core::NodeId>, u64, bool)> = vec![(
         root.to_path_buf(),
@@ -375,6 +408,11 @@ pub fn catch_up(
     )];
 
     while let Some((dir, node, frn, force)) = stack.pop() {
+        // Excluded between one start and the next: the removals above already
+        // cover what was indexed under it, and there is nothing to diff here.
+        if excludes.matches(&dir) {
+            continue;
+        }
         let md = match fs::symlink_metadata(&dir) {
             Ok(m) => m,
             Err(_) => {
@@ -569,31 +607,24 @@ pub fn catch_up(
     if trace && dropped > 0 {
         eprintln!("  dropped {dropped} removal(s) of recycled identities");
     }
-    report.removes = kept
+    // `+=` rather than `=`: `out` may already hold the removals for excluded
+    // paths, which were pushed before `start` on purpose. Assigning here would
+    // report zero changes for a start whose only work was applying an
+    // exclusion — and a caller that skips "no changes" would skip exactly that.
+    let removed_here = kept
         .iter()
         .filter(|c| matches!(c, fastfind_core::Change::Remove { .. }))
         .count();
-    report.upserts = kept.len() - report.removes;
-    out.extend(kept);
-
-    // Drop removals of identities that were reused inside this same batch.
-    let mut kept: Vec<fastfind_core::Change> = out.drain(start..).collect();
-    let dropped = fastfind_core::catchup::drop_reused_removals(&mut kept, &alive);
-    if trace && dropped > 0 {
-        eprintln!("  dropped {dropped} removal(s) of recycled identities");
-    }
-    report.removes = kept
-        .iter()
-        .filter(|c| matches!(c, fastfind_core::Change::Remove { .. }))
-        .count();
-    report.upserts = kept.len() - report.removes;
+    report.removes += removed_here;
+    report.upserts += kept.len() - removed_here;
     out.extend(kept);
 
     report.elapsed_ms = started.elapsed().as_millis();
     Ok(report)
 }
 
-/// One file, owned — the change-pipeline counterpart of [`crate::Entry`].///
+/// One file, owned — the change-pipeline counterpart of [`crate::Entry`].
+///
 /// Events arrive one path at a time, so a borrow tied to the caller's buffer
 /// would not outlive the event; the name is owned here instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,6 +692,7 @@ pub mod posix_ext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Excludes;
     use std::collections::HashSet;
 
     /// The rule as a function, because two callers now depend on it agreeing
@@ -687,7 +719,7 @@ mod tests {
 
         let mut names: HashSet<String> = HashSet::new();
         let mut sizes = std::collections::HashMap::new();
-        let report = scan(&base, &mut |e| {
+        let report = scan(&base, &Excludes::default(), &mut |e| {
             names.insert(e.name.to_string());
             sizes.insert(e.name.to_string(), e.size);
         })
@@ -719,7 +751,7 @@ mod tests {
             return;
         }
         let mut dirs = 0u64;
-        let report = scan(p, &mut |e| {
+        let report = scan(p, &Excludes::default(), &mut |e| {
             if e.attrs & fastfind_core::model::ATTR_DIRECTORY != 0 {
                 dirs += 1;
             }
@@ -757,7 +789,7 @@ mod tests {
         let mut seen: HashSet<u64> = HashSet::new();
         let mut dups: Vec<String> = Vec::new();
         let mut ids = 0u64;
-        scan(p, &mut |e| {
+        scan(p, &Excludes::default(), &mut |e| {
             ids += 1;
             if !seen.insert(e.frn) {
                 dups.push(format!("{} (frn {})", e.name, e.frn));
@@ -790,7 +822,7 @@ mod tests {
 
         // Snapshot the tree the way `fastfind index` would.
         let mut b = IndexBuilder::new(16, 1, std::path::MAIN_SEPARATOR as u8);
-        scan(&base, &mut |e| {
+        scan(&base, &Excludes::default(), &mut |e| {
             b.upsert(
                 e.frn,
                 e.parent_frn,
@@ -817,7 +849,8 @@ mod tests {
         fs::write(keep.join("a.txt"), b"aaaaa").unwrap();
 
         let mut changes: Vec<Change> = Vec::new();
-        let report = live.read(|s| catch_up(&base, s, i64::MAX, &mut changes).unwrap());
+        let report = live
+            .read(|s| catch_up(&base, s, i64::MAX, &Excludes::default(), &mut changes).unwrap());
 
         assert!(report.dirs_pruned >= 1, "keep/ must be skipped: {report:?}");
         assert!(report.upserts >= 2, "new.txt and renamed.txt: {report:?}");
@@ -852,7 +885,8 @@ mod tests {
         // parent-mtime refresh, the directory that changed would be re-read on
         // every start, forever.
         let mut again: Vec<Change> = Vec::new();
-        let report2 = live.read(|s| catch_up(&base, s, i64::MAX, &mut again).unwrap());
+        let report2 =
+            live.read(|s| catch_up(&base, s, i64::MAX, &Excludes::default(), &mut again).unwrap());
         assert_eq!(report2.changes(), 0, "{report2:?}");
         assert_eq!(report2.dirs_visited, 0, "everything should be pruned now");
 
@@ -867,7 +901,7 @@ mod tests {
         fs::write(sub.join("deep.txt"), b"x").unwrap();
 
         let mut pairs: Vec<(u64, u64, String)> = Vec::new();
-        scan(&base, &mut |e| {
+        scan(&base, &Excludes::default(), &mut |e| {
             pairs.push((e.frn, e.parent_frn, e.name.to_string()))
         })
         .unwrap();
@@ -906,7 +940,10 @@ mod tests {
         fs::write(base.join(raw), b"x").unwrap();
 
         let mut names: Vec<String> = Vec::new();
-        let report = scan(&base, &mut |e| names.push(e.name.to_string())).unwrap();
+        let report = scan(&base, &Excludes::default(), &mut |e| {
+            names.push(e.name.to_string())
+        })
+        .unwrap();
 
         assert_eq!(report.files, 1, "the file was dropped: {names:?}");
         assert!(

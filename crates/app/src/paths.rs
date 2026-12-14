@@ -159,10 +159,20 @@ pub fn default_db() -> PathBuf {
     if let Ok(v) = std::env::var("FASTFIND_DB") {
         return PathBuf::from(v);
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".fastfind")
+    PathBuf::from(home().unwrap_or_else(|| PathBuf::from("."))).join(".fastfind")
+}
+
+/// The user's home directory, as the environment reports it.
+///
+/// Not a `dirs` crate: the only thing that needs it is expanding `~` in the
+/// settings file, and `HOME`/`USERPROFILE` is what the login item's environment
+/// will actually have. A home directory resolved by a library from a directory
+/// service could disagree with the one the user typed the path against.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]

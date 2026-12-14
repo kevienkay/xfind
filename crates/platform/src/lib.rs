@@ -129,7 +129,10 @@ pub struct NativeIndexer;
 
 impl FilesystemIndexer for NativeIndexer {
     fn initial_scan(&self, root: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport> {
-        scan(root, cb)
+        // No exclusions: this trait is the interface `crates/core` sees, and the
+        // core has no settings file. Callers that do — `fastfind index` — use
+        // `scan` directly.
+        scan(root, &Excludes::default(), cb)
     }
 
     fn watch_changes(&self, root: &Path) -> io::Result<ChangeStream> {
@@ -170,6 +173,11 @@ pub struct ScanReport {
     /// Reporting them as one number makes a healthy machine look broken and a
     /// broken one look healthy.
     pub denied: u64,
+    /// Entries skipped because the configuration excludes them.
+    ///
+    /// Counted so the exclusion can be seen working: a setting whose effect is
+    /// invisible is a setting nobody can confirm took.
+    pub excluded: u64,
     /// Directories that were indexed as entries but not descended into,
     /// because another filesystem is grafted there.
     pub mounts: u64,
@@ -195,22 +203,80 @@ impl ScanReport {
     }
 }
 
+/// Paths whose subtrees are not indexed.
+///
+/// Prefixes, not globs. `~/work/build` excludes that directory and everything
+/// under it and nothing else — which is what every complaint about indexing is
+/// actually about ("stop indexing my build output"), and a glob language would
+/// be a second thing to document and to get wrong.
+///
+/// Comparison is by path component, not by string prefix: `/a/b` does not match
+/// `/a/bc`, and that difference is the whole reason `Path::starts_with` is used
+/// here instead of `str::starts_with`.
+#[derive(Debug, Clone, Default)]
+pub struct Excludes {
+    prefixes: Vec<std::path::PathBuf>,
+}
+
+impl Excludes {
+    pub fn new(prefixes: Vec<std::path::PathBuf>) -> Self {
+        // Canonicalised, because the walk's paths are: `index` canonicalises its
+        // root, so on macOS an index of `/var/folders/...` stores
+        // `/private/var/folders/...` and an exclusion typed the short way would
+        // never match a single path — silently, since a prefix that matches
+        // nothing looks exactly like a prefix that is working.
+        //
+        // A path that does not exist yet cannot be canonicalised and is kept as
+        // written; the next start, by which time it does exist, will resolve it.
+        // That is the right failure direction: excluding something that is not
+        // there yet has nothing to exclude.
+        let prefixes: Vec<_> = prefixes
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        Self { prefixes }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty()
+    }
+
+    pub fn paths(&self) -> &[std::path::PathBuf] {
+        &self.prefixes
+    }
+
+    /// Is this path, or anything above it, excluded?
+    pub fn matches(&self, path: &Path) -> bool {
+        self.prefixes.iter().any(|p| path.starts_with(p))
+    }
+}
+
 /// Enumerate everything under `path`, feeding records to `cb`.
 ///
 /// The callback runs on the calling thread so the core can build the index with
 /// no channel or lock in between.
-pub fn scan(path: &Path, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport> {
+///
+/// `excludes` is applied here rather than after the fact because this is the
+/// only layer that knows a path while it is walking: the entries the callback
+/// receives carry a name and a parent, not a path, so a filter above this one
+/// would have to rebuild every path to compare it.
+pub fn scan(
+    path: &Path,
+    excludes: &Excludes,
+    cb: &mut dyn FnMut(&Entry<'_>),
+) -> io::Result<ScanReport> {
     #[cfg(windows)]
     {
-        windows::scan_path(path, cb)
+        windows::scan_path(path, excludes, cb)
     }
     #[cfg(unix)]
     {
-        walk::scan(path, cb)
+        walk::scan(path, excludes, cb)
     }
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = (path, cb);
+        let _ = (path, excludes, cb);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "unsupported platform",

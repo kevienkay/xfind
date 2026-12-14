@@ -47,6 +47,27 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 
 签名是 ad-hoc（`codesign --sign -`），够本机运行，Gatekeeper 会如实说"未识别开发者"。首次启动仍需要在"隐私与安全性 → 完全磁盘访问权限"里勾上 FastFind，否则 `doctor` 会报 `N path(s) unreadable … (M denied)` 并给出提示。
 
+## 设置
+
+一个文件，和索引放在一起（`~/.fastfind/config`），`config` 从命令行改它，注释和手写的行都保留：
+
+```bash
+fastfind config                                  # 现在到底生效的是什么
+fastfind config hotkey cmd+alt+k                 # 唤出键
+fastfind config content-interval 60              # 自动内容跟随的间隔（秒，0 = 关）
+fastfind config save-interval 600                # 快照重写的间隔（秒）
+fastfind config exclude ~/work/build             # 不索引的子树；可以写多次
+fastfind config exclude --clear                  # 清空整张列表
+```
+
+`exclude` 是**前缀**，不是通配符：`~/work/build` 排除那个目录和它下面的一切，别的都不动（`/a/b` 不会匹配 `/a/bc`，比较是按路径分量做的）。它是唯一**可以重复**的键——一个路径里可以有逗号，所以逗号分隔的列表迟早会在错的地方断开——因此 `set` 是追加而不是替换，清空得单独说。
+
+三个地方都要认这张表，否则「排除了」只维持到下一次写文件：**扫描**（`index`）决定索引里有什么，**停机追赶**（`catch_up`）决定重启后还剩什么，**活索引 reconciler** 决定一秒后还有什么。第四处不用改：内容索引只跟快照里有的文件走，快照里没有的会被 `retain` 收走。
+
+配置里的路径按 `$HOME` 展开，并且**规范化**（`fs::canonicalize`）——因为 `index` 会规范化自己的根，在 macOS 上 `/var/...` 的索引里存的是 `/private/var/...`，不规范化的话手写短路径永远匹配不上任何一条，而且看不出来：匹配不到任何东西的前缀和正常工作的前缀长得一模一样。
+
+命令行参数仍然优先于文件：`serve --content-interval 5` 覆盖 `content-interval`，因为测试要的是那个开关，而文件是给人的。
+
 ## 快速开始
 
 ```bash
@@ -132,12 +153,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 292 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 300 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 10 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 292 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 13 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 300 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 
@@ -149,5 +170,6 @@ UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 10 项
 - 目录移动会触发一次全量重建（**2.09 s @3.07M 节点**）。这一次是语义上必须付的：一个目录换了父节点，它下面所有子树的连续区间都失效，没法局部修。变的是**谁来付** —— 写者付一次，然后立刻把基线发布出去并清空日志，所以不再每个启动的进程各付一遍。
 - 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。撞上上限的那一次不等 `--save-interval`：上限之后最多一分钟就写（`CAP_SAVE_GAP`），否则一次 `cargo build` 就能把 6 万条的上限顶到 8 万条。
 - 全文只覆盖 P0 文本格式（代码、Markdown、JSON/YAML、CSV/LOG、HTML/CSS）；PDF/Office 需要 P1 解析器。
+- **Windows 的 `exclude` 只对目录遍历那条路生效**：`$MFT` 是直接读整张表的，记录里只有名字和父 FRN、没有路径，要认前缀就得把路径重建出来——那正是读表想省掉的事。所以 Windows 上排除靠的是遍历回退路径（`scan_path` 的非 MFT 分支），这一点写在 `crates/platform/src/windows/mod.rs` 里而不是藏着。
 - 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。
 - 内容检索是**先过滤再截断**：早先「先取页再复核」在删掉一半文件后，默认查询只能看到应得的 45%。

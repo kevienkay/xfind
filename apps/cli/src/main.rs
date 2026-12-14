@@ -22,11 +22,12 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fastfind_app::config::Config;
 use fastfind_app::ipc;
 use fastfind_app::lock::VolumeLock;
 use fastfind_app::paths::{
-    content_dir, default_db, find_index_dir, has_native, indexed_volumes, native_dir, read_root,
-    volume_dir,
+    content_dir, default_db, find_index_dir, has_native, home, indexed_volumes, native_dir,
+    read_root, volume_dir,
 };
 use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest, SearchResponse};
 use fastfind_content::extract::ExtractConfig;
@@ -420,11 +421,29 @@ fn open_log(dir: &Path) -> Option<DeltaLog> {
     }
 }
 
+/// The exclusion list from `config`, expanded against `$HOME`.
+///
+/// Read on every call rather than cached: `fastfind config exclude` may run
+/// while the daemon is up, and the next reconcile should honour it. The file is
+/// a few hundred bytes and this happens once per build, not per file.
+fn configured_excludes(db: &Path) -> fastfind_platform::Excludes {
+    let paths = Config::load(db).excludes(home().as_deref());
+    if !paths.is_empty() {
+        // Printed once per build. An exclusion that silently keeps a directory
+        // out of the index is indistinguishable from a bug that never saw it.
+        for p in &paths {
+            eprintln!("excluding {}", p.display());
+        }
+    }
+    fastfind_platform::Excludes::new(paths)
+}
+
 /// Scan `root`, build a snapshot and persist it with a matching checkpoint.
 ///
 /// The caller holds the volume lock; `_lock` exists so that it has to.
 fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Option<Snapshot> {
     let volume_id = fnv32(root.to_string_lossy().as_bytes());
+    let excludes = configured_excludes(db);
     let mut builder = IndexBuilder::new(1 << 16, volume_id, fastfind_platform::separator());
 
     if !quiet {
@@ -439,7 +458,7 @@ fn build_index(root: &Path, db: &Path, quiet: bool, _lock: &VolumeLock) -> Optio
     #[cfg(not(target_os = "macos"))]
     let journal_marker: Option<u64> = None;
     let scan_started = Instant::now();
-    let report = match fastfind_platform::scan(root, &mut |e| {
+    let report = match fastfind_platform::scan(root, &excludes, &mut |e| {
         builder.upsert(
             e.frn,
             e.parent_frn,
@@ -744,7 +763,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     // and the marker still has to advance.
     #[cfg(target_os = "macos")]
     let (replayed, marker) = {
-        let r = fsevents_catch_up(root, &dir, &snap);
+        let r = fsevents_catch_up(root, &dir, &snap, &configured_excludes(db));
         let replayed = match r.changes {
             Some(c) => {
                 changes = c;
@@ -781,7 +800,8 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
             .unwrap_or(0)
             .max(snap.built_at);
         let fence = last_seen.saturating_sub(2);
-        match fastfind_platform::catch_up(root, &snap, fence, &mut changes) {
+        let excludes = configured_excludes(db);
+        match fastfind_platform::catch_up(root, &snap, fence, &excludes, &mut changes) {
             Ok(r) => {
                 pruned_dirs = r.dirs_pruned;
                 visited_dirs = r.dirs_visited;
@@ -1018,7 +1038,12 @@ struct Replayed {
 /// (`MustScanSubDirs` and friends), and when it does the honest reading is that
 /// we know nothing about that window — so the caller walks.
 #[cfg(target_os = "macos")]
-fn fsevents_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Replayed {
+fn fsevents_catch_up(
+    root: &Path,
+    dir: &Path,
+    snap: &Snapshot,
+    excludes: &fastfind_platform::Excludes,
+) -> Replayed {
     use fastfind_platform::fsevents;
 
     // Taken before anything else, and kept whatever happens next. If the replay
@@ -1057,7 +1082,7 @@ fn fsevents_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Replayed {
         };
     }
 
-    let changes = reconcile_against(snap, root, &replay.paths);
+    let changes = reconcile_against(snap, root, &replay.paths, excludes);
     if std::env::var_os("FF_DEBUG_RESUME").is_some() {
         // `events` is before de-duplication and `paths` after: reporting only
         // the change count would make "the journal had nothing to say" and "the
@@ -1374,9 +1399,15 @@ fn render(resp: &SearchResponse, load_us: Option<u128>, args: &Args) {
 fn cmd_serve(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
+    // The file is the setting; the flag is the override. Read once at startup
+    // and never again, because a daemon that changes its own pacing under a
+    // running writer would have to re-arm a timer mid-flight for no benefit —
+    // `config` already says "restart the daemon".
+    let cfg = Config::load(&db);
     let save_every: u64 = args
         .flag("save-interval")
         .and_then(|s| s.parse().ok())
+        .or(cfg.save_interval)
         .unwrap_or(DEFAULT_SAVE_INTERVAL);
     let save_min_changes: usize = args
         .flag("save-min-changes")
@@ -1393,6 +1424,7 @@ fn cmd_serve(argv: &[String]) -> i32 {
     let content_interval: u64 = args
         .flag("content-interval")
         .and_then(|s| s.parse().ok())
+        .or(cfg.content_interval)
         .unwrap_or(DEFAULT_CONTENT_INTERVAL);
 
     // A path means "just this one" — useful for exercising a single volume
@@ -1681,6 +1713,10 @@ fn spawn_writer(
             // `fastfind content` run at all while the app is up), so writing to
             // it from this thread would undo E2.
             let mut content = ContentFollower::new(&db, &root, content_interval, &touched);
+            // Read once, outside the loop. Re-reading per batch would print the
+            // exclusion list on every write in the tree, and the file cannot
+            // change without a restart anyway — `config` is not on the hot path.
+            let excludes = configured_excludes(&db);
             // The write here is two very different things, and the gate is
             // about the second one. Appending a batch to the change log costs
             // bytes proportional to the batch — that happens every time. The
@@ -1698,7 +1734,7 @@ fn spawn_writer(
                     // only wants the names, and a path that has already been
                     // deleted by the time the child reads it is skipped there.
                     content.note(&paths);
-                    let changes = reconcile_batch(&live, &root, &paths);
+                    let changes = reconcile_batch(&live, &root, &paths, &excludes);
                     if !changes.is_empty() {
                         let stats = live.apply(&changes);
                         // A batch that forced a rebuild is the one case where
@@ -2790,6 +2826,22 @@ fn cmd_doctor(argv: &[String]) -> i32 {
                 problems += 1;
             }
             println!("         {}", snap_path.display());
+            // Why a file that exists cannot be found. Without this line the
+            // only evidence of an exclusion is a settings file the user has to
+            // remember writing, and "search cannot find my build output" reads
+            // exactly like a broken index.
+            let excluded = Config::load(&db).excludes(home().as_deref());
+            if !excluded.is_empty() {
+                println!(
+                    "         {} path(s) not indexed by configuration: {}",
+                    excluded.len(),
+                    excluded
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             // What the scan that built this baseline could not read. Silent
             // when there is no report: an index built by a build that did not
             // write one has nothing to say, and a zero would be a claim about a
@@ -3537,13 +3589,16 @@ fn bench_catchup(snap: &Snapshot, dir: &Path) {
         .unwrap_or(0)
         .max(snap.built_at)
         .saturating_sub(2);
-    let report = match fastfind_platform::catch_up(&root, snap, fence, &mut out) {
-        Ok(r) => r,
-        Err(e) => {
-            println!("catch-up        unavailable ({e})");
-            return;
-        }
-    };
+    // The benchmark measures the walk, so it runs with no exclusions. A real
+    // build with exclusions configured does strictly less work than this.
+    let report =
+        match fastfind_platform::catch_up(&root, snap, fence, &Default::default(), &mut out) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("catch-up        unavailable ({e})");
+                return;
+            }
+        };
     let d = t.elapsed();
     println!();
     println!(
@@ -3812,6 +3867,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
     let live_w = live.clone();
     let root_w = root.clone();
     let snap_w = snap_path.clone();
+    let db_w = db.clone();
 
     // Only the writer thread ever persists the snapshot. Saving from two threads
     // would race on the same `.tmp` path and could publish a half-written file.
@@ -3822,6 +3878,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
         let mut last_save = Instant::now();
         let mut last_event = Instant::now();
         let mut applied = ApplyStats::default();
+        let excludes = configured_excludes(&db_w);
         loop {
             // A short first timeout keeps shutdown responsive: the loop wakes up
             // 5x a second and checks whether anyone asked it to stop.
@@ -3833,7 +3890,7 @@ fn cmd_watch(argv: &[String]) -> i32 {
 
             if let Some(paths) = batch {
                 last_event = Instant::now();
-                let changes = reconcile_batch(&live_w, &root_w, &paths);
+                let changes = reconcile_batch(&live_w, &root_w, &paths, &excludes);
                 if !changes.is_empty() {
                     let started = Instant::now();
                     let st = live_w.apply(&changes);
@@ -3974,8 +4031,13 @@ fn cmd_watch(argv: &[String]) -> i32 {
 /// this robust: FSEvents coalesces, inotify duplicates, and neither reports both
 /// halves of a rename consistently. Two `lstat` calls per path is the entire
 /// cost of an event; everything else is an index lookup.
-fn reconcile_batch(live: &LiveIndex, root: &Path, paths: &[PathBuf]) -> Vec<Change> {
-    live.read(|snap| reconcile_against(snap, root, paths))
+fn reconcile_batch(
+    live: &LiveIndex,
+    root: &Path,
+    paths: &[PathBuf],
+    excludes: &fastfind_platform::Excludes,
+) -> Vec<Change> {
+    live.read(|snap| reconcile_against(snap, root, paths, excludes))
 }
 
 /// The same reconciliation, against a snapshot the caller already holds.
@@ -3984,7 +4046,12 @@ fn reconcile_batch(live: &LiveIndex, root: &Path, paths: &[PathBuf]) -> Vec<Chan
 /// `LiveIndex`: the journal replay has to be reconciled before `apply` can run,
 /// and building the `LiveIndex` first would mean holding the write lock across
 /// a few hundred `lstat` calls.
-fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Change> {
+fn reconcile_against(
+    snap: &Snapshot,
+    root: &Path,
+    paths: &[PathBuf],
+    excludes: &fastfind_platform::Excludes,
+) -> Vec<Change> {
     let mut removes: Vec<Change> = Vec::new();
     let mut upserts: Vec<(usize, Change)> = Vec::new();
 
@@ -4007,6 +4074,21 @@ fn reconcile_against(snap: &Snapshot, root: &Path, paths: &[PathBuf]) -> Vec<Cha
     let root_dev = fastfind_platform::stat_path(root).ok().map(|e| e.dev);
 
     for path in paths {
+        // The scan skipped this subtree, so the index has nothing for it — and
+        // without this check the watcher would put it back on the next event,
+        // which makes an exclusion hold only until someone writes a file. The
+        // removal is what makes it take effect on an index that was built
+        // before the setting existed, the same way `catch_up` does it.
+        if excludes.matches(path) {
+            if let Some(node) = snap.resolve_path(path.to_string_lossy().as_bytes()) {
+                if !snap.table.is_deleted(node) {
+                    removes.push(Change::Remove {
+                        frn: snap.table.frn[node as usize],
+                    });
+                }
+            }
+            continue;
+        }
         match fastfind_platform::stat_path(path) {
             Ok(e) => {
                 if root_dev.is_some_and(|dev| {
@@ -4282,10 +4364,52 @@ fn cmd_config(argv: &[String]) -> i32 {
                 Some(h) => println!("  hotkey = {h}"),
                 None => println!("  hotkey = (default)"),
             }
+            match cfg.content_interval {
+                Some(n) if n == 0 => println!("  content-interval = 0 (never)"),
+                Some(n) => println!("  content-interval = {n}"),
+                None => println!("  content-interval = (default {DEFAULT_CONTENT_INTERVAL})"),
+            }
+            match cfg.save_interval {
+                Some(n) => println!("  save-interval = {n}"),
+                None => println!("  save-interval = (default {DEFAULT_SAVE_INTERVAL})"),
+            }
+            // Shown expanded, because that is the path the walk compares
+            // against: `~/build` in the file is `/Users/me/build` in the check,
+            // and a prefix test against the unexpanded string never matches.
+            if cfg.exclude.is_empty() {
+                println!("  exclude = (nothing)");
+            } else {
+                for p in cfg.excludes(home().as_deref()) {
+                    println!("  exclude = {}", p.display());
+                }
+            }
             for key in &cfg.unknown {
-                println!("  unknown setting {key:?} (known: hotkey)");
+                println!(
+                    "  unknown setting {key:?} (known: {})",
+                    config::known().join(", ")
+                );
             }
             0
+        }
+        1 if args.has("clear") => {
+            // `config exclude --clear` is the only key with a clear path, and
+            // it is a separate command rather than `exclude ""` because an
+            // empty value would leave a line in the file that parses to nothing.
+            if !args.pos[0].eq_ignore_ascii_case("exclude") {
+                eprintln!("config: --clear is only for `exclude`");
+                return 2;
+            }
+            match config::clear_excludes(&db) {
+                Ok(p) => {
+                    println!("exclude = (nothing) · {}", p.display());
+                    println!("  restart the daemon for it to take effect");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
         }
         1 => {
             eprintln!("config: expected a value — `fastfind config hotkey cmd+alt+f`");
@@ -4986,7 +5110,12 @@ mod tests {
         b.upsert(5, 2, "Users", 0, 0, 0, fastfind_core::ATTR_DIRECTORY);
         let snap = b.finish();
 
-        let changes = reconcile_against(&snap, Path::new("/"), &[firmlink.to_path_buf()]);
+        let changes = reconcile_against(
+            &snap,
+            Path::new("/"),
+            &[firmlink.to_path_buf()],
+            &Default::default(),
+        );
         assert!(
             changes.is_empty(),
             "the firmlink was reconciled into the tree: {changes:?}"
@@ -4994,7 +5123,12 @@ mod tests {
 
         // The control: a path that is ours still reconciles, so the filter is
         // not "ignore the whole batch".
-        let changes = reconcile_against(&snap, Path::new("/"), &[PathBuf::from("/Users")]);
+        let changes = reconcile_against(
+            &snap,
+            Path::new("/"),
+            &[PathBuf::from("/Users")],
+            &Default::default(),
+        );
         assert_eq!(changes.len(), 1, "{changes:?}");
     }
 
@@ -5023,7 +5157,12 @@ mod tests {
         let snap = b.finish();
 
         let file = base.join("sub/x.txt");
-        let changes = reconcile_against(&snap, &base, std::slice::from_ref(&file));
+        let changes = reconcile_against(
+            &snap,
+            &base,
+            std::slice::from_ref(&file),
+            &Default::default(),
+        );
         assert!(
             changes.is_empty(),
             "a node with no parent in the table became a root: {changes:?}"
@@ -5043,7 +5182,7 @@ mod tests {
             fastfind_core::ATTR_DIRECTORY,
         );
         let snap = b.finish();
-        let changes = reconcile_against(&snap, &base, &[file]);
+        let changes = reconcile_against(&snap, &base, &[file], &Default::default());
         assert_eq!(changes.len(), 1, "{changes:?}");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -5077,7 +5216,12 @@ mod tests {
         );
         let snap = b.finish();
 
-        let changes = reconcile_against(&snap, &base, std::slice::from_ref(&base));
+        let changes = reconcile_against(
+            &snap,
+            &base,
+            std::slice::from_ref(&base),
+            &Default::default(),
+        );
         assert_eq!(changes.len(), 1, "{changes:?}");
         match &changes[0] {
             Change::Upsert {
@@ -5095,7 +5239,8 @@ mod tests {
 
         // And a child keeps its own name — the rule is about the root only.
         std::fs::write(base.join("child.txt"), b"x").unwrap();
-        let changes = reconcile_against(&snap, &base, &[base.join("child.txt")]);
+        let changes =
+            reconcile_against(&snap, &base, &[base.join("child.txt")], &Default::default());
         match &changes[0] {
             Change::Upsert { name, .. } => assert_eq!(name, "child.txt"),
             other => panic!("expected an upsert, got {other:?}"),
