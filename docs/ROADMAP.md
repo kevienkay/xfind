@@ -978,4 +978,39 @@ index    4 nodes · 1.1 KB · built 2026-12-14 08:44
 
 判据用 `root.exists()` 而不是挂载表：`fastfind index /tmp/x` 索引的是一个目录，它永远不是挂载点，挂载表会把它判成「卷不在了」。代价是 Linux 上 `umount` 之后留下的空挂载点 `exists()` 仍为真——所以 `doctor` 用了两个信号（不在挂载表**且**不存在），而守护进程的每查询标记只用一个。这是已知的不对称，写在这里而不是假装没有。
 
+### 第 9 轮 P2：从「开发者的工具」到「能装的东西」
+
+**P2-1 —— `scripts/bundle.sh`，以及登录项为什么一直在 `target/` 里。** 在此之前 README 的每条安装指令都以 `cargo build --release` 开头。对写代码的人没问题，对别人就是错的，而且它解释了一个更早的坑：`login on` 记录的是**它自己旁边**的 `fastfind-ui`，也就是 `target/release/fastfind-ui`——一个 `cargo clean` 会删掉的路径。登录项因此可以在某天早上变成一条指向不存在文件的记录，而 `login status` 只会说「on」。
+
+bundle 之后路径不再浮动：
+
+```text
+FastFind.app/Contents/MacOS/fastfind      ← CLI
+FastFind.app/Contents/MacOS/fastfind-ui   ← CFBundleExecutable
+FastFind.app/Contents/Info.plist          ← LSUIElement = true
+```
+
+CLI 放进 bundle 不是顺手，而是让 `ui_binary()` 那条「找同级」的规则继续成立：`/Applications/FastFind.app/Contents/MacOS/fastfind login on` 写出来的登录项自然指向 bundle 内。实测（bundle 拷到 /tmp，`HOME` 指到沙箱）：
+
+```xml
+<key>ProgramArguments</key>
+<array>
+    <string>/tmp/ffbundle/FastFind.app/Contents/MacOS/fastfind-ui</string>
+    <string>--hidden</string>
+    <string>--db</string>
+    <string>/tmp/ffbundle/db</string>
+</array>
+```
+
+`LSUIElement` 写进 plist 而不是只靠运行时：窗口本身是 Accessory 激活策略，但那是**运行时**才生效的，登录时 Dock 图标会闪一下——看起来像 bug，因为它就是。
+
+三个细节是踩过才知道的：
+
+- **签名必须在最后**，而且要用 `--deep`：签名覆盖 bundle 内容，之后拷进去的任何文件都会让它失效。
+- **压缩要用 `ditto -c -k --keepParent`**，不能用 `zip -r`：后者不保留资源分支，打出来的 bundle 签名验不过——一种很难读懂的失败。
+- **`--no-build`**：UI 要 nightly + Metal，已经构建过两次的发布流程不该为了加一个 plist 再编一遍。
+
+CI 没接这一步，理由是明确的：macOS runner 稀缺（这个文件里记了三次排队被取消）、UI 构建要 nightly 和 Metal、30 分钟超时。脚本是发布流程该调用的东西，接进 CI 是独立的一件事，不该混在这一轮里悄悄改绿。
+
+
 

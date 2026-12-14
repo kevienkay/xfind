@@ -28,6 +28,25 @@ macOS    → inode 遍历（原生级快搜）
 Linux    → inode 遍历（原生级快搜）
 ```
 
+## 安装（macOS）
+
+```bash
+./scripts/bundle.sh                 # → target/FastFind.app 和 target/FastFind-0.1.0.zip
+cp -R target/FastFind.app /Applications/
+open /Applications/FastFind.app     # 菜单栏出现放大镜，cmd+alt+k 唤出
+
+# 开机自启。一定要用 /Applications 里那一份，登录项记的就是这条路径
+/Applications/FastFind.app/Contents/MacOS/fastfind login on
+```
+
+bundle 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`Info.plist` 里 `LSUIElement` 让它在 Dock 里不出现）和 `fastfind`（CLI）。**CLI 放在里面不是顺手**：`login on` 找的是**和它同级**的 `fastfind-ui`，所以登录项自然指向 bundle 内的路径——一个 app、一个位置，没有需要手工同步的第二处。想在外面直接用命令行：
+
+```bash
+ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
+```
+
+签名是 ad-hoc（`codesign --sign -`），够本机运行，Gatekeeper 会如实说"未识别开发者"。首次启动仍需要在"隐私与安全性 → 完全磁盘访问权限"里勾上 FastFind，否则 `doctor` 会报 `N path(s) unreadable … (M denied)` 并给出提示。
+
 ## 快速开始
 
 ```bash
