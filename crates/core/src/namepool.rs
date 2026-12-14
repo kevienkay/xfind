@@ -189,6 +189,37 @@ impl NamePool {
         self.arena.shrink_to_fit();
         self.spans.shrink_to_fit();
         self.hashes.shrink_to_fit();
+        // The bucket table is the one array `shrink_to_fit` cannot help: there is
+        // no "fit" for a power of two chosen from the count. It only overshoots
+        // when a pool ends a build holding far fewer names than it once did — a
+        // rescan of a tree whose directories are gone — and then `rehash` at the
+        // current count is exactly the right rebuild.
+        //
+        // The gate is "a rebuild would at least halve it", not "the load factor
+        // is not ideal". A real index measures load 0.37 with slots at the
+        // smallest power of two above twice the names, so a rebuild there frees
+        // nothing and costs a full re-probe of every name.
+        if self.buckets.capacity() > (self.spans.len().max(16) * 4).next_power_of_two() {
+            self.rehash();
+        }
+        // Then put back the headroom `shrink_to_fit` just destroyed. This is not
+        // tidiness: `IndexBuilder::finish` calls `shrink`, and the snapshot goes
+        // live afterwards, where the first new file interns a name. At exactly
+        // capacity, `Vec` doubles all three arrays at once — the bug
+        // `reserve_exact` fixed for the load path, which `shrink` had put back on
+        // the build path. See `one_name_after_a_shrink_does_not_double_the_pool`.
+        self.reserve_headroom();
+    }
+
+    /// `(slots, names)` for the probe table.
+    ///
+    /// `slots / names` is the inverse load factor, and it is the number that
+    /// decides whether `shrink` can reclaim anything. Bytes alone cannot answer
+    /// that question — 16 MB of table is either the minimum for this many names
+    /// or four times the minimum, and the two are indistinguishable in the byte
+    /// count.
+    pub fn bucket_stats(&self) -> (usize, usize) {
+        (self.buckets.len(), self.spans.len())
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -325,6 +356,62 @@ mod tests {
         // Buckets are sized at twice the count on purpose (load factor 0.7), so
         // they were never the problem — and shrinking them would raise it.
         assert_eq!(b2, b1, "buckets changed size for one new name");
+    }
+
+    /// The same doubling, reached by a different road.
+    ///
+    /// `shrink()` is `shrink_to_fit` on three arrays, and `IndexBuilder::finish`
+    /// calls it — which is *before* the snapshot goes live. A live index interns
+    /// the first new file it sees, and at that moment every one of those three
+    /// arrays is at exactly its length, so `Vec` doubles all three at once. That
+    /// is the bug `reserve_exact` fixed for the load path, and `shrink()` put it
+    /// back on the build path.
+    #[test]
+    fn one_name_after_a_shrink_does_not_double_the_pool() {
+        let mut p = NamePool::new();
+        for i in 0..4_000 {
+            p.intern(format!("name-{i}").as_bytes());
+        }
+        p.shrink();
+        let (a1, s1, h1, b1) = p.parts_bytes();
+        p.intern(b"one-new-file.txt");
+        let (a2, s2, h2, b2) = p.parts_bytes();
+
+        assert!(a2 < a1 * 2, "arena doubled: {a1} -> {a2}");
+        assert!(s2 < s1 * 2, "spans doubled: {s1} -> {s2}");
+        assert!(h2 < h1 * 2, "hashes doubled: {h1} -> {h2}");
+        assert_eq!(b2, b1, "buckets changed size for one new name");
+    }
+
+    /// A pool that ends a build holding far fewer names than it was sized for
+    /// gives the table back.
+    ///
+    /// `with_capacity` is handed the previous snapshot's count, and a rescan can
+    /// find a fraction of those files — directories deleted, a subtree excluded,
+    /// a disk that lost a project. The bucket table is a power of two and
+    /// `shrink_to_fit` has no meaning for it, so without this branch it stays
+    /// sized for a tree that no longer exists.
+    #[test]
+    fn a_pool_that_lost_names_gives_the_bucket_table_back() {
+        let mut p = NamePool::with_capacity(100_000);
+        for i in 0..1_000 {
+            p.intern(format!("name-{i}").as_bytes());
+        }
+        let (before, _) = p.bucket_stats();
+        assert!(before >= 100_000, "the fixture did not overshoot: {before}");
+
+        p.shrink();
+
+        let (after, names) = p.bucket_stats();
+        assert_eq!(names, 1_000);
+        assert!(
+            after < before / 4,
+            "table not given back: {before} -> {after}"
+        );
+        // A rebuild that loses names is worse than a table that is too big.
+        assert_eq!(p.lookup(b"name-999"), Some(999));
+        assert_eq!(p.lookup(b"name-0"), Some(0));
+        assert_eq!(p.lookup(b"name-1000"), None);
     }
 
     /// Headroom must not turn into a leak: after it is used up the pool still

@@ -180,6 +180,10 @@ serve options:
                     rewrite the snapshot after n changes (default: never —
                     the change log's size decides)
   -n <iterations>   bench iterations (default {bench_iterations})
+  --only <query>    bench: run just that one query from the suite (for profiling
+                    and for A/B on one code path; must match exactly)
+  --skip-catchup    bench: leave out the catch-up walk, which reads every
+                    directory on the volume and takes minutes on a full disk
   --once            watch: apply one batch, then exit (used by CI)
   --timings         catchup/serve: print where the startup time went
   --deep            catchup/watch: ignore the fast path and rescan everything
@@ -2863,23 +2867,38 @@ fn cmd_stats(argv: &[String]) -> i32 {
         }
     }
     println!(
-        "names       {} unique (arena {}, hash {})",
+        "names       {} unique (arena {}, probes {})",
         num(s.names as u64),
         human_bytes(s.name_arena_bytes as u64),
+        // `probes`, not `hash`: this is spans + hashes + buckets, and calling
+        // the sum "hash" invites the reader to attack the wrong allocation —
+        // which is exactly what happened once, when 106 MB of "hash" turned out
+        // to be three arrays each at twice their design size.
         human_bytes((s.name_pool_bytes - s.name_arena_bytes) as u64)
     );
-    // Split out, because "hash 106 MB" is a number nobody can act on: offsets,
+    // Split out, because "probes 44 MB" is a number nobody can act on: offsets,
     // hashes and buckets are three separate allocations and only one of them is
     // the one worth attacking.
     {
         let (arena, spans, hashes, buckets) = snap.names.parts_bytes();
         let n = s.names.max(1) as f64;
+        let (slots, names) = snap.names.bucket_stats();
         println!(
             "  parts     arena {:.1} B/name · spans {:.1} · hashes {:.1} · buckets {:.1}",
             arena as f64 / n,
             spans as f64 / n,
             hashes as f64 / n,
             buckets as f64 / n
+        );
+        // Slots and load, because bytes cannot answer the only question anyone
+        // asks about this line: could a rebuild give any of it back? A table at
+        // the smallest power of two above twice the names cannot, and that is
+        // not visible in "16.0 MB".
+        println!(
+            "  buckets   {} slots · load {:.2} · 2x names needs {}",
+            num(slots as u64),
+            names as f64 / slots.max(1) as f64,
+            num((names.max(16) * 2).next_power_of_two() as u64)
         );
     }
     println!("table       {}", human_bytes(s.table_bytes as u64));
@@ -3511,6 +3530,24 @@ fn cmd_bench(argv: &[String]) -> i32 {
         "a",
         "zzzz-no-such-file",
     ];
+    // One query, by its exact text. The suite is for a snapshot of the whole
+    // thing; comparing two implementations of one code path needs that path on
+    // its own, in a loop long enough to sample — otherwise the profile is an
+    // average over thirteen queries and the answer is "somewhere in here".
+    let queries: Vec<&str> = match args.flag("only") {
+        None => queries.to_vec(),
+        Some(only) => {
+            let picked: Vec<&str> = queries.iter().copied().filter(|q| *q == only).collect();
+            if picked.is_empty() {
+                eprintln!(
+                    "bench: --only {only:?} is not one of the suite's queries\n  {}",
+                    queries.join(", ")
+                );
+                return 2;
+            }
+            picked
+        }
+    };
 
     println!(
         "snapshot {} · {} nodes · {} names · load {:.1} ms · {} iterations\n",
@@ -3554,7 +3591,28 @@ fn cmd_bench(argv: &[String]) -> i32 {
 
     bench_columns(&snap, iter);
     bench_names(&snap, iter);
-    bench_catchup(&snap, &dir);
+    // The catch-up walk reads every directory on the volume with `read_dir`, and
+    // on a real index that is minutes — 3.25M directories, most of them inside
+    // caches and node_modules that the index itself skips. It is a real
+    // measurement and it stays the default, because it is the only place the walk
+    // is timed on all three platforms in CI.
+    //
+    // What it must not do is surprise someone comparing two query changes: run
+    // it, wait eight minutes, give up, and conclude `bench` is broken. So the
+    // cost is stated before it starts, with the way out.
+    if args.has("skip-catchup") {
+        println!();
+        println!(
+            "catch-up        skipped (--skip-catchup); the walk is the slow part, not the queries"
+        );
+    } else {
+        println!();
+        println!(
+            "catch-up        walking every directory under the root — minutes on a full disk; \
+             --skip-catchup leaves it out"
+        );
+        bench_catchup(&snap, &dir);
+    }
     bench_updates(snap);
     0
 }
