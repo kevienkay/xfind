@@ -318,6 +318,7 @@ struct Ctx {
     engine: Engine,
     started: Instant,
     last_request: AtomicU64,
+    shutdown: std::sync::atomic::AtomicBool,
 }
 
 /// Is the disk this volume lives on still here?
@@ -546,12 +547,13 @@ pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std
         engine: Engine::detached(),
         started: Instant::now(),
         last_request: AtomicU64::new(0),
+        shutdown: std::sync::atomic::AtomicBool::new(false),
     });
 
     #[cfg(unix)]
     stop::install();
 
-    let listener = bind(&ep)?;
+    let listener = Arc::new(bind(&ep)?);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // One watchdog for both ways this loop can end early — the idle timer and a
@@ -562,6 +564,8 @@ pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std
         let ctx = Arc::clone(&ctx);
         let stop = Arc::clone(&stop);
         let ep = ep.clone();
+        #[cfg(unix)]
+        let listener = Arc::clone(&listener);
         let idle = opts.idle_exit;
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -574,8 +578,11 @@ pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std
             let asked = stop::requested();
             #[cfg(not(unix))]
             let asked = false;
-            if idle_due || asked {
+            if idle_due || asked || ctx.shutdown.load(Ordering::SeqCst) {
                 stop.store(true, Ordering::SeqCst);
+                #[cfg(unix)]
+                wake_listener(&listener, &ep);
+                #[cfg(not(unix))]
                 let _ = connect(&ep);
                 return;
             }
@@ -613,6 +620,15 @@ fn handle(stream: Stream, ctx: Arc<Ctx>) {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
+        }
+        if ctx.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if serde_json::from_str::<Control>(&line).is_ok() {
+            ctx.shutdown.store(true, Ordering::SeqCst);
+            let _ = writer.write_all(b"{\"stopping\":true}\n");
+            let _ = writer.flush();
+            break;
         }
         let reply = match serde_json::from_str::<Request>(&line) {
             Ok(req) => ctx.answer(&req),
@@ -697,6 +713,50 @@ impl Conn {
             return Err(ClientError::NotRunning);
         }
         serde_json::from_str(&buf).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "command", rename_all = "lowercase")]
+enum Control {
+    Shutdown,
+}
+
+/// Stop this database's daemon so its indexes can be rebuilt exclusively.
+/// Old daemons answer without `stopping`, and are refused rather than killed.
+/// The caller must also wait for the volume locks to be released.
+pub fn shutdown(db: &Path) -> Result<(), ClientError> {
+    let mut conn = match Conn::open(db) {
+        Ok(conn) => conn,
+        Err(ClientError::NotRunning) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    {
+        conn.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(ClientError::Io)?;
+        conn.stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(ClientError::Io)?;
+    }
+    conn.stream
+        .write_all(b"{\"command\":\"shutdown\"}\n")
+        .map_err(ClientError::Io)?;
+    conn.stream.flush().map_err(ClientError::Io)?;
+    let mut response = String::new();
+    conn.reader
+        .read_line(&mut response)
+        .map_err(ClientError::Io)?;
+    #[derive(serde::Deserialize)]
+    struct Stopping {
+        stopping: bool,
+    }
+    match serde_json::from_str::<Stopping>(&response) {
+        Ok(reply) if reply.stopping => Ok(()),
+        _ => Err(ClientError::Protocol(
+            "The running index service needs an update. Quit it before rebuilding.".into(),
+        )),
     }
 }
 
@@ -843,18 +903,27 @@ mod transport {
     use std::path::Path;
 
     pub type Stream = std::os::unix::net::UnixStream;
-    pub type Listener = std::os::unix::net::UnixListener;
+    pub struct Listener {
+        socket: std::os::unix::net::UnixListener,
+        wake_read: Stream,
+        wake_write: Stream,
+    }
 
     pub fn bind(ep: &Path) -> std::io::Result<Listener> {
         use std::os::unix::fs::PermissionsExt;
         // Stale socket from a crashed daemon: the probe above already proved
         // nobody is listening, so removing it cannot steal a live endpoint.
         let _ = std::fs::remove_file(ep);
-        let l = Listener::bind(ep)?;
+        let socket = std::os::unix::net::UnixListener::bind(ep)?;
         // 0600: a socket in /tmp is otherwise connectable by any local user, and
         // a search daemon reveals filenames.
         std::fs::set_permissions(ep, std::fs::Permissions::from_mode(0o600))?;
-        Ok(l)
+        let (wake_read, wake_write) = Stream::pair()?;
+        Ok(Listener {
+            socket,
+            wake_read,
+            wake_write,
+        })
     }
 
     pub fn connect(ep: &Path) -> std::io::Result<Stream> {
@@ -862,7 +931,36 @@ mod transport {
     }
 
     pub fn accept(l: &Listener) -> std::io::Result<Stream> {
-        l.accept().map(|(s, _)| s)
+        use std::os::fd::AsRawFd;
+        let mut fds = [
+            libc::pollfd {
+                fd: l.socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: l.wake_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both descriptors remain owned by `l` for this call, and the
+        // writable pollfd array has the count supplied to poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if fds[1].revents != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "index service stopped",
+            ));
+        }
+        l.socket.accept().map(|(s, _)| s)
+    }
+
+    pub fn wake_listener(l: &Listener, _ep: &Path) {
+        use std::io::Write;
+        let _ = (&l.wake_write).write_all(&[1]);
     }
 
     pub fn unlink(ep: &Path) -> std::io::Result<()> {
@@ -1128,6 +1226,8 @@ mod transport {
     }
 }
 
+#[cfg(unix)]
+use transport::wake_listener;
 pub use transport::Stream;
 use transport::{accept, bind, connect, unlink};
 

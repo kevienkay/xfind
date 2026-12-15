@@ -51,11 +51,13 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 
 面板上还有一个默认关闭的勾选：**同时搜索文件内容**。勾上之后，名字索引建完会接着跑第二遍，把文本文件的正文读进内容索引，进度显示的是"已读 / 总数"这个真分数 —— 分母由 `content --progress` 先数一遍得到，不是猜的。不勾的话，内容索引由守护进程在后台按变更慢慢跟上，只有改过的文件能被全文搜到。两遍都可以随时关窗口中断：名字索引已经落盘，`content` 边跑边提交，剩下的交给守护进程。
 
-要索引别的地方仍然走命令行：`fastfind index <path>`。
+要索引其他目录，在 **Settings → Add folder…** 选择目录，也可以使用 `fastfind index <path>`。
 
 ## 设置
 
-一个文件，和索引放在一起（`~/.fastfind/config`），`config` 从命令行改它，注释和手写的行都保留：
+窗口右上角的 **Settings** 可以添加索引目录、重建索引、建立正文索引、查看正文状态、排除目录和修改全局热键。修改排除目录后会自动重建索引，保存热键后立即生效。重建期间窗口显示当前任务，结束后自动恢复搜索。
+
+设置仍放在索引旁的 `~/.fastfind/config`，命令行也可以修改，注释和手写的行会保留：
 
 ```bash
 fastfind config                                  # 现在到底生效的是什么
@@ -105,7 +107,8 @@ cargo build --release
 ./target/release/fastfind watch ~/Documents
 
 # 窗口（GPUI）：自动连上 daemon，连不上就自己起一个
-# Tab 在 filename ↔ content 之间切换（content 只搜正文，需要先 `fastfind content`）
+# 窗口的 Names / Contents 按钮切换文件名和正文搜索，Tab 也能切换
+# 正文索引可在 Settings 中建立，结果显示命中片段
 # 注意：UI 需要 nightly（rust-toolchain.toml 已钉好），引擎本身仍是 stable
 cargo build -p fastfind-ui --release
 ./target/release/fastfind-ui --db ~/.fastfind --query 报告
@@ -161,12 +164,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 315 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 319 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 31 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 315 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 33 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 319 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

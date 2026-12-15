@@ -1,48 +1,13 @@
-//! A window over the daemon.
+//! Desktop search over the local index service.
 //!
-//! The whole UI is three rows: a text field, a result list, a status bar. That
-//! is not a limitation of the framework — it is the shape of the product. A
-//! file search window that needs a toolbar has lost the argument with
-//! Everything before it starts.
-//!
-//! # Why gpui-kit
-//!
-//! Two things in this window are hard to hand-roll and easy to get wrong: a
-//! text field that behaves like the platform's (IME, undo, selection, dead
-//! keys) and a list that stays at 60 fps with half a million rows. The GPUI
-//! release ships neither — `input.rs` used to be 653 vendored lines from GPUI's
-//! own example, and the list rendered every row it was given. `gpui-kit`
-//! supplies both, at the price of a nightly toolchain (see
-//! `rust-toolchain.toml`) and a snapshot of GPUI that is not the crates.io
-//! release.
-//!
-//! # Why the search runs on the UI thread
-//!
-//! An IPC round trip is 22 µs and a three-letter query is 1.3 ms. Blocking the
-//! frame for that costs nothing; routing it through the background executor
-//! would cost a state machine, a generation counter to discard stale replies,
-//! and the bug where an old reply overwrites a new one.
-//!
-//! The exception is the first two keystrokes, and it is measured: on a 3.1M
-//! node index, `a` ranks 2.03M candidates in 95 ms, `ab` has no trigram to
-//! look up and scans 1.36M names in 68 ms, and `rep` is 1.3 ms. So the two
-//! frames after the first letter are dropped, and everything after is not.
-//! Paging pays the same cost once per page, for the same reason: `offset` is
-//! applied after ranking, so a page is priced like a query.
-//!
-//! When that stops being acceptable the fix is on the engine side — a bigram
-//! index for two-letter queries, and a cheaper ranking pass — not a thread
-//! here. See the note in `docs/ROADMAP.md` about cancellation.
-//!
-//! # Why the window is summoned rather than launched
-//!
-//! A file search is a reflex, not a task: the window should appear where the
-//! eyes already are, take a query, and get out of the way. That means a
-//! system-wide hotkey (see `hotkey.rs`) and a hide that is not a quit (see
-//! `summon.rs`). Esc dismisses; ⌘Q quits.
+//! Connections are attached when they become available, including after a
+//! first-run build or a service restart. Queries run in the background so
+//! reading content snippets never blocks text input. A revision prevents an
+//! older reply from replacing the current query.
 
 mod first_run;
 mod hotkey;
+mod settings;
 mod summon;
 mod tray;
 
@@ -54,6 +19,7 @@ use std::rc::Rc;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -279,41 +245,6 @@ fn main() {
             })
             .detach();
 
-            // A daemon that had to be started answers later. The window is
-            // already on screen and the query already typed; this is what
-            // turns "starting" into results.
-            cx.spawn({
-                let view = view.clone();
-                async move |cx: &mut gpui_kit::AsyncApp| {
-                    loop {
-                        // Cloned, not taken: `pending` is what the render
-                        // reads to say "starting" instead of "no matches", and
-                        // it has to stay set until the daemon actually answers.
-                        let Some(rx) = view.update(cx, |v, _| v.pending.clone()) else {
-                            break;
-                        };
-                        let got = rx.recv().await;
-                        let reached = handle
-                            .update(cx, |_, _, cx| {
-                                view.update(cx, |view, cx| match got {
-                                    Ok(Ok(conn)) => view.attach(conn, cx),
-                                    Ok(Err(e)) => {
-                                        view.pending = None;
-                                        view.startup = Some(e);
-                                        cx.notify();
-                                    }
-                                    Err(_) => {}
-                                })
-                            })
-                            .is_ok();
-                        if !reached {
-                            break;
-                        }
-                    }
-                }
-            })
-            .detach();
-
             // The first-run indexer's progress. One task for the life of the
             // window, awaiting a channel the worker thread feeds — the same
             // shape as the two loops above, and the reason a click only has to
@@ -341,9 +272,10 @@ fn main() {
             // awaits a channel the listener thread feeds, so it costs nothing
             // while the window is hidden.
             if let Some(hotkey) = hotkey {
+                let presses = hotkey.presses();
+                view.update(cx, |view, _| view.hotkey_handle = Some(hotkey));
                 cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
-                    loop {
-                        hotkey.next_press().await;
+                    while presses.recv().await.is_ok() {
                         // A closed window ends the loop; `Err` means the app is
                         // going away, not that this press was lost.
                         let toggled = handle
@@ -474,6 +406,12 @@ struct FastFind {
     query_notice: Option<String>,
     /// The summoning key as the user reads it, when it registered.
     hotkey: Option<String>,
+    hotkey_handle: Option<Hotkey>,
+    settings: Option<settings::Settings>,
+    searching: bool,
+    query_revision: u64,
+    connection_revision: u64,
+    recovery_attempted: bool,
     /// A daemon that is still starting.
     ///
     /// Resuming a whole disk is not instant — 3.1M nodes takes ~20 s, most of
@@ -567,6 +505,12 @@ impl FastFind {
             startup: startup_notice.or(notice),
             query_notice: None,
             hotkey,
+            hotkey_handle: None,
+            settings: None,
+            searching: false,
+            query_revision: 0,
+            connection_revision: 0,
+            recovery_attempted: false,
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         };
@@ -580,6 +524,9 @@ impl FastFind {
         })
         .detach();
 
+        if let Some(rx) = this.pending.clone() {
+            this.await_connection(rx, cx);
+        }
         this.search(cx);
         this
     }
@@ -694,27 +641,7 @@ impl FastFind {
                 // status bar reports the real one a moment later and two
                 // sources for one number is one too many.
                 self.first_run = None;
-                match connect_or_start(&self.db) {
-                    Connect::Ready(c) => {
-                        self.conn = Some(c);
-                        self.pending = None;
-                    }
-                    Connect::Starting(rx) => {
-                        self.conn = None;
-                        self.pending = Some(rx);
-                    }
-                    Connect::NoIndex => {
-                        // The child said it succeeded and there is still no
-                        // index: that is a failure worth showing, not a panel to
-                        // put back — putting it back would offer the same
-                        // button that just lied.
-                        self.startup = Some(
-                            "the index was built but cannot be loaded — run `fastfind doctor`"
-                                .into(),
-                        );
-                    }
-                }
-                self.search(cx);
+                self.reconnect(cx);
                 cx.notify();
             }
         }
@@ -764,74 +691,172 @@ impl FastFind {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    fn search(&mut self, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value().to_string();
-        // `Query::parse("")` produces an expression that matches nothing, so an
-        // empty box would clear the list anyway — just say so without the round
-        // trip. Everything shows every file here; we show a prompt, because
-        // arbitrary rows are not information.
-        if query.trim().is_empty() {
-            self.results = Rc::new(Vec::new());
-            self.selected = 0;
-            self.scroll_to = None;
-            self.took_ms = 0.0;
-            self.exhausted = false;
-            self.visible_end.set(0);
-            cx.notify();
-            return;
-        }
-        let Some(conn) = self.conn.as_mut() else {
-            return;
-        };
-        let req = Request {
-            query,
-            mode: self.mode,
-            limit: PAGE,
-            offset: 0,
-            filters: Vec::new(),
-            snippets: false,
-        };
-        match conn.send(&req) {
-            Ok(reply) if reply.ok => {
-                self.nodes = reply.nodes;
-                // Only the query slot: a startup problem is not answered by a
-                // query succeeding.
-                self.query_notice = None;
-                if let Some(resp) = reply.response {
-                    self.took_ms = resp.took_ms;
-                    self.matches = resp.candidates;
-                    self.unranked = resp.unranked;
-                    // A short first page means the whole answer fit, and no
-                    // amount of scrolling will find more.
-                    self.exhausted = resp.results.len() < PAGE;
-                    self.results = Rc::new(resp.results);
-                    self.selected = 0;
-                    self.scroll_to = Some(0);
-                    self.visible_end.set(0);
-                    if let Some(w) = resp.warnings.first() {
-                        self.query_notice = Some(w.clone());
+    fn clear_results(&mut self) {
+        self.results = Rc::new(Vec::new());
+        self.selected = 0;
+        self.scroll_to = None;
+        self.matches = 0;
+        self.unranked = false;
+        self.took_ms = 0.0;
+        self.exhausted = false;
+        self.visible_end.set(0);
+    }
+
+    fn await_connection(&mut self, rx: Pending, cx: &mut Context<Self>) {
+        self.connection_revision += 1;
+        let revision = self.connection_revision;
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                if revision != this.connection_revision {
+                    return;
+                }
+                this.pending = None;
+                match result {
+                    Ok(Ok(conn)) => this.attach(conn, cx),
+                    Ok(Err(e)) => {
+                        this.query_notice = Some(e);
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.query_notice =
+                            Some("Could not connect to the index. Try again.".into());
+                        cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.conn = None;
+        self.clear_results();
+        self.query_notice = None;
+        match connect_or_start(&self.db) {
+            Connect::Ready(conn) => self.attach(conn, cx),
+            Connect::Starting(rx) => {
+                self.pending = Some(rx.clone());
+                self.await_connection(rx, cx);
             }
-            Ok(reply) => {
-                self.query_notice = Some(reply.error.unwrap_or_else(|| "the query failed".into()));
-            }
-            Err(e) => {
-                // The daemon went away: say so once, keep the last results on
-                // screen rather than blanking the window.
-                self.conn = None;
-                self.query_notice = Some(format!("daemon lost: {e}"));
+            Connect::NoIndex => {
+                self.query_notice =
+                    Some("No index is available. Open Settings to build one.".into());
             }
         }
         cx.notify();
     }
 
-    /// Take the daemon that finished starting, and answer the query that is
-    /// already in the box.
-    ///
-    /// The query matters: a launch with `--query foo` sets the text before the
-    /// connection exists, and `set_value` suppresses the change event, so
-    /// nothing would search it. This is the search that was waiting.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.query_revision += 1;
+        self.clear_results();
+        self.query_notice = None;
+        if self.first_run.is_some()
+            || self.pending.is_some()
+            || self.searching
+            || self.settings.as_ref().is_some_and(|s| s.busy)
+        {
+            cx.notify();
+            return;
+        }
+        if self.conn.is_none() {
+            self.reconnect(cx);
+            return;
+        }
+        self.run_query(0, cx);
+    }
+
+    /// Content snippets read files, so queries run off the UI thread. One
+    /// connection has one request in flight. A changed query invalidates that
+    /// reply and runs the latest input as soon as the connection returns.
+    fn run_query(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let Some(mut conn) = self.conn.take() else {
+            return;
+        };
+        let req = Request {
+            query: self.input.read(cx).value().to_string(),
+            mode: self.mode,
+            limit: PAGE,
+            offset,
+            filters: Vec::new(),
+            snippets: self.mode == SearchMode::FullText,
+        };
+        let empty_query = req.query.trim().is_empty();
+        let revision = self.query_revision;
+        let connection_revision = self.connection_revision;
+        self.searching = true;
+        let task = cx.background_executor().spawn(async move {
+            let result = conn.send(&req);
+            (conn, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (conn, result) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.connection_revision != connection_revision {
+                    return;
+                }
+                this.searching = false;
+                this.conn = Some(conn);
+                if revision != this.query_revision {
+                    this.search(cx);
+                    return;
+                }
+                match result {
+                    Ok(reply) if reply.ok => {
+                        this.recovery_attempted = false;
+                        this.nodes = reply.nodes;
+                        this.query_notice = None;
+                        if let Some(resp) = reply.response {
+                            this.took_ms = resp.took_ms;
+                            this.matches = resp.candidates;
+                            this.unranked = resp.unranked;
+                            this.exhausted = resp.results.len() < PAGE;
+                            this.query_notice = resp.warnings.first().map(|warning| {
+                                if warning.starts_with("no content index") {
+                                    "File contents have not been indexed. Open Settings and choose Index file contents.".to_string()
+                                } else { warning.clone() }
+                            });
+                            if offset == 0 {
+                                this.results = Rc::new(if empty_query { Vec::new() } else { resp.results });
+                                this.selected = 0;
+                                this.scroll_to = Some(0);
+                                this.visible_end.set(0);
+                            } else {
+                                Rc::make_mut(&mut this.results).extend(resp.results);
+                            }
+                        }
+                    }
+                    Ok(reply) => {
+                        this.clear_results();
+                        this.query_notice = Some(
+                            reply
+                                .error
+                                .unwrap_or_else(|| "The search could not be completed.".into()),
+                        );
+                    }
+                    Err(_) => {
+                        this.conn = None;
+                        this.clear_results();
+                        if this.recovery_attempted {
+                            this.query_notice = Some(
+                                "The index service disconnected. Try connecting again.".into(),
+                            );
+                        } else {
+                            this.recovery_attempted = true;
+                            this.reconnect(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn attach(&mut self, conn: Conn, cx: &mut Context<Self>) {
         self.conn = Some(conn);
         self.pending = None;
@@ -839,72 +864,11 @@ impl FastFind {
         self.search(cx);
     }
 
-    /// Ask for the page after the rows we hold, if the user has got that far.
-    ///
-    /// `at` is the last row the user can reach right now: the bottom of the
-    /// viewport when scrolling, the selection when walking down with the arrow
-    /// keys. Both callers pass their own answer rather than this function
-    /// guessing, because on a scrolled-up list the selection can be off screen
-    /// and the viewport is the truth, while keyboard navigation moves the
-    /// selection *and* the viewport together.
-    ///
-    /// The offset is `results.len()`, which is only correct if every page is
-    /// disjoint from the last. It is: the daemon pages a ranking that does not
-    /// change unless the index is rebuilt underneath us, and if that happens a
-    /// row can be repeated — one duplicated row is a smaller lie than a set of
-    /// deduplication rules that cannot tell "same file" from "same path".
     fn maybe_page(&mut self, at: usize, cx: &mut Context<Self>) {
-        if !wants_more(self.results.len(), self.exhausted, at) {
+        if self.searching || !wants_more(self.results.len(), self.exhausted, at) {
             return;
         }
-        let query = self.input.read(cx).value().to_string();
-        if query.trim().is_empty() {
-            return;
-        }
-        let offset = self.results.len();
-        let mode = self.mode;
-        let Some(conn) = self.conn.as_mut() else {
-            return;
-        };
-        let req = Request {
-            query,
-            mode,
-            limit: PAGE,
-            offset,
-            filters: Vec::new(),
-            snippets: false,
-        };
-        let sent = conn.send(&req);
-        match sent {
-            Ok(reply) if reply.ok => {
-                let Some(resp) = reply.response else {
-                    return;
-                };
-                // Short page: this was the last one. Empty page also lands
-                // here, which is how a stale `exhausted` would have been
-                // caught — except there is no way to ask twice.
-                if resp.results.len() < PAGE {
-                    self.exhausted = true;
-                }
-                if resp.results.is_empty() {
-                    return;
-                }
-                self.nodes = reply.nodes;
-                self.took_ms = resp.took_ms;
-                // `make_mut` extends in place while the render closure's clone
-                // is gone (the usual case, since this runs between frames) and
-                // copies only when a frame is still holding the list.
-                Rc::make_mut(&mut self.results).extend(resp.results);
-            }
-            Ok(reply) => {
-                self.query_notice = Some(reply.error.unwrap_or_else(|| "the query failed".into()));
-            }
-            Err(e) => {
-                self.conn = None;
-                self.query_notice = Some(format!("daemon lost: {e}"));
-            }
-        }
-        cx.notify();
+        self.run_query(self.results.len(), cx);
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -926,7 +890,11 @@ impl FastFind {
     }
 
     fn open_selected(&mut self) {
-        if let Some(r) = self.results.get(self.selected) {
+        if let Some(r) = self
+            .results
+            .get(self.selected)
+            .filter(|r| !r.volume_missing)
+        {
             open_path(&r.path);
         }
     }
@@ -1031,15 +999,37 @@ impl Render for FastFind {
             )
             .into_any_element()
         });
-        let body = if let Some(panel) = first_run_panel {
-            panel
-        } else if count == 0 {
+        if self.settings.is_some() {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(0x111318))
+                .text_color(rgb(0xe6e8ec))
+                .child(self.render_settings(cx))
+                .into_any_element();
+        }
+        if let Some(panel) = first_run_panel {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(0x111318))
+                .text_color(rgb(0xe6e8ec))
+                .child(panel)
+                .into_any_element();
+        }
+        let body = if count == 0 {
             div()
                 .flex_1()
                 .p_4()
                 .text_sm()
                 .text_color(rgb(0x6b7280))
-                .child(empty_state(empty_query, starting, notice.as_deref()))
+                .child(if self.searching {
+                    "Searching…".to_string()
+                } else {
+                    empty_state(empty_query, starting, notice.as_deref())
+                })
                 .into_any_element()
         } else {
             list.into_any_element()
@@ -1072,10 +1062,77 @@ impl Render for FastFind {
                             .flex_1()
                             .ml_2()
                             .child(Input::new(&self.input).appearance(false).bordered(false)),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .ml_2()
+                            .child(
+                                control("mode-filename", "Names", false)
+                                    .when(mode == SearchMode::Filename, |d| d.bg(rgb(0x263b59)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mode = SearchMode::Filename;
+                                        this.search(cx);
+                                    })),
+                            )
+                            .child(
+                                control("mode-content", "Contents", false)
+                                    .when(mode == SearchMode::FullText, |d| d.bg(rgb(0x263b59)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mode = SearchMode::FullText;
+                                        this.search(cx);
+                                    })),
+                            ),
+                    )
+                    .child(control("open-settings", "Settings", false).ml_2().on_click(
+                        cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                    )),
             )
             .child(body);
 
+        if let Some(result) = self.results.get(self.selected) {
+            root = root.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(0x232733))
+                    .text_xs()
+                    .text_color(rgb(0xa8b4c8))
+                    .child(result.path.clone()),
+            );
+        }
+        if let Some(message) = notice.clone() {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(0x3a2226))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(0xfca5a5))
+                            .child(message),
+                    )
+                    .when(
+                        self.conn.is_none() && self.pending.is_none() && !self.searching,
+                        |d| {
+                            d.child(control("retry-connect", "Try again", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.recovery_attempted = false;
+                                    this.reconnect(cx);
+                                }),
+                            ))
+                        },
+                    ),
+            );
+        }
         // A startup problem is not a status line. It is true for the life of
         // the process, it is the answer to "why does the hotkey do nothing",
         // and it gets its own row so that neither the status bar's overflow nor
@@ -1131,9 +1188,6 @@ impl Render for FastFind {
                         .gap_3()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .children(
-                            notice.map(|n| div().text_color(rgb(0xd97757)).child(truncate(&n, 48))),
-                        )
                         .children(hotkey.map(|k| {
                             div()
                                 .text_color(rgb(0x5f6a7d))
@@ -1158,85 +1212,107 @@ impl Render for FastFind {
         .on_action(cx.listener(|_this, a: &CopyName, _window, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(a.text.to_string()));
         }))
+        .into_any_element()
     }
 }
 
 fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
     let content_hit = r.matched.contains(&MatchedField::Content);
-    // An unplugged disk leaves its rows in the index. They look exactly like
-    // every other row and none of them can be opened, so the row says so and
-    // the click does nothing — a click that silently fails is the behaviour
-    // this flag exists to stop.
     let offline = r.volume_missing;
     let path = SharedString::from(r.path.clone());
-    let menu_path = SharedString::from(r.path.clone());
+    let full_path = path.clone();
+    let menu_path = path.clone();
     let menu_name = SharedString::from(r.name.clone());
     div()
         .id(("row", index))
         .flex()
-        .flex_row()
-        .items_center()
-        // `w_full` is what makes `flex_1` mean anything here: the list lays
-        // each row out at its *content* size, so without a width the path
-        // column takes its natural width and pushes the size column off the
-        // right edge.
+        .flex_col()
+        .justify_center()
         .w_full()
-        .gap_3()
-        .h(px(ROW))
+        .h(px(if content_hit { 60.0 } else { ROW }))
         .px_4()
         .text_sm()
-        .when(selected, |d| d.bg(rgb(0x1f2937)))
-        .hover(|d| d.bg(rgb(0x181d26)))
-        .on_click(move |_, _window, _cx| {
+        .when(selected, |d| d.bg(rgb(0x1f2e43)))
+        .hover(|d| d.bg(rgb(0x1b2433)))
+        .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
+        .on_click(move |_, _, _| {
             if !offline {
-                open_path(&path)
+                open_path(&path);
             }
         })
-        .context_menu(move |menu, _window, _cx| {
-            row_menu(menu, menu_path.clone(), menu_name.clone())
-        })
-        .child(
-            // `min_w_0` is what makes the fixed width hold: a flex item's
-            // default `min-width: auto` is the min-content width of its text,
-            // so a long file name widens the column and shoves the path right.
-            div()
-                .w(px(200.0))
-                .min_w_0()
-                .flex_shrink_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(SharedString::from(r.name.clone())),
-        )
+        .context_menu(move |menu, _, _| row_menu(menu, menu_path.clone(), menu_name.clone()))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_color(rgb(0x8b93a7))
-                .child(SharedString::from(r.path.clone())),
+                .flex()
+                .items_center()
+                .w_full()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(240.0))
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(r.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(rgb(0xa1aec4))
+                        .child(parent_location(&r.path)),
+                )
+                .when(offline, |d| {
+                    d.child(div().text_xs().text_color(rgb(0xfbbf24)).child("offline"))
+                })
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_color(rgb(0x91a0b6))
+                        .child(match r.size {
+                            Some(size) if !r.is_dir => human_bytes(size),
+                            _ => String::new(),
+                        }),
+                ),
         )
         .when(content_hit, |d| {
-            d.child(div().text_xs().text_color(rgb(0x4ade80)).child("text"))
+            d.child(
+                div()
+                    .mt_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(0x9cbbad))
+                    .child(
+                        r.snippet
+                            .as_deref()
+                            .unwrap_or("Content match · preview unavailable")
+                            .replace(['\n', '\r'], " "),
+                    ),
+            )
         })
-        .when(offline, |d| {
-            // Same slot as the "text" chip, different colour: this one is a
-            // warning, and it has to survive the row being selected or hovered.
-            d.child(div().text_xs().text_color(rgb(0xf59e0b)).child("offline"))
-        })
-        .child(
-            div()
-                .w(px(72.0))
-                .flex_shrink_0()
-                .text_right()
-                .text_color(rgb(0x6b7280))
-                .child(match r.size {
-                    Some(v) if !r.is_dir => human_bytes(v),
-                    _ => String::new(),
-                }),
-        )
+}
+
+fn parent_location(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let Some((parent, _)) = normalized.rsplit_once('/') else {
+        return String::new();
+    };
+    let components: Vec<_> = parent.split('/').filter(|part| !part.is_empty()).collect();
+    if components.len() > 3 {
+        format!("…/{}", components[components.len() - 3..].join("/"))
+    } else {
+        parent.to_string()
+    }
 }
 
 /// The left half of the status bar.
@@ -1283,10 +1359,10 @@ fn mode_label(mode: SearchMode) -> &'static str {
 /// ever read. The warning from the engine names the missing thing, so it is the
 /// honest answer.
 fn empty_state(empty_query: bool, starting: bool, notice: Option<&str>) -> String {
-    if empty_query {
-        "Type to search.".to_string()
-    } else if starting {
+    if starting {
         "Starting the index — this takes a few seconds on a full disk.".to_string()
+    } else if empty_query {
+        "Type to search.".to_string()
     } else if let Some(n) = notice {
         n.to_string()
     } else {
@@ -1462,30 +1538,78 @@ enum Connect {
 /// because the work is: 3.1M nodes resume in ~20 s, and a cold page cache on a
 /// spinning disk would be slower than that.
 fn start_daemon(db: &Path) -> Result<Conn, String> {
-    let bin = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(exe_name())))
-        .filter(|b| b.exists())
-        .ok_or_else(|| "cannot find the `fastfind` binary next to this app".to_string())?;
-
-    Command::new(&bin)
+    let bin = cli_binary()?;
+    std::fs::create_dir_all(db).map_err(|e| format!("Cannot open the index folder: {e}"))?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(db.join("service.log"))
+        .map_err(|e| format!("Cannot write the index service log: {e}"))?;
+    let mut child = Command::new(&bin)
         .arg("serve")
         .arg("--db")
         .arg(db)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(log))
         .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
+        .map_err(|e| format!("Cannot start the index service: {e}"))?;
 
     // 90 s. The daemon's own first act is to reconcile the disk, and the index
     // it is reconciling is now every disk rather than one folder.
     for _ in 0..900 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Ok(c) = Conn::open(db) {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(c);
         }
+        if child
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some_and(|status| !status.success())
+        {
+            return Err(
+                "The index service could not start. Try again or rebuild the index in Settings."
+                    .into(),
+            );
+        }
     }
-    Err("the index did not finish loading in 90 s".to_string())
+    Err("The index could not be opened. Try again or rebuild it in Settings.".to_string())
+}
+
+fn cli_binary() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(exe_name())))
+        .filter(|bin| bin.exists())
+        .ok_or_else(|| "The indexing component is missing. Reinstall FastFind.".to_string())
+}
+
+fn control(
+    id: impl Into<gpui_kit::ElementId>,
+    label: &str,
+    disabled: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x394357))
+        .text_sm()
+        .text_color(if disabled {
+            rgb(0x647086)
+        } else {
+            rgb(0xdbe3f0)
+        })
+        .when(!disabled, |d| {
+            d.cursor_pointer().hover(|d| d.bg(rgb(0x263247)))
+        })
+        .child(label.to_string())
 }
 
 fn exe_name() -> &'static str {
@@ -1741,6 +1865,12 @@ mod scroll_pages {
             startup: None,
             query_notice: None,
             hotkey: None,
+            hotkey_handle: None,
+            settings: None,
+            searching: false,
+            query_revision: 0,
+            connection_revision: 0,
+            recovery_attempted: false,
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         }
@@ -1842,6 +1972,12 @@ mod first_run_flow {
             startup: None,
             query_notice: None,
             hotkey: None,
+            hotkey_handle: None,
+            settings: None,
+            searching: false,
+            query_revision: 0,
+            connection_revision: 0,
+            recovery_attempted: false,
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         }
@@ -1865,6 +2001,121 @@ mod first_run_flow {
             Connect::Starting(_) => panic!("it tried to start a daemon over no index"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_late_connection_runs_the_latest_query_and_clears_stale_results(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        cx.update(gpui_kit::init);
+        let db = std::env::temp_dir().join(format!("ff-ui-late-connect-{}", std::process::id()));
+        std::fs::create_dir_all(&db).unwrap();
+        let mut builder = fastfind_core::IndexBuilder::new(4, 1, b'/');
+        builder.upsert(1, 1, "/", 0, 0, 0, fastfind_core::model::ATTR_DIRECTORY);
+        builder.upsert(2, 1, "old.txt", 1, 0, 0, 0);
+        builder.upsert(3, 1, "latest.txt", 1, 0, 0, 0);
+        let live = Arc::new(fastfind_core::LiveIndex::new(builder.finish()));
+        let server_db = db.clone();
+        let server = std::thread::spawn(move || {
+            fastfind_app::ipc::serve(
+                live,
+                None,
+                &server_db,
+                fastfind_app::ipc::ServeOptions {
+                    idle_exit: Some(Duration::from_secs(10)),
+                    on_exit: None,
+                },
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fastfind_app::ipc::probe(&fastfind_app::ipc::endpoint(&db)).is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (view, vx) = cx.add_window_view(with_panel);
+        let (tx, rx) = async_channel::bounded(1);
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.db = db.clone();
+                view.first_run = None;
+                view.pending = Some(rx.clone());
+                view.input
+                    .update(cx, |input, cx| input.set_value("old", window, cx));
+                view.await_connection(rx, cx);
+            })
+        });
+        tx.send_blocking(Ok(Conn::open(&db).unwrap())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vx.run_until_parked();
+            if vx.update(|_, cx| view.read(cx).results.len() == 1) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the late connection was never attached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_value("latest", window, cx));
+                view.search(cx);
+                assert!(view.results.is_empty(), "old rows survived a new query");
+                view.input
+                    .update(cx, |input, cx| input.set_value("old", window, cx));
+                view.search(cx);
+                view.input
+                    .update(cx, |input, cx| input.set_value("latest", window, cx));
+                view.search(cx);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vx.run_until_parked();
+            if vx.update(|_, cx| {
+                view.read(cx)
+                    .results
+                    .first()
+                    .is_some_and(|r| r.name == "latest.txt")
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "an obsolete reply replaced the latest query"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                view.search(cx);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vx.run_until_parked();
+            if vx.update(|_, cx| !view.read(cx).searching) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            vx.update(|_, cx| view.read(cx).results.is_empty()),
+            "an empty search displayed arbitrary files"
+        );
+        assert_eq!(vx.update(|_, cx| view.read(cx).nodes), 3);
+        fastfind_app::ipc::shutdown(&db).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(db).unwrap();
     }
 
     /// Drawing the panel must not panic.

@@ -17,6 +17,10 @@
 //! from a foreground task; no polling, and no UI-thread work while hidden.
 
 use std::str::FromStr;
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
 
 use async_channel::Receiver;
 use global_hotkey::hotkey::HotKey;
@@ -36,7 +40,9 @@ pub fn default_spec() -> &'static str {
 
 pub struct Hotkey {
     /// Held only for its lifetime: dropping the manager unregisters the key.
-    _manager: GlobalHotKeyManager,
+    manager: GlobalHotKeyManager,
+    key: HotKey,
+    active_id: Arc<AtomicU32>,
     spec: String,
     pressed: Receiver<()>,
 }
@@ -56,7 +62,8 @@ impl Hotkey {
             .map_err(|e| format!("cannot register {spec}: {e}"))?;
 
         let (tx, rx) = async_channel::unbounded();
-        let id = hotkey.id();
+        let active_id = Arc::new(AtomicU32::new(hotkey.id()));
+        let listener_id = Arc::clone(&active_id);
         std::thread::Builder::new()
             .name("hotkey".into())
             .spawn(move || {
@@ -64,7 +71,9 @@ impl Hotkey {
                 while let Ok(event) = events.recv() {
                     // Pressed only: Released arrives for the same keystroke and
                     // would toggle straight back.
-                    if event.id == id && event.state == HotKeyState::Pressed {
+                    if event.id == listener_id.load(Ordering::Relaxed)
+                        && event.state == HotKeyState::Pressed
+                    {
                         if tx.try_send(()).is_err() {
                             break;
                         }
@@ -74,7 +83,9 @@ impl Hotkey {
             .map_err(|e| format!("hotkey thread: {e}"))?;
 
         Ok(Self {
-            _manager: manager,
+            manager,
+            key: hotkey,
+            active_id,
             spec: hotkey.to_string(),
             pressed: rx,
         })
@@ -115,9 +126,30 @@ impl Hotkey {
         out
     }
 
-    /// Wait for the next press. Resolves only when the app is quitting.
-    pub async fn next_press(&self) {
-        let _ = self.pressed.recv().await;
+    pub fn spec(&self) -> &str {
+        &self.spec
+    }
+
+    pub fn presses(&self) -> Receiver<()> {
+        self.pressed.clone()
+    }
+
+    pub fn set_spec(&mut self, spec: &str) -> Result<(), String> {
+        let key = HotKey::from_str(spec).map_err(|e| format!("Invalid shortcut: {e}"))?;
+        if key == self.key {
+            return Ok(());
+        }
+        self.manager
+            .register(key)
+            .map_err(|e| format!("Shortcut unavailable: {e}"))?;
+        if let Err(e) = self.manager.unregister(self.key) {
+            let _ = self.manager.unregister(key);
+            return Err(format!("Could not change shortcut: {e}"));
+        }
+        self.active_id.store(key.id(), Ordering::Relaxed);
+        self.key = key;
+        self.spec = key.to_string();
+        Ok(())
     }
 }
 

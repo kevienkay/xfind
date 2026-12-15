@@ -1910,6 +1910,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "fastfind-app",
+ "fastfind-content",
  "fastfind-core",
  "global-hotkey",
  "gpui-kit",

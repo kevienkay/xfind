@@ -1964,6 +1964,16 @@ struct FollowerState {
     gave_up: bool,
 }
 
+impl Drop for FollowerState {
+    fn drop(&mut self) {
+        // Let an already-started content pass release its writer lock before
+        // a settings rebuild or service restart can launch another pass.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.wait();
+        }
+    }
+}
+
 impl ContentFollower {
     ///
     /// `initial` is the catch-up's work list: files that changed while the

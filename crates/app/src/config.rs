@@ -1,16 +1,7 @@
 //! One settings file, next to the index.
 //!
-//! # Why a file and not a window
-//!
-//! There is one setting worth changing (the summoning key) and a launcher that
-//! opens a settings window to change it has already failed at being a launcher.
-//! A file is also the only form that survives being installed as a login item:
-//! the entry runs `fastfind-ui --hidden` with no arguments, so anything that
-//! must differ per user has to come from disk.
-//!
-//! It is four settings now, and the argument still holds: `config` writes them
-//! from the command line, the file keeps the comments, and the window has no
-//! settings screen to get wrong.
+//! Shared by the desktop settings page and the CLI. Keeping the same file also
+//! makes preferences available when the window starts at login.
 //!
 //! # Why not a TOML crate
 //!

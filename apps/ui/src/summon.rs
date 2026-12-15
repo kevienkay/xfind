@@ -22,7 +22,7 @@
 //! so the string is never seen.
 
 /// The window's title, used as its identity in AppKit. Set once in `main`.
-pub const TITLE: &str = "fastFind";
+pub const TITLE: &str = "FastFind";
 
 /// Whether the window is currently off screen.
 pub fn is_hidden() -> bool {

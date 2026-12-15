@@ -83,8 +83,8 @@ impl Scope {
 
     pub fn detail(self) -> &'static str {
         match self {
-            Scope::Home => "Your home folder. Fastest, and needs no permission.",
-            Scope::WholeDisk => "Every disk. Needs Full Disk Access to see everything.",
+            Scope::Home => "Documents and folders in your home directory.",
+            Scope::WholeDisk => "Your startup disk. Protected folders need permission.",
         }
     }
 }
@@ -519,6 +519,7 @@ pub fn render(
                 .flex_col()
                 .gap_1()
                 .flex_1()
+                .min_w_0()
                 .p_3()
                 .rounded_md()
                 .border_1()
@@ -599,12 +600,9 @@ pub fn render(
                 .text_color(rgb(0xe6e8ec))
                 .child(panel.phase.heading()),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(0x8b93a7))
-                .child("Pick how much of this Mac to index. It runs once, in the background, and stays current from then on."),
-        )
+        .child(div().text_sm().text_color(rgb(0x8b93a7)).child(
+            "Choose where to search. FastFind builds the index once, then follows file changes.",
+        ))
         .child(scopes)
         .child(
             div()
@@ -667,7 +665,7 @@ pub fn render(
                     div()
                         .text_xs()
                         .text_color(rgb(0x8b93a7))
-                        .child("Reads the text of documents, notes and code, so search can look inside them. The slow half."),
+                        .child("Search the text in documents, notes and code. This adds a second indexing pass."),
                 ),
         );
     if !panel.running {
@@ -738,7 +736,13 @@ pub fn render(
             ),
     );
 
-    div().flex_1().p_6().child(body)
+    div()
+        .id("first-run-panel")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_6()
+        .child(body)
 }
 
 #[cfg(test)]

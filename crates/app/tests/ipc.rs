@@ -220,3 +220,43 @@ fn the_endpoint_fits_in_a_unix_socket_path() {
     // ...and it must be stable across calls, or the client would look elsewhere.
     assert_eq!(ep, ipc::endpoint(&deep));
 }
+
+#[test]
+fn shutdown_stops_only_the_requested_database_and_closes_old_connections() {
+    let db = tmpdir("shutdown");
+    let other = tmpdir("shutdown-other");
+    let first = start(&db, Some(Duration::from_secs(5)));
+    let second = start(&other, Some(Duration::from_secs(5)));
+    ready(&db);
+    ready(&other);
+    let mut existing = Conn::open(&db).unwrap();
+    ipc::shutdown(&db).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !first.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(first.is_finished(), "shutdown left the server running");
+    first.join().unwrap();
+    assert!(existing.send(&Request::new("bridge")).is_err());
+    assert!(ipc::query(&other, &Request::new("notes")).unwrap().ok);
+    ipc::shutdown(&other).unwrap();
+    second.join().unwrap();
+    ipc::shutdown(&db).unwrap();
+}
+
+#[test]
+fn an_unlinked_socket_still_shuts_down_and_releases_the_server() {
+    let db = tmpdir("unlinked-shutdown");
+    let server = start(&db, Some(Duration::from_millis(500)));
+    ready(&db);
+    std::fs::remove_file(ipc::endpoint(&db)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !server.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        server.is_finished(),
+        "the idle watchdog could not wake the unlinked listener"
+    );
+    server.join().unwrap();
+}
