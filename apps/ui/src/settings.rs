@@ -14,6 +14,7 @@ use fastfind_app::config::{self, Config};
 use fastfind_app::lock::VolumeLock;
 use fastfind_app::paths::{content_dir, indexed_volumes, native_dir, volume_dir};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::div;
 use gpui_kit::prelude::*;
 use gpui_kit::{AppContext, Context, Entity, Window};
@@ -21,6 +22,26 @@ use gpui_kit::{AppContext, Context, Entity, Window};
 pub struct Root {
     pub path: PathBuf,
     pub content: String,
+}
+
+/// One row of the language menu. `None` is "follow the system"; `Some(index)`
+/// is `Language::ALL[index]`. The index rather than the enum so the action
+/// stays plain data for the menu dispatcher.
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+pub struct SetLanguage {
+    pub language: Option<usize>,
+}
+
+impl SetLanguage {
+    /// The language this row stands for, or `None` if the index is not one
+    /// this build knows.
+    pub fn pick(&self) -> Option<Option<i18n::Language>> {
+        match self.language {
+            None => Some(None),
+            Some(index) => i18n::Language::ALL.get(index).copied().map(Some),
+        }
+    }
 }
 
 pub struct Settings {
@@ -282,6 +303,24 @@ mod tests {
         assert_eq!(cfg.save_interval, Some(600));
         std::fs::remove_dir_all(db).unwrap();
     }
+
+    #[test]
+    fn a_language_row_names_its_language_and_an_unknown_index_is_ignored() {
+        assert_eq!(SetLanguage { language: None }.pick(), Some(None));
+        assert_eq!(
+            SetLanguage { language: Some(2) }.pick(),
+            Some(Some(i18n::Language::ALL[2]))
+        );
+        // A menu built by an older build with fewer languages must not pick a
+        // random one.
+        assert_eq!(
+            SetLanguage {
+                language: Some(999)
+            }
+            .pick(),
+            None
+        );
+    }
 }
 
 impl FastFind {
@@ -352,6 +391,19 @@ impl FastFind {
             .detach();
         }
         cx.notify();
+    }
+
+    /// A pick from the language menu. An index this build does not have is
+    /// ignored rather than guessed at.
+    pub(super) fn set_language(
+        &mut self,
+        action: &SetLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(value) = action.pick() {
+            self.change_language(value, window, cx);
+        }
     }
 
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -864,6 +916,13 @@ impl FastFind {
             )
             .child({
                 let selected_language = settings.language;
+                // One menu instead of a row of eleven buttons: the choice is
+                // the same and the page stays a list, not a wall of language
+                // names that has to be scrolled past on every visit.
+                let current = selected_language
+                    .map(i18n::Language::native_name)
+                    .unwrap_or_else(|| t(Key::LanguageSystem));
+                let current = format!("{current} ▾");
                 div()
                     .flex()
                     .flex_col()
@@ -875,35 +934,26 @@ impl FastFind {
                             .child(t(Key::Language)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                control("language-system", t(Key::LanguageSystem), busy, palette)
-                                    .when(selected_language.is_none(), |d| {
-                                        d.bg(palette.selected).text_color(palette.accent)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.change_language(None, window, cx)
-                                    })),
-                            )
-                            .children(i18n::Language::ALL.into_iter().map(|language| {
-                                control(
-                                    ("language", language as usize),
-                                    language.native_name(),
-                                    busy,
-                                    palette,
-                                )
-                                .when(selected_language == Some(language), |d| {
-                                    d.bg(palette.selected).text_color(palette.accent)
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.change_language(Some(language), window, cx)
-                                    },
-                                ))
-                            })),
+                        control("language-select", &current, busy, palette).dropdown_menu(
+                            move |mut menu, _, _| {
+                                menu = menu.menu_with_check(
+                                    t(Key::LanguageSystem),
+                                    selected_language.is_none(),
+                                    Box::new(SetLanguage { language: None }),
+                                );
+                                for (index, language) in i18n::Language::ALL.into_iter().enumerate()
+                                {
+                                    menu = menu.menu_with_check(
+                                        language.native_name(),
+                                        selected_language == Some(language),
+                                        Box::new(SetLanguage {
+                                            language: Some(index),
+                                        }),
+                                    );
+                                }
+                                menu
+                            },
+                        ),
                     )
                     .child(
                         div()

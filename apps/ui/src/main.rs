@@ -1227,6 +1227,9 @@ impl Render for FastFind {
                 }
             }))
             .on_action(cx.listener(|this, a: &filters::SetFilter, _, cx| this.set_filter(a, cx)))
+            .on_action(cx.listener(|this, a: &settings::SetLanguage, window, cx| {
+                this.set_language(a, window, cx)
+            }))
     }
 }
 
@@ -3375,6 +3378,61 @@ mod product_compatibility {
                 .is_focused(window)));
     }
 
+    /// A focused control asks to be scrolled into view once per focus change,
+    /// not on every prepaint. Asking every frame makes the settings page fight
+    /// the wheel: the focused button is off screen after the first notch and
+    /// the next frame drags the page back to it.
+    #[gpui_kit::test]
+    fn scrolling_the_settings_page_is_not_dragged_back_to_the_focused_control(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        let db = std::env::temp_dir().join(format!("ff-ui-settings-scroll-{}", std::process::id()));
+        std::fs::create_dir_all(&db).unwrap();
+        vx.simulate_resize(size(px(560.), px(320.)));
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.db = db.clone();
+                view.open_settings(window, cx);
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        let page = vx.update(|_, cx| view.read(cx).settings.as_ref().unwrap().scroll.clone());
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("Back to search").focused()),
+            Some(true),
+            "the settings page did not open with focus on the back button"
+        );
+        let notch = |vx: &mut gpui_kit::VisualTestContext, delta: f32| {
+            vx.simulate_event(ScrollEvent {
+                position: point(px(200.), px(200.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            });
+            vx.update(|window, cx| window.render_frame(cx));
+        };
+        notch(vx, -200.);
+        assert!(
+            page.offset().y <= px(-100.),
+            "the focused back button dragged the page back: offset {:?}",
+            page.offset().y
+        );
+        // A second notch while the focused button is already off screen keeps
+        // the page where the wheel put it.
+        notch(vx, -120.);
+        assert!(
+            page.offset().y <= px(-220.),
+            "the second notch was undone: offset {:?}",
+            page.offset().y
+        );
+        std::fs::remove_dir_all(db).unwrap();
+    }
+
     #[gpui_kit::test]
     fn logical_layout_survives_scale_changes_and_long_multilingual_paths(
         cx: &mut gpui_kit::TestAppContext,
@@ -3540,6 +3598,51 @@ mod keyboard_panels {
         vx.simulate_keystrokes("down down enter");
         vx.run_until_parked();
         assert_eq!(vx.update(|_, cx| view.read(cx).filters.values[0]), 1);
+    }
+    /// The language is one menu, and picking from it goes through the same
+    /// action path the keyboard uses for the filter menus.
+    #[gpui_kit::test]
+    fn keyboard_opens_language_menu_and_applies_the_pick(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        let db = std::env::temp_dir().join(format!("ff-ui-language-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&db).unwrap();
+        vx.simulate_resize(size(px(560.), px(320.)));
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.db = db.clone();
+                view.open_settings(window, cx);
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        // Back to search → System → Light → Dark → the language menu.
+        vx.simulate_keystrokes("tab tab tab tab");
+        vx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("System language ▾").focused()),
+            Some(true)
+        );
+        release_key(vx, "space");
+        vx.update(|window, cx| window.render_frame(cx));
+        assert!(
+            vx.update(|window, _| window.try_find_by_label("日本語").is_some()),
+            "the language menu did not list the languages"
+        );
+        // First row is "System language", second is English.
+        vx.simulate_keystrokes("down down enter");
+        vx.run_until_parked();
+        assert_eq!(
+            vx.update(|_, cx| view.read(cx).settings.as_ref().unwrap().language),
+            Some(i18n::Language::En)
+        );
+        assert_eq!(
+            fastfind_app::config::Config::load(&db).language.as_deref(),
+            Some("en")
+        );
+        std::fs::remove_dir_all(db).unwrap();
     }
     #[gpui_kit::test]
     fn tab_reveals_save_preferences_in_a_small_scrolling_window(cx: &mut gpui_kit::TestAppContext) {

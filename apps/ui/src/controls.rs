@@ -63,6 +63,28 @@ impl Selectable for Control {
     }
 }
 impl DropdownMenu for Control {}
+/// Remembers whether a control has already asked to be scrolled into view for
+/// its current focus.
+///
+/// Asking on every prepaint turns a scrollable panel into a tug of war: the
+/// user scrolls the focused button off screen and the next frame drags it back
+/// into view, which reads as stuttering. The request belongs to the moment
+/// focus arrives, not to every frame that happens while it stays put.
+fn reveal_once(
+    window: &mut Window,
+    focus: &FocusHandle,
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    revealed: &std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    if focus.is_focused(window) {
+        if !revealed.replace(true) {
+            window.request_autoscroll(bounds.dilate(gpui_kit::px(4.)));
+        }
+    } else {
+        revealed.set(false);
+    }
+}
+
 impl RenderOnce for Control {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = self.focus.unwrap_or_else(|| {
@@ -73,12 +95,16 @@ impl RenderOnce for Control {
                 .read(cx)
                 .clone()
         });
+        let revealed = window
+            .use_keyed_state(format!("control-revealed:{:?}", self.id), cx, |_, _| {
+                std::rc::Rc::new(std::cell::Cell::new(false))
+            })
+            .read(cx)
+            .clone();
         self.button
             .track_focus(&focus)
             .on_prepaint(move |bounds, window, _| {
-                if focus.is_focused(window) {
-                    window.request_autoscroll(bounds.dilate(gpui_kit::px(4.)));
-                }
+                reveal_once(window, &focus, bounds, &revealed);
             })
     }
 }
@@ -122,6 +148,12 @@ impl RenderOnce for CheckControl {
             })
             .read(cx)
             .clone();
+        let revealed = window
+            .use_keyed_state(format!("checkbox-revealed:{}", self.id), cx, |_, _| {
+                std::rc::Rc::new(std::cell::Cell::new(false))
+            })
+            .read(cx)
+            .clone();
         let p = self.palette;
         gpui_kit::base::Checkbox::new(self.id)
             .checked(self.checked)
@@ -162,9 +194,7 @@ impl RenderOnce for CheckControl {
             )
             .on_change(move |_, _, window, cx| (self.on_toggle)(window, cx))
             .on_prepaint(move |bounds, window, _| {
-                if focus.is_focused(window) {
-                    window.request_autoscroll(bounds.dilate(gpui_kit::px(4.)));
-                }
+                reveal_once(window, &focus, bounds, &revealed);
             })
     }
 }

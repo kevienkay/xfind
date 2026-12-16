@@ -1269,8 +1269,9 @@ daemon 物理占用 381.9 MB + UI 32.9 MB = **414.8 MB**；`a --no-daemon` 13.4 
 - 全局语言用 `AtomicU8`，后台线程构建的索引进度消息也走同一个当前语言；默认 `Language::En`，只在 `main` 启动时按
   `config.language`（缺省 / `system` 用 `sys-locale` 读系统语言）设置。`sys-locale` 本来就在 gpui-kit 的依赖树里，只加了直接引用。
 - 配置层 `crates/app/src/config.rs` 增加 `language` 键，`LANGUAGES` 做合法性校验（拼错进 `unknown` 而不是静默忽略），CLI `config` 读取时打印。
-- 设置页新增 **Language** 区：一个「跟随系统」+ 10 个语言按钮（用各语言自己的名字），点击立即切换、保存、刷新托盘菜单标题，
-  并在后台重读各目录的正文状态摘要，避免页面混着两种语言。
+- 设置页新增 **Language** 区：一个下拉菜单（`SetLanguage` 动作，和筛选菜单同一条派发路径），列出「跟随系统」+ 10 种语言
+  （用各语言自己的名字，当前项打勾）。早期版本把 11 个按钮排成一片，占掉半屏，改成下拉框后设置页恢复成一条竖列表。
+  选中即切换、保存、刷新托盘菜单标题，并在后台重读各目录的正文状态摘要，避免页面混着两种语言。
 
 ### 覆盖与边界
 
@@ -1278,3 +1279,14 @@ daemon 物理占用 381.9 MB + UI 32.9 MB = **414.8 MB**；`a --no-daemon` 13.4 
 - 不覆盖：CLI 输出与 `--help`（命令行约定英文）、守护进程/引擎返回的原始警告（只把 `no content index` 映射成界面文案）。
 - 阿拉伯语：已翻译，但 GPUI 没有 text-direction 属性，行布局仍是 LTR；`Language::is_rtl()` 留给后续布局改动。
 - 测试：CLI/库 343 → 345（config 两条），UI 51 → 56（i18n 五条：非空、占位符一致、语言码/地区标签映射、占位符重排、系统语言解析）。
+
+### 滚动：焦点自动滚动只在获得焦点时请求一次
+
+- 设置页上下滚动发涩的原因不在滚动本身，而在 `controls.rs`：每个按钮在 `on_prepaint` 里只要自己还有焦点就
+  每帧 `request_autoscroll`，滚动容器每帧把它「请」回视口 —— 用户把获得焦点的按钮滚出屏幕，下一帧页面又弹回去。
+  实测滚 200px 会被拉回到只剩 15.5px。
+- 改成每个控件记住「这次焦点是否已经滚动过」（`reveal_once`），焦点离开才复位；Tab 导航把焦点移到视口外时
+  仍然会滚一次，但滚轮不再被抢。首次启动面板同样受益。
+- 测试：UI 56 → 59。`scrolling_the_settings_page_is_not_dragged_back_to_the_focused_control`（还原修复即失败：
+  `offset -15.5px`）、`keyboard_opens_language_menu_and_applies_the_pick`（Tab 到下拉框 → Space → 选 English →
+  配置写入 `language = en`）、`a_language_row_names_its_language_and_an_unknown_index_is_ignored`。

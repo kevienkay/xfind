@@ -66,7 +66,7 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 
 **Settings → Appearance** 可选择跟随系统、浅色或深色，立即生效并自动保存。结果列表单击选中，双击或 Enter 打开；连续输入时暂留的旧结果会淡化且不可打开。也可使用 `fastfind config theme system`（或 `light` / `dark`），下次打开窗口时生效。
 
-**Settings → Language** 可在 10 种界面语言间切换：简体中文、繁體中文、English、日本語、한국어、Deutsch、Français、Español、Português、العربية。首次启动（或选择「跟随系统」）时按系统语言自动选择，没有对应语言时回落到英文。切换立即生效并写入 `~/.fastfind/config`，也可用 `fastfind config language zh`（`system` 表示跟随系统）。界面文案覆盖搜索页、首次启动面板、设置页、筛选栏、托盘菜单和快捷键错误；CLI 输出与守护进程返回的原始警告仍为英文。阿拉伯语已翻译，但 GPUI 目前没有文本方向属性，其布局仍按从左到右排布。
+**Settings → Language** 是一个下拉菜单，可在 10 种界面语言间切换：简体中文、繁體中文、English、日本語、한국어、Deutsch、Français、Español、Português、العربية。首次启动（或选择「跟随系统」）时按系统语言自动选择，没有对应语言时回落到英文。切换立即生效并写入 `~/.fastfind/config`，也可用 `fastfind config language zh`（`system` 表示跟随系统）。界面文案覆盖搜索页、首次启动面板、设置页、筛选栏、托盘菜单和快捷键错误；CLI 输出与守护进程返回的原始警告仍为英文。阿拉伯语已翻译，但 GPUI 目前没有文本方向属性，其布局仍按从左到右排布。
 
 搜索栏下方可组合类型、大小、修改时间与目录筛选。Tab / Shift+Tab 遍历控件，Ctrl+Tab 切换搜索模式；选中结果后可定位所在目录或复制路径。索引任务显示真实进度，支持停止和失败重试。
 
@@ -183,7 +183,7 @@ cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 56 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 59 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 
