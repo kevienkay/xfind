@@ -44,8 +44,7 @@ use fastfind_app::{SearchMode, SearchResult};
 
 use hotkey::Hotkey;
 
-const ROW: f32 = 58.0;
-const CONTENT_ROW: f32 = 80.0;
+const ROW: f32 = 32.0;
 
 /// How many rows one request returns.
 ///
@@ -1009,12 +1008,7 @@ impl FastFind {
 
     fn page_step(&self) -> isize {
         let list = self.list.0.borrow();
-        let height = if self.mode == SearchMode::FullText {
-            CONTENT_ROW
-        } else {
-            ROW
-        };
-        (list.base_handle.bounds().size.height / px(height))
+        (list.base_handle.bounds().size.height / px(ROW))
             .floor()
             .max(1.0) as isize
     }
@@ -1268,8 +1262,6 @@ impl FastFind {
         let current = self.results_current();
         let query = self.input.read(cx).value().to_string();
         let revision = self.query_revision;
-        // UniformList requires equal height, including rows without a snippet.
-        let content_rows = self.mode == SearchMode::FullText;
         let nodes = self.nodes;
         let took = self.took_ms;
         let mode = self.mode;
@@ -1300,7 +1292,6 @@ impl FastFind {
                         i,
                         &results[i],
                         i == selected && current,
-                        content_rows,
                         current,
                         revision,
                         palette,
@@ -1566,40 +1557,59 @@ impl FastFind {
                     .text_xs()
                     .text_color(palette.muted)
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(result.path.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(result.path.clone()),
+                            )
+                            .child(
+                                control("reveal-selected", "Show in folder", false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(result) = this.actionable_result(cx) {
+                                            reveal_path(&result.path);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                control("copy-selected", "Copy path", false, palette).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(result) = this.actionable_result(cx) {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                result.path.clone(),
+                                            ));
+                                        }
+                                    }),
+                                ),
+                            ),
                     )
-                    .child(
-                        control("reveal-selected", "Show in folder", false, palette).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(result) = this.actionable_result(cx) {
-                                    reveal_path(&result.path);
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        control("copy-selected", "Copy path", false, palette).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(result) = this.actionable_result(cx) {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        result.path.clone(),
-                                    ));
-                                }
-                            }),
-                        ),
-                    ),
+                    .when(mode == SearchMode::FullText, |detail| {
+                        detail.child(
+                            div()
+                                .text_color(palette.snippet)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(
+                                    result
+                                        .snippet
+                                        .as_deref()
+                                        .unwrap_or("Content match · preview unavailable")
+                                        .replace(['\n', '\r'], " "),
+                                ),
+                        )
+                    }),
             );
         }
         if let Some(message) = notice.clone().filter(|_| count > 0 || self.conn.is_none()) {
@@ -1768,12 +1778,11 @@ impl FastFind {
     }
 }
 
-/// All rows in one list use the same height, even when a content snippet is absent.
+/// One compact line in either mode; content excerpts live in the selection detail.
 fn row(
     index: usize,
     r: &SearchResult,
     selected: bool,
-    content_rows: bool,
     current: bool,
     revision: u64,
     palette: Palette,
@@ -1790,9 +1799,10 @@ fn row(
         .aria_selected(selected)
         .flex()
         .items_center()
-        .gap_3()
+        .gap_2()
         .w_full()
-        .h(px(if content_rows { CONTENT_ROW } else { ROW }))
+        .h(px(ROW))
+        .overflow_hidden()
         .px_4()
         .border_l_2()
         .border_color(if selected {
@@ -1831,7 +1841,8 @@ fn row(
             } else {
                 IconName::FileText
             })
-            .size_5()
+            .size_4()
+            .flex_shrink_0()
             .text_color(if r.is_dir {
                 palette.accent
             } else {
@@ -1843,10 +1854,12 @@ fn row(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_1()
+                .items_center()
+                .gap_4()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .overflow_hidden()
@@ -1871,36 +1884,23 @@ fn row(
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .text_color(palette.muted)
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .child(parent_location(&r.path)),
-                )
-                .when(content_rows, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.snippet)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(
-                                r.snippet
-                                    .as_deref()
-                                    .unwrap_or("Content match · preview unavailable")
-                                    .replace(['\n', '\r'], " "),
-                            ),
-                    )
-                }),
+                ),
         )
         .child(
             div()
                 .flex_shrink_0()
+                .w(px(104.))
                 .flex()
-                .flex_col()
-                .items_end()
+                .items_center()
+                .justify_end()
                 .gap_1()
                 .text_xs()
                 .text_color(if selected {
@@ -2300,7 +2300,6 @@ mod menu {
                 .child(row(
                     0,
                     &fixture(),
-                    false,
                     false,
                     true,
                     0,
@@ -3229,13 +3228,17 @@ mod experience {
     }
 
     #[gpui_kit::test]
-    fn content_rows_keep_equal_height_when_one_has_no_snippet(cx: &mut gpui_kit::TestAppContext) {
+    fn rows_stay_compact_in_both_modes_with_or_without_snippets(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
-        for content_hit in [true, false] {
+        for (mode, content_hit) in [
+            (SearchMode::Filename, false),
+            (SearchMode::FullText, true),
+            (SearchMode::FullText, false),
+        ] {
             let (view, vx) = cx.add_window_view(scroll_pages::one_page);
             vx.update(|_, cx| {
                 view.update(cx, |view, _| {
-                    view.mode = SearchMode::FullText;
+                    view.mode = mode;
                     let first = &mut Rc::make_mut(&mut view.results)[0];
                     first.matched = if content_hit {
                         vec![MatchedField::Content]
@@ -3259,7 +3262,7 @@ mod experience {
             });
             assert_eq!(
                 measured,
-                px(CONTENT_ROW),
+                px(ROW),
                 "snippet availability changed the virtual list geometry"
             );
         }
