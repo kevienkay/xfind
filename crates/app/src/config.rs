@@ -39,6 +39,15 @@ const KNOWN: &[&str] = &[
     "save-interval",
     "exclude",
     "theme",
+    "language",
+];
+
+/// The interface languages the desktop window knows. Kept here as well as in
+/// the UI because a hand-edited `language = zh-TW` has to be accepted or
+/// reported as unknown, and silently ignoring it would look exactly like a
+/// setting that did not take effect.
+pub const LANGUAGES: &[&str] = &[
+    "system", "en", "zh", "zh-TW", "ja", "ko", "de", "fr", "es", "pt", "ar",
 ];
 
 /// Keys that may appear more than once, in order.
@@ -101,6 +110,9 @@ pub struct Config {
     /// language to document and get wrong; a prefix is what the complaint is
     /// always actually about ("do not index my build output").
     pub exclude: Vec<String>,
+    /// Interface language: a code from [`LANGUAGES`], or `system` to follow the
+    /// OS locale. Absent means `system`.
+    pub language: Option<String>,
     /// Keys that were in the file but are not settings this build has.
     ///
     /// Reported rather than ignored: `hotky = "..."` is a typo that otherwise
@@ -124,6 +136,13 @@ impl Config {
                 "theme" => match Appearance::parse(&value) {
                     Some(theme) => out.theme = theme,
                     None => out.unknown.push(format!("theme={value}")),
+                },
+                "language" => match LANGUAGES
+                    .iter()
+                    .find(|lang| lang.eq_ignore_ascii_case(value.trim()))
+                {
+                    Some(lang) => out.language = Some((*lang).to_string()),
+                    None => out.unknown.push(format!("language={value}")),
                 },
                 "hotkey" => out.hotkey = Some(value),
                 // A value that is not a number is reported as unknown rather
@@ -235,6 +254,13 @@ pub fn set(db: &Path, key: &str, value: &str) -> Result<PathBuf, String> {
     if key == "theme" && Appearance::parse(value).is_none() {
         return Err("theme must be system, light or dark".into());
     }
+    if key == "language"
+        && !LANGUAGES
+            .iter()
+            .any(|lang| lang.eq_ignore_ascii_case(value.trim()))
+    {
+        return Err(format!("language must be one of: {}", LANGUAGES.join(", ")));
+    }
     let path = path(db);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
@@ -343,6 +369,29 @@ mod tests {
         assert!(set(&db, "theme", "midnight").is_err());
         assert_eq!(Config::load(&db).theme, Appearance::Light);
         std::fs::remove_dir_all(db).unwrap();
+    }
+
+    #[test]
+    fn language_codes_are_normalised_and_a_typo_is_reported() {
+        let cfg = Config::parse("language = zh-tw\n");
+        assert_eq!(cfg.language.as_deref(), Some("zh-TW"));
+        assert!(cfg.unknown.is_empty());
+        let system = Config::parse("language = system\n");
+        assert_eq!(system.language.as_deref(), Some("system"));
+        let invalid = Config::parse("language = klingon\n");
+        assert_eq!(invalid.language, None);
+        assert_eq!(invalid.unknown, ["language=klingon"]);
+    }
+
+    #[test]
+    fn an_invalid_language_is_refused_before_the_file_is_touched() {
+        let dir = std::env::temp_dir().join(format!("ff-config-lang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(set(&dir, "language", "klingon").is_err());
+        assert!(!path(&dir).exists());
+        set(&dir, "language", "ja").unwrap();
+        assert_eq!(Config::load(&dir).language.as_deref(), Some("ja"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

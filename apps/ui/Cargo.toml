@@ -27,6 +27,10 @@ fastfind-content = { workspace = true }
 # Carbon's registration does not require Accessibility permission, which is why
 # this is not a CGEventTap.
 global-hotkey = "0.11"
+# Reads the OS locale so the first launch can follow the system language.
+# Already in the tree through gpui-kit; this is a direct dependency, not a new
+# crate to build.
+sys-locale = "0.3"
 # The hotkey listener runs on its own thread; this is how it hands an event
 # back to the UI thread without the UI thread polling.
 async-channel = "2"

@@ -66,6 +66,8 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 
 **Settings → Appearance** 可选择跟随系统、浅色或深色，立即生效并自动保存。结果列表单击选中，双击或 Enter 打开；连续输入时暂留的旧结果会淡化且不可打开。也可使用 `fastfind config theme system`（或 `light` / `dark`），下次打开窗口时生效。
 
+**Settings → Language** 可在 10 种界面语言间切换：简体中文、繁體中文、English、日本語、한국어、Deutsch、Français、Español、Português、العربية。首次启动（或选择「跟随系统」）时按系统语言自动选择，没有对应语言时回落到英文。切换立即生效并写入 `~/.fastfind/config`，也可用 `fastfind config language zh`（`system` 表示跟随系统）。界面文案覆盖搜索页、首次启动面板、设置页、筛选栏、托盘菜单和快捷键错误；CLI 输出与守护进程返回的原始警告仍为英文。阿拉伯语已翻译，但 GPUI 目前没有文本方向属性，其布局仍按从左到右排布。
+
 搜索栏下方可组合类型、大小、修改时间与目录筛选。Tab / Shift+Tab 遍历控件，Ctrl+Tab 切换搜索模式；选中结果后可定位所在目录或复制路径。索引任务显示真实进度，支持停止和失败重试。
 
 设置仍放在索引旁的 `~/.fastfind/config`，命令行也可以修改，注释和手写的行会保留：
@@ -77,6 +79,7 @@ fastfind config content-interval 60              # 自动内容跟随的间隔�
 fastfind config save-interval 600                # 快照重写的间隔（秒）
 fastfind config exclude ~/work/build             # 不索引的子树；可以写多次
 fastfind config exclude --clear                  # 清空整张列表
+fastfind config language zh                      # 界面语言；system = 跟随系统
 ```
 
 `exclude` 是**前缀**，不是通配符：`~/work/build` 排除那个目录和它下面的一切，别的都不动（`/a/b` 不会匹配 `/a/bc`，比较是按路径分量做的）。它是唯一**可以重复**的键——一个路径里可以有逗号，所以逗号分隔的列表迟早会在错的地方断开——因此 `set` 是追加而不是替换，清空得单独说。
@@ -175,12 +178,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 本机 343 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 本机 345 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 51 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 343 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 56 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

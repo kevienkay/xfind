@@ -1,37 +1,38 @@
 //! Visible filters compile to the daemon's existing structured-filter contract.
 use super::{appearance, control, FastFind};
+use crate::i18n::{t, tf, Key};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, Context};
 use std::path::PathBuf;
 
-const KINDS: &[(&str, &str)] = &[
-    ("Any type", ""),
-    ("Documents", "type:document"),
-    ("Images", "type:image"),
-    ("Video", "type:video"),
-    ("Audio", "type:audio"),
-    ("Code", "type:code"),
-    ("Folders", "is:dir"),
-];
-const SIZES: &[(&str, &str)] = &[
-    ("Any size", ""),
-    ("Over 1 MB", "size:>1MB"),
-    ("Over 100 MB", "size:>100MB"),
-    ("Over 1 GB", "size:>1GB"),
-    ("Under 1 MB", "size:<1MB"),
-];
-const DATES: &[(&str, &str)] = &[
-    ("Any time", ""),
-    ("Last day", "modified:<1d"),
-    ("Last 7 days", "modified:<7d"),
-    ("Last 30 days", "modified:<30d"),
-];
-fn choices(group: usize) -> &'static [(&'static str, &'static str)] {
+/// Label and wire value per filter choice. Built at call time rather than kept
+/// as constants because the label is in the current language and the wire
+/// value — the `type:image` half — is never translated.
+fn choices(group: usize) -> Vec<(&'static str, &'static str)> {
     match group {
-        0 => KINDS,
-        1 => SIZES,
-        _ => DATES,
+        0 => vec![
+            (t(Key::FilterAnyType), ""),
+            (t(Key::FilterDocuments), "type:document"),
+            (t(Key::FilterImages), "type:image"),
+            (t(Key::FilterVideo), "type:video"),
+            (t(Key::FilterAudio), "type:audio"),
+            (t(Key::FilterCode), "type:code"),
+            (t(Key::FilterFolders), "is:dir"),
+        ],
+        1 => vec![
+            (t(Key::FilterAnySize), ""),
+            (t(Key::FilterOver1MB), "size:>1MB"),
+            (t(Key::FilterOver100MB), "size:>100MB"),
+            (t(Key::FilterOver1GB), "size:>1GB"),
+            (t(Key::FilterUnder1MB), "size:<1MB"),
+        ],
+        _ => vec![
+            (t(Key::FilterAnyTime), ""),
+            (t(Key::FilterLastDay), "modified:<1d"),
+            (t(Key::FilterLast7Days), "modified:<7d"),
+            (t(Key::FilterLast30Days), "modified:<30d"),
+        ],
     }
 }
 
@@ -49,7 +50,7 @@ impl Filters {
             .values
             .iter()
             .enumerate()
-            .filter_map(|(g, v)| choices(g).get(*v).map(|p| p.1))
+            .filter_map(|(g, v)| choices(g).get(*v).copied().map(|p| p.1))
             .filter(|v| !v.is_empty())
             .map(str::to_string)
             .collect::<Vec<_>>();
@@ -84,7 +85,7 @@ impl FastFind {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Search inside folder".into()),
+            prompt: Some(t(Key::PickSearchFolder).into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picker.await {
@@ -103,38 +104,34 @@ impl FastFind {
         let mut bar = div().flex().flex_wrap().items_center().gap_2();
         for group in 0..3 {
             let selected = self.filters.values[group];
+            let group_choices = choices(group);
             bar = bar.child(
-                control(
-                    ("filter", group),
-                    choices(group)[selected].0,
-                    false,
-                    palette,
-                )
-                .when(selected != 0, |b| {
-                    b.bg(palette.selected).text_color(palette.accent)
-                })
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (value, (label, _)) in choices(group).iter().enumerate() {
-                        menu = menu.menu_with_check(
-                            *label,
-                            value == selected,
-                            Box::new(SetFilter { group, value }),
-                        );
-                    }
-                    menu
-                }),
+                control(("filter", group), group_choices[selected].0, false, palette)
+                    .when(selected != 0, |b| {
+                        b.bg(palette.selected).text_color(palette.accent)
+                    })
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (value, (label, _)) in group_choices.iter().enumerate() {
+                            menu = menu.menu_with_check(
+                                *label,
+                                value == selected,
+                                Box::new(SetFilter { group, value }),
+                            );
+                        }
+                        menu
+                    }),
             );
         }
         let folder_label = self.filters.folder.as_ref().map(|p| {
-            format!(
-                "Folder: {}",
-                p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+            tf(
+                Key::FilterFolder,
+                &[&p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()],
             )
         });
         bar.child(
             control(
                 "filter-folder",
-                folder_label.as_deref().unwrap_or("In folder…"),
+                folder_label.as_deref().unwrap_or(t(Key::FilterInFolder)),
                 false,
                 palette,
             )
@@ -144,12 +141,12 @@ impl FastFind {
         )
         .when(self.filters.active(), |bar| {
             bar.child(
-                control("clear-filters", "Clear filters", false, palette).on_click(cx.listener(
-                    |this, _, _, cx| {
+                control("clear-filters", t(Key::ClearFilters), false, palette).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.filters = Filters::default();
                         this.search(cx);
-                    },
-                )),
+                    }),
+                ),
             )
         })
         .into_any_element()

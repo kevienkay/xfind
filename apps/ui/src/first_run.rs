@@ -54,6 +54,8 @@ use std::process::Command;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, App, Window};
 
+use crate::i18n::{t, tf, Key};
+
 /// How much of the disk to index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -76,15 +78,15 @@ impl Scope {
 
     pub fn label(self) -> &'static str {
         match self {
-            Scope::Home => "My files",
-            Scope::WholeDisk => "The whole disk",
+            Scope::Home => t(Key::ScopeHomeLabel),
+            Scope::WholeDisk => t(Key::ScopeDiskLabel),
         }
     }
 
     pub fn detail(self) -> &'static str {
         match self {
-            Scope::Home => "Documents and folders in your home directory.",
-            Scope::WholeDisk => "Your startup disk. Protected folders need permission.",
+            Scope::Home => t(Key::ScopeHomeDetail),
+            Scope::WholeDisk => t(Key::ScopeDiskDetail),
         }
     }
 }
@@ -130,8 +132,8 @@ impl Phase {
     /// itself.
     pub fn heading(self) -> &'static str {
         match self {
-            Phase::Names => HEADING,
-            Phase::Content => "Now reading what is inside those files",
+            Phase::Names => heading(),
+            Phase::Content => t(Key::FirstRunContentHeading),
         }
     }
 }
@@ -286,14 +288,12 @@ pub fn run_cancellable(
                 parse_progress(line).is_none_or(|p| tx.send_blocking(Event::Progress(p)).is_ok())
             })?;
             if !status.success() {
-                return Err(format!(
-                    "The indexer exited with {status}. Try again or choose another folder."
-                ));
+                return Err(tf(Key::IndexerExited, &[&status.to_string()]));
             }
         }
         if content {
             tx.send_blocking(Event::Phase(Phase::Content))
-                .map_err(|_| crate::job_process::CANCELLED.to_string())?;
+                .map_err(|_| crate::job_process::cancelled().to_string())?;
             let mut cmd = Command::new(bin);
             cmd.args(argv_content(db, root));
             let result = crate::job_process::run(&mut cmd, cancel, |line| {
@@ -301,9 +301,9 @@ pub fn run_cancellable(
                     .is_none_or(|p| tx.send_blocking(Event::ContentProgress(p)).is_ok())
             });
             match result {
-                Ok(status) if status.success() => {},
-                Ok(status) => return Err(format!("The text pass exited with {status} — file names are searchable, their contents are partly indexed.")),
-                Err(reason) => return Err(format!("{reason} File names are searchable; saved content progress is kept.")),
+                Ok(status) if status.success() => {}
+                Ok(status) => return Err(tf(Key::TextPassExited, &[&status.to_string()])),
+                Err(reason) => return Err(tf(Key::TextPassFailed, &[&reason])),
             }
         }
         Ok(())
@@ -358,44 +358,49 @@ impl Panel {
             // search, a failed text pass leaves every file name searchable.
             // One sentence for both would overstate the second.
             return match self.phase {
-                Phase::Names => format!("Indexing failed — {e}"),
-                Phase::Content => format!("Text pass stopped — {e}"),
+                Phase::Names => tf(Key::StatusIndexingFailed, &[e]),
+                Phase::Content => tf(Key::StatusTextPassStopped, &[e]),
             };
         }
         match self.phase {
             Phase::Names => match self.progress {
-                Some(p) if self.running => format!(
-                    "{} files, {} folders · {:.0} s",
-                    thousands(p.files),
-                    thousands(p.dirs),
-                    p.ms as f64 / 1000.0
+                Some(p) if self.running => tf(
+                    Key::StatusScanRunning,
+                    &[
+                        &thousands(p.files),
+                        &thousands(p.dirs),
+                        &format!("{:.0}", p.ms as f64 / 1000.0),
+                    ],
                 ),
-                Some(p) => format!(
-                    "{} files, {} folders",
-                    thousands(p.files),
-                    thousands(p.dirs)
+                Some(p) => tf(
+                    Key::StatusScanDone,
+                    &[&thousands(p.files), &thousands(p.dirs)],
                 ),
-                None if self.running => "Starting…".to_string(),
-                None => "Nothing indexed yet.".to_string(),
+                None if self.running => t(Key::StatusStarting).to_string(),
+                None => t(Key::StatusNothingIndexed).to_string(),
             },
             Phase::Content => match self.content_progress {
                 // "of" only when the denominator is real. `total` is 0 when the
                 // survey found no text files at all, and "0 of 0" reads as a
                 // stuck pass rather than an empty one.
-                Some(c) if self.running && c.total > 0 => format!(
-                    "{} of {} files read · {:.0} s",
-                    thousands(c.considered),
-                    thousands(c.total),
-                    c.ms as f64 / 1000.0
+                Some(c) if self.running && c.total > 0 => tf(
+                    Key::StatusContentRunning,
+                    &[
+                        &thousands(c.considered),
+                        &thousands(c.total),
+                        &format!("{:.0}", c.ms as f64 / 1000.0),
+                    ],
                 ),
-                Some(c) if self.running => format!(
-                    "{} files read · {:.0} s",
-                    thousands(c.considered),
-                    c.ms as f64 / 1000.0
+                Some(c) if self.running => tf(
+                    Key::StatusContentRunningNoTotal,
+                    &[
+                        &thousands(c.considered),
+                        &format!("{:.0}", c.ms as f64 / 1000.0),
+                    ],
                 ),
-                Some(c) => format!("{} files read", thousands(c.considered)),
-                None if self.running => "Reading file contents…".to_string(),
-                None => "Nothing read yet.".to_string(),
+                Some(c) => tf(Key::StatusContentDone, &[&thousands(c.considered)]),
+                None if self.running => t(Key::StatusReadingContents).to_string(),
+                None => t(Key::StatusNothingRead).to_string(),
             },
         }
     }
@@ -419,20 +424,26 @@ pub fn thousands(n: u64) -> String {
 /// appears in a signature and clippy is right that it is unreadable inline.
 pub type ScopeHandler = std::rc::Rc<dyn Fn(Scope, &mut Window, &mut App)>;
 
-/// The panel's accessible heading. A constant because a test asserts the panel
-/// is on screen by looking for it, and two copies of the sentence is two things
-/// to keep in step.
-pub const HEADING: &str = "FastFind has nothing to search yet";
+/// The panel's accessible heading. A function rather than a constant because
+/// the text depends on the current language, and a test asserts the panel is
+/// on screen by looking for it.
+pub fn heading() -> &'static str {
+    t(Key::FirstRunHeading)
+}
 
 /// The button's accessible name, fixed across its three visible labels
 /// ("Build the index" / "Indexing…" / "Try again"): the test asks whether the
 /// button is there, and the text it shows is a function of state the test sets.
-pub const START_LABEL: &str = "Build the index";
+pub fn start_label() -> &'static str {
+    t(Key::StartLabel)
+}
 
 /// The checkbox's accessible name. Fixed across checked and unchecked so a test
 /// asks "is the checkbox there" and the state it reports is the one the panel
 /// was given.
-pub const CONTENT_LABEL: &str = "Also search inside files";
+pub fn content_label() -> &'static str {
+    t(Key::ContentLabel)
+}
 
 /// The panel itself.
 ///
@@ -454,7 +465,7 @@ pub fn render(
 ) -> impl IntoElement {
     let root_line = root
         .map(|r| r.display().to_string())
-        .unwrap_or_else(|| "no home directory".to_string());
+        .unwrap_or_else(|| t(Key::NoHomeDirectory).to_string());
 
     let mut scopes = div().flex().flex_row().gap_2();
     for scope in [Scope::Home, Scope::WholeDisk] {
@@ -510,11 +521,11 @@ pub fn render(
     let start = super::control(
         "first-run-start",
         if panel.running {
-            "Indexing…"
+            t(Key::Indexing)
         } else if panel.failed.is_some() {
-            "Try again"
+            t(Key::TryAgain)
         } else {
-            START_LABEL
+            start_label()
         },
         panel.running,
         palette,
@@ -547,15 +558,18 @@ pub fn render(
                 .text_color(palette.text)
                 .child(panel.phase.heading()),
         )
-        .child(div().text_sm().text_color(palette.subtle).child(
-            "Choose where to search. FastFind builds the index once, then follows file changes.",
-        ))
+        .child(
+            div()
+                .text_sm()
+                .text_color(palette.subtle)
+                .child(t(Key::FirstRunIntro)),
+        )
         .child(scopes)
         .child(
             div()
                 .text_xs()
                 .text_color(palette.subtle)
-                .child(format!("Will index: {root_line}")),
+                .child(tf(Key::WillIndex, &[&root_line])),
         );
 
     // The second decision, and the only one that costs time rather than
@@ -567,15 +581,18 @@ pub fn render(
         .gap_1()
         .child(crate::controls::CheckControl {
             id: "first-run-content",
-            label: CONTENT_LABEL,
+            label: content_label(),
             checked: panel.content,
             disabled: panel.running,
             palette,
             on_toggle: std::rc::Rc::new(on_content),
         })
-        .child(div().text_xs().text_color(palette.subtle).child(
-            "Search the text in documents, notes and code. This adds a second indexing pass.",
-        ));
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.subtle)
+                .child(t(Key::ContentDetail)),
+        );
 
     body = body.child(toggle);
 
@@ -595,10 +612,10 @@ pub fn render(
                         .flex_1()
                         .text_xs()
                         .text_color(palette.warning)
-                        .child("Without Full Disk Access, protected folders are indexed as empty."),
+                        .child(t(Key::PrivacyWarning)),
                 )
                 .child(
-                    super::control("first-run-privacy", "Open Privacy settings", false, palette)
+                    super::control("first-run-privacy", t(Key::OpenPrivacy), false, palette)
                         .on_click(move |_, window, cx| on_privacy(window, cx)),
                 ),
         );

@@ -33,6 +33,15 @@ pub fn install() -> bool {
     imp::install()
 }
 
+/// Re-label the menu after a language change.
+///
+/// The item is installed before the window exists and lives for the life of
+/// the process, so the titles have to be rewritten in place rather than
+/// installed again — a second status item would sit next to the first one.
+pub fn refresh() {
+    imp::refresh()
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
@@ -46,6 +55,7 @@ mod imp {
     };
     use objc2_foundation::NSString;
 
+    use crate::i18n::{t, Key};
     use crate::summon;
 
     thread_local! {
@@ -66,6 +76,8 @@ mod imp {
     struct Alive {
         item: Retained<NSStatusItem>,
         target: Retained<Target>,
+        show: Retained<NSMenuItem>,
+        quit: Retained<NSMenuItem>,
     }
 
     #[derive(Default)]
@@ -135,7 +147,7 @@ mod imp {
         let show = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str("Show FastFind"),
+                &NSString::from_str(t(Key::TrayShow)),
                 Some(sel!(showWindow:)),
                 &NSString::from_str(""),
             )
@@ -148,7 +160,7 @@ mod imp {
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str("Quit FastFind"),
+                &NSString::from_str(t(Key::TrayQuit)),
                 Some(sel!(quitApp:)),
                 &NSString::from_str(""),
             )
@@ -167,8 +179,24 @@ mod imp {
         // except `kill`.
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-        ALIVE.with(|slot| *slot.borrow_mut() = Some(Alive { item, target }));
+        ALIVE.with(|slot| {
+            *slot.borrow_mut() = Some(Alive {
+                item,
+                target,
+                show,
+                quit,
+            })
+        });
         true
+    }
+
+    pub fn refresh() {
+        ALIVE.with(|slot| {
+            if let Some(alive) = slot.borrow().as_ref() {
+                alive.show.setTitle(&NSString::from_str(t(Key::TrayShow)));
+                alive.quit.setTitle(&NSString::from_str(t(Key::TrayQuit)));
+            }
+        });
     }
 }
 
@@ -178,4 +206,6 @@ mod imp {
     pub fn install() -> bool {
         false
     }
+
+    pub fn refresh() {}
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::{cli_binary, control, hotkey, FastFind, Hotkey};
 use crate::appearance;
+use crate::i18n::{self, t, tf, Key};
 use crate::settings;
 use fastfind_app::config::{self, Config};
 use fastfind_app::lock::VolumeLock;
@@ -34,6 +35,8 @@ pub struct Settings {
     pub failed: bool,
     pub cancel: Option<Arc<AtomicBool>>,
     pub retry_job: Option<Job>,
+    /// `None` means "follow the system language"; `Some` is an explicit pick.
+    pub language: Option<i18n::Language>,
 }
 
 impl Settings {
@@ -54,10 +57,11 @@ impl Settings {
             hotkey,
             following: cfg.content_interval != Some(0),
             busy: false,
-            message: Some("Loading index status…".into()),
+            message: Some(t(Key::LoadingIndexStatus).into()),
             failed: false,
             cancel: None,
             retry_job: None,
+            language: cfg.language.as_deref().and_then(i18n::Language::from_code),
         }
     }
 }
@@ -68,26 +72,26 @@ pub fn roots(db: &Path) -> Vec<Root> {
         .map(|(dir, path)| {
             let cdir = content_dir(&dir);
             let content = if !cdir.join("tantivy/meta.json").exists() {
-                "File contents have not been indexed".to_string()
+                t(Key::ContentNotIndexedShort).to_string()
             } else {
                 match fastfind_content::StateTable::load(&cdir.join(fastfind_content::STATE_FILE)) {
                     Ok(state) => {
                         let counts = state.counts();
-                        let mut message = format!(
-                            "{} files indexed · {} pending · {} skipped · {} failed",
-                            super::num(counts[2] as u64),
-                            counts[0] + counts[1],
-                            counts[3],
-                            counts[4]
+                        let mut message = tf(
+                            Key::ContentCounts,
+                            &[
+                                &super::num(counts[2] as u64),
+                                &(counts[0] + counts[1]).to_string(),
+                                &counts[3].to_string(),
+                                &counts[4].to_string(),
+                            ],
                         );
                         if cdir.join("content-follow-problem").exists() {
-                            message.push_str(" · automatic updates need attention");
+                            message.push_str(t(Key::AutoUpdatesAttention));
                         }
                         message
                     }
-                    Err(_) => {
-                        "Content status unavailable. Rebuild file contents to recover.".into()
-                    }
+                    Err(_) => t(Key::ContentStatusUnavailable).to_string(),
                 }
             };
             Root { path, content }
@@ -117,9 +121,9 @@ impl Job {
         tx: &async_channel::Sender<Event>,
         cancel: &AtomicBool,
     ) -> Result<Vec<Root>, String> {
-        let _ = tx.send_blocking(Event::Progress("Preparing the index…".into()));
+        let _ = tx.send_blocking(Event::Progress(t(Key::PreparingIndex).into()));
         if cancel.load(Ordering::Relaxed) {
-            return Err(crate::job_process::CANCELLED.into());
+            return Err(crate::job_process::cancelled().into());
         }
         fastfind_app::ipc::shutdown(db).map_err(|e| e.to_string())?;
         // Shutdown acknowledges the request before writer threads finish. The
@@ -128,7 +132,7 @@ impl Job {
         let existing = indexed_volumes(db);
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err(crate::job_process::CANCELLED.into());
+                return Err(crate::job_process::cancelled().into());
             }
             let mut claims = Vec::new();
             for (dir, _) in &existing {
@@ -141,18 +145,13 @@ impl Job {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err(
-                    "The index is still busy. Try again when indexing has finished.".into(),
-                );
+                return Err(t(Key::IndexBusy).into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         for root in self.roots {
             if !root.is_dir() {
-                return Err(format!(
-                    "{} is unavailable. Reconnect the disk and try again.",
-                    root.display()
-                ));
+                return Err(tf(Key::RootUnavailable, &[&root.display().to_string()]));
             }
             let rebuild_content = self.content
                 || (self.rebuild
@@ -160,13 +159,16 @@ impl Job {
                         .join("tantivy/meta.json")
                         .exists());
             if self.rebuild {
-                let _ = tx.send_blocking(Event::Progress(format!("Indexing {}…", root.display())));
+                let _ = tx.send_blocking(Event::Progress(tf(
+                    Key::ProgressIndexingRoot,
+                    &[&root.display().to_string()],
+                )));
                 run(bin, db, "index", &root, tx, cancel)?;
             }
             if rebuild_content {
-                let _ = tx.send_blocking(Event::Progress(format!(
-                    "Reading file contents in {}…",
-                    root.display()
+                let _ = tx.send_blocking(Event::Progress(tf(
+                    Key::ProgressReadingRoot,
+                    &[&root.display().to_string()],
                 )));
                 run(bin, db, "content", &root, tx, cancel)?;
             }
@@ -195,18 +197,22 @@ fn run(
     let mut reason = String::new();
     let status = crate::job_process::run(&mut cmd, cancel, |line| {
         let message = if let Some(p) = crate::first_run::parse_progress(line) {
-            Some(format!(
-                "Indexing {} · {} files · {} folders",
-                root.display(),
-                super::num(p.files),
-                super::num(p.dirs)
+            Some(tf(
+                Key::ProgressIndexingCounts,
+                &[
+                    &root.display().to_string(),
+                    &super::num(p.files),
+                    &super::num(p.dirs),
+                ],
             ))
         } else if let Some(p) = crate::first_run::parse_content_progress(line) {
-            Some(format!(
-                "Reading contents · {} / {} files · {} indexed",
-                super::num(p.considered),
-                super::num(p.total),
-                super::num(p.indexed)
+            Some(tf(
+                Key::ProgressReadingCounts,
+                &[
+                    &super::num(p.considered),
+                    &super::num(p.total),
+                    &super::num(p.indexed),
+                ],
             ))
         } else {
             if !line.trim().is_empty() {
@@ -220,7 +226,7 @@ fn run(
         Ok(())
     } else {
         Err(if reason.is_empty() {
-            "Indexing did not finish. Try again.".into()
+            t(Key::IndexingDidNotFinish).into()
         } else {
             reason
         })
@@ -230,18 +236,16 @@ fn run(
 pub fn check_root(db: &Path, selected: &Path) -> Result<PathBuf, String> {
     let root = selected
         .canonicalize()
-        .map_err(|e| format!("Cannot open this folder: {e}"))?;
+        .map_err(|e| tf(Key::CannotOpenFolder, &[&e.to_string()]))?;
     for (dir, indexed) in indexed_volumes(db) {
         if root.starts_with(&indexed) || indexed.starts_with(&root) {
-            return Err(format!(
-                "This folder overlaps the existing index at {}.",
-                indexed.display()
+            return Err(tf(
+                Key::FolderOverlapsIndex,
+                &[&indexed.display().to_string()],
             ));
         }
         if dir == volume_dir(db, &root) {
-            return Err(
-                "This folder conflicts with an existing index name. Choose another folder.".into(),
-            );
+            return Err(t(Key::FolderNameConflict).into());
         }
     }
     Ok(root)
@@ -295,6 +299,49 @@ impl FastFind {
             return;
         }
         appearance::apply(value, Some(window), cx);
+        cx.notify();
+    }
+
+    /// Switch the interface language. Applied immediately rather than on save:
+    /// a language picker that needs a second button to take effect is a
+    /// picker nobody trusts, and the setting is one key in the file.
+    pub(super) fn change_language(
+        &mut self,
+        value: Option<i18n::Language>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.as_ref().is_some_and(|s| s.busy) {
+            return;
+        }
+        let code = value.map(i18n::Language::code).unwrap_or("system");
+        if let Err(error) = config::set(&self.db, "language", code) {
+            self.settings_error(error, cx);
+            return;
+        }
+        if let Some(settings) = self.settings.as_mut() {
+            settings.language = value;
+        }
+        i18n::set(value.unwrap_or_else(i18n::detect));
+        crate::tray::refresh();
+        // The per-folder content summaries were built in the old language on a
+        // worker thread; rebuild them so the page does not mix two languages.
+        let db = self.db.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(settings::roots(&db));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(roots) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(settings) = this.settings.as_mut().filter(|s| !s.busy) {
+                        settings.roots = roots;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -360,7 +407,7 @@ impl FastFind {
         settings.cancel = Some(cancel.clone());
         settings.retry_job = Some(job.clone());
         settings.failed = false;
-        settings.message = Some("Preparing the index…".into());
+        settings.message = Some(t(Key::PreparingIndex).into());
         self.connection_revision += 1;
         self.query_revision += 1;
         self.conn = None;
@@ -392,12 +439,11 @@ impl FastFind {
                                 Ok(roots) => {
                                     settings.roots = roots;
                                     settings.retry_job = None;
-                                    settings.message =
-                                        Some("Changes applied. The index is ready.".into());
+                                    settings.message = Some(t(Key::ChangesApplied).into());
                                     settings.failed = false;
                                 }
                                 Err(error) => {
-                                    settings.failed = error != crate::job_process::CANCELLED;
+                                    settings.failed = error != crate::job_process::cancelled();
                                     settings.message = Some(error);
                                 }
                             }
@@ -425,9 +471,9 @@ impl FastFind {
             multiple: false,
             prompt: Some(
                 if exclude {
-                    "Exclude folder"
+                    t(Key::PickExcludeFolder)
                 } else {
-                    "Index folder"
+                    t(Key::PickIndexFolder)
                 }
                 .into(),
             ),
@@ -444,8 +490,11 @@ impl FastFind {
                     return;
                 }
                 if exclude {
-                    if fastfind_app::paths::indexed_volumes(&this.db).iter().any(|(_, root)| root.starts_with(&path)) {
-                        this.settings_error("Choose a subfolder. This exclusion would remove an entire indexed folder.".into(), cx);
+                    if fastfind_app::paths::indexed_volumes(&this.db)
+                        .iter()
+                        .any(|(_, root)| root.starts_with(&path))
+                    {
+                        this.settings_error(t(Key::ExclusionTooBroad).into(), cx);
                         return;
                     }
 
@@ -603,8 +652,14 @@ impl FastFind {
                             .gap_2()
                             .mt_1()
                             .child(
-                                control(("rebuild-root", index), "Rebuild index", busy, palette)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                control(
+                                    ("rebuild-root", index),
+                                    t(Key::RebuildIndex),
+                                    busy,
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.start_settings_job(
                                             settings::Job {
                                                 roots: vec![rebuild_root.clone()],
@@ -613,12 +668,13 @@ impl FastFind {
                                             },
                                             cx,
                                         );
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 control(
                                     ("content-root", index),
-                                    "Index file contents",
+                                    t(Key::IndexFileContents),
                                     busy,
                                     palette,
                                 )
@@ -643,7 +699,7 @@ impl FastFind {
                 div()
                     .text_sm()
                     .text_color(palette.muted)
-                    .child("No folders indexed yet."),
+                    .child(t(Key::NoFoldersIndexed)),
             );
         }
         let mut excludes = div().flex().flex_col().gap_2();
@@ -656,7 +712,7 @@ impl FastFind {
                     .gap_2()
                     .child(div().flex_1().min_w_0().text_sm().child(path.clone()))
                     .child(
-                        control(("remove-exclude", index), "Remove", busy, palette).on_click(
+                        control(("remove-exclude", index), t(Key::Remove), busy, palette).on_click(
                             cx.listener(move |this, _, _, cx| this.remove_exclusion(&path, cx)),
                         ),
                     ),
@@ -682,9 +738,9 @@ impl FastFind {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().child("Settings"))
+                    .child(div().text_lg().child(t(Key::SettingsButton)))
                     .child(
-                        control("settings-back", "Back to search", busy, palette)
+                        control("settings-back", t(Key::BackToSearch), busy, palette)
                             .track_focus(&settings.back_focus)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
@@ -695,7 +751,7 @@ impl FastFind {
                 page.child(
                     control(
                         "cancel-index-job",
-                        "Stop indexing",
+                        t(Key::StopIndexing),
                         settings
                             .cancel
                             .as_ref()
@@ -707,8 +763,7 @@ impl FastFind {
                             if let Some(cancel) = &settings.cancel {
                                 cancel.store(true, Ordering::Relaxed);
                             }
-                            settings.message =
-                                Some("Stopping indexing and reopening saved indexes…".into());
+                            settings.message = Some(t(Key::StoppingIndexingReopening).into());
                         }
                         cx.notify();
                     })),
@@ -716,15 +771,15 @@ impl FastFind {
             })
             .when(!busy && settings.retry_job.is_some(), |page| {
                 page.child(
-                    control("retry-index-job", "Retry task", false, palette).on_click(cx.listener(
-                        |this, _, _, cx| {
+                    control("retry-index-job", t(Key::RetryTask), false, palette).on_click(
+                        cx.listener(|this, _, _, cx| {
                             if let Some(job) =
                                 this.settings.as_ref().and_then(|s| s.retry_job.clone())
                             {
                                 this.start_settings_job(job, cx);
                             }
-                        },
-                    )),
+                        }),
+                    ),
                 )
             })
             .children(message.map(|message| {
@@ -753,14 +808,18 @@ impl FastFind {
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Appearance"),
+                            .child(t(Key::Appearance)),
                     )
                     .child(
                         div().flex().gap_2().children(
                             [
-                                ("theme-system", "System", config::Appearance::System),
-                                ("theme-light", "Light", config::Appearance::Light),
-                                ("theme-dark", "Dark", config::Appearance::Dark),
+                                (
+                                    "theme-system",
+                                    t(Key::ThemeSystem),
+                                    config::Appearance::System,
+                                ),
+                                ("theme-light", t(Key::ThemeLight), config::Appearance::Light),
+                                ("theme-dark", t(Key::ThemeDark), config::Appearance::Dark),
                             ]
                             .into_iter()
                             .map(|(id, label, value)| {
@@ -778,9 +837,59 @@ impl FastFind {
                         div()
                             .text_xs()
                             .text_color(palette.muted)
-                            .child("Changes apply immediately and are saved automatically."),
+                            .child(t(Key::ChangesApplyImmediately)),
                     ),
             )
+            .child({
+                let selected_language = settings.language;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(t(Key::Language)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                control("language-system", t(Key::LanguageSystem), busy, palette)
+                                    .when(selected_language.is_none(), |d| {
+                                        d.bg(palette.selected).text_color(palette.accent)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.change_language(None, window, cx)
+                                    })),
+                            )
+                            .children(i18n::Language::ALL.into_iter().map(|language| {
+                                control(
+                                    ("language", language as usize),
+                                    language.native_name(),
+                                    busy,
+                                    palette,
+                                )
+                                .when(selected_language == Some(language), |d| {
+                                    d.bg(palette.selected).text_color(palette.accent)
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.change_language(Some(language), window, cx)
+                                    },
+                                ))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(t(Key::ChangesApplyImmediately)),
+                    )
+            })
             .child(
                 div()
                     .flex()
@@ -790,11 +899,11 @@ impl FastFind {
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Indexed folders"),
+                            .child(t(Key::IndexedFolders)),
                     )
                     .child(roots)
                     .child(
-                        control("add-root", "Add folder…", busy, palette)
+                        control("add-root", t(Key::AddFolder), busy, palette)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
                     ),
             )
@@ -807,17 +916,17 @@ impl FastFind {
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Excluded folders"),
+                            .child(t(Key::ExcludedFolders)),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(palette.muted)
-                            .child("Adding or removing an exclusion rebuilds your indexes."),
+                            .child(t(Key::ExclusionRebuilds)),
                     )
                     .child(excludes)
                     .child(
-                        control("add-exclude", "Exclude folder…", busy, palette)
+                        control("add-exclude", t(Key::ExcludeFolder), busy, palette)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_folder(true, cx))),
                     ),
             )
@@ -826,18 +935,21 @@ impl FastFind {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_sm().child("Global shortcut"))
+                    .child(div().text_sm().child(t(Key::GlobalShortcut)))
                     .child(Input::new(&settings.hotkey).disabled(busy))
-                    .child(div().text_xs().text_color(palette.muted).child(
-                        "For example, cmd+alt+k on Mac or ctrl+shift+space on Windows and Linux.",
-                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(t(Key::ShortcutExample)),
+                    )
                     .child(
                         control(
                             "content-follow",
                             if settings.following {
-                                "✓ Automatically update file contents"
+                                t(Key::AutoUpdateOn)
                             } else {
-                                "Automatically update file contents"
+                                t(Key::AutoUpdateOff)
                             },
                             busy,
                             palette,
@@ -850,9 +962,12 @@ impl FastFind {
                         })),
                     )
                     .child(
-                        control("save-preferences", "Save preferences", busy, palette).on_click(
-                            cx.listener(|this, _, window, cx| this.save_preferences(window, cx)),
-                        ),
+                        control("save-preferences", t(Key::SavePreferences), busy, palette)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_preferences(window, cx)
+                                }),
+                            ),
                     ),
             )
             .into_any_element()

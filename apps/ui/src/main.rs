@@ -10,6 +10,7 @@ mod controls;
 mod filters;
 mod first_run;
 mod hotkey;
+mod i18n;
 mod job_process;
 mod metrics;
 mod probe;
@@ -43,6 +44,7 @@ use fastfind_app::MatchedField;
 use fastfind_app::{SearchMode, SearchResult};
 
 use hotkey::Hotkey;
+use i18n::{t, tf, Key};
 
 const ROW: f32 = 32.0;
 
@@ -170,6 +172,11 @@ fn main() {
         hidden,
         unknown_settings,
     } = parse_args();
+    // Before anything can put a word on screen or in a log a user reads.
+    // `language = system` (or no setting) follows the OS locale.
+    i18n::set(i18n::resolve(
+        fastfind_app::config::Config::load(&db).language.as_deref(),
+    ));
 
     // Before GPUI is even initialised: a second launch must not build a window
     // it cannot make reachable. `crates/app/src/single.rs` explains why this is
@@ -221,14 +228,16 @@ fn main() {
             // why the key the user edited did nothing.
             let hotkey_error = match (hotkey_error, unknown_settings.is_empty()) {
                 (Some(e), _) => Some(e),
-                (None, false) => Some(format!(
-                    "config: unknown setting {} (known: {})",
-                    unknown_settings
-                        .iter()
-                        .map(|k| format!("{k:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    fastfind_app::config::known().join(", ")
+                (None, false) => Some(tf(
+                    Key::ConfigUnknownSetting,
+                    &[
+                        &unknown_settings
+                            .iter()
+                            .map(|k| format!("{k:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        &fastfind_app::config::known().join(", "),
+                    ],
                 )),
                 (None, true) => None,
             };
@@ -529,7 +538,8 @@ impl FastFind {
         startup_notice: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::SearchPlaceholder)));
         if !query.is_empty() {
             // `set_value` suppresses the change event, so this does not fire a
             // search before the connection exists.
@@ -658,7 +668,7 @@ impl FastFind {
             return;
         }
         let Some(root) = panel.scope.root(fastfind_app::paths::home().as_deref()) else {
-            panel.failed = Some("no home directory".into());
+            panel.failed = Some(t(Key::NoHomeDirectory).into());
             cx.notify();
             return;
         };
@@ -684,8 +694,7 @@ impl FastFind {
             None => {
                 if let Some(panel) = self.first_run.as_mut() {
                     panel.running = false;
-                    panel.failed =
-                        Some("cannot find the `fastfind` binary next to this app".into());
+                    panel.failed = Some(t(Key::MissingCliBinary).into());
                 }
                 cx.notify();
                 return;
@@ -827,8 +836,7 @@ impl FastFind {
                         cx.notify();
                     }
                     Err(_) => {
-                        this.query_notice =
-                            Some("Could not connect to the index. Try again.".into());
+                        this.query_notice = Some(t(Key::ConnectFailed).into());
                         cx.notify();
                     }
                 }
@@ -851,8 +859,7 @@ impl FastFind {
                 self.await_connection(rx, cx);
             }
             Connect::NoIndex => {
-                self.query_notice =
-                    Some("No index is available. Open Settings to build one.".into());
+                self.query_notice = Some(t(Key::NoIndexAvailable).into());
             }
         }
         cx.notify();
@@ -928,13 +935,25 @@ impl FastFind {
                             this.exhausted = resp.results.len() < PAGE;
                             this.query_notice = resp.warnings.first().map(|warning| {
                                 if warning.starts_with("no content index") {
-                                    "File contents have not been indexed. Open Settings and choose Index file contents.".to_string()
-                                } else { warning.clone() }
+                                    t(Key::ContentNotIndexed).to_string()
+                                } else {
+                                    warning.clone()
+                                }
                             });
                             if offset == 0 {
-                                this.metrics.reply(revision, worker_start, received, resp.took_ms, resp.results.len());
+                                this.metrics.reply(
+                                    revision,
+                                    worker_start,
+                                    received,
+                                    resp.took_ms,
+                                    resp.results.len(),
+                                );
                                 this.results_revision = Some(revision);
-                                this.results = Rc::new(if empty_query { Vec::new() } else { resp.results });
+                                this.results = Rc::new(if empty_query {
+                                    Vec::new()
+                                } else {
+                                    resp.results
+                                });
                                 this.selected = 0;
                                 this.scroll_to = Some(0);
                                 this.visible_end.set(0);
@@ -945,19 +964,14 @@ impl FastFind {
                     }
                     Ok(reply) => {
                         this.clear_results();
-                        this.query_notice = Some(
-                            reply
-                                .error
-                                .unwrap_or_else(|| "The search could not be completed.".into()),
-                        );
+                        this.query_notice =
+                            Some(reply.error.unwrap_or_else(|| t(Key::SearchFailed).into()));
                     }
                     Err(_) => {
                         this.conn = None;
                         this.clear_results();
                         if this.recovery_attempted {
-                            this.query_notice = Some(
-                                "The index service disconnected. Try connecting again.".into(),
-                            );
+                            this.query_notice = Some(t(Key::ServiceDisconnected).into());
                         } else {
                             this.recovery_attempted = true;
                             this.reconnect(cx);
@@ -1371,9 +1385,9 @@ impl FastFind {
                                 .as_ref()
                                 .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
                             {
-                                "Stopping…"
+                                t(Key::Stopping)
                             } else {
-                                "Stop indexing"
+                                t(Key::StopIndexing)
                             },
                             self.first_run_cancel
                                 .as_ref()
@@ -1393,7 +1407,7 @@ impl FastFind {
                         && !fastfind_app::paths::indexed_volumes(&self.db).is_empty(),
                     |d| {
                         d.child(
-                            control("use-saved-index", "Search saved index", false, palette)
+                            control("use-saved-index", t(Key::SearchSavedIndex), false, palette)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.first_run = None;
                                     this.reconnect(cx);
@@ -1405,37 +1419,35 @@ impl FastFind {
         }
         let needs_content = notice
             .as_deref()
-            .is_some_and(|message| message.starts_with("File contents have not been indexed"));
+            .is_some_and(|message| message == t(Key::ContentNotIndexed));
         let body = if count == 0 {
             let (title, detail) = if starting {
                 (
-                    "Preparing your index",
-                    "Search will be ready after startup changes are checked.".to_string(),
+                    t(Key::EmptyPreparingTitle),
+                    t(Key::EmptyPreparingDetail).to_string(),
                 )
             } else if self.searching {
-                (
-                    "Searching…",
-                    "Your latest query is being processed.".to_string(),
-                )
+                (t(Key::Searching), t(Key::EmptySearchingDetail).to_string())
             } else if needs_content {
                 (
-                    "Search inside your files",
-                    "Build a file contents index to search text inside documents and code."
-                        .to_string(),
+                    t(Key::EmptyNeedsContentTitle),
+                    t(Key::EmptyNeedsContentDetail).to_string(),
                 )
             } else if notice.is_some() {
                 (
-                    "Search needs attention",
+                    t(Key::EmptyNeedsAttentionTitle),
                     empty_state(empty_query, starting, notice.as_deref()),
                 )
             } else if empty_query {
                 (
-                    "Find a file. Keep your flow.",
-                    "Search by name, or switch to file contents. Try ext:pdf or path:Documents."
-                        .to_string(),
+                    t(Key::EmptyWelcomeTitle),
+                    t(Key::EmptyWelcomeDetail).to_string(),
                 )
             } else {
-                ("No matching files", "Try a shorter name, another search mode, or check your indexed folders in Settings.".to_string())
+                (
+                    t(Key::EmptyNoMatchesTitle),
+                    t(Key::EmptyNoMatchesDetail).to_string(),
+                )
             };
             div()
                 .flex_1()
@@ -1456,7 +1468,7 @@ impl FastFind {
                     d.child(
                         control(
                             "empty-content-settings",
-                            "Set up file contents…",
+                            t(Key::SetupFileContents),
                             false,
                             palette,
                         )
@@ -1513,34 +1525,47 @@ impl FastFind {
                                     .flex()
                                     .gap_1()
                                     .child(
-                                        control("mode-filename", "File names", false, palette)
-                                            .when(mode == SearchMode::Filename, |d| {
-                                                d.bg(palette.selected).text_color(palette.accent)
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                        control(
+                                            "mode-filename",
+                                            t(Key::ModeFileNames),
+                                            false,
+                                            palette,
+                                        )
+                                        .when(mode == SearchMode::Filename, |d| {
+                                            d.bg(palette.selected).text_color(palette.accent)
+                                        })
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.mode = SearchMode::Filename;
                                                 this.search(cx);
                                                 this.focus_input(window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        control("mode-content", "File contents", false, palette)
-                                            .when(mode == SearchMode::FullText, |d| {
-                                                d.bg(palette.selected).text_color(palette.accent)
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                        control(
+                                            "mode-content",
+                                            t(Key::ModeFileContents),
+                                            false,
+                                            palette,
+                                        )
+                                        .when(mode == SearchMode::FullText, |d| {
+                                            d.bg(palette.selected).text_color(palette.accent)
+                                        })
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.mode = SearchMode::FullText;
                                                 this.search(cx);
                                                 this.focus_input(window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
-                                control("open-settings", "Settings", false, palette).on_click(
-                                    cx.listener(|this, _, window, cx| {
+                                control("open-settings", t(Key::SettingsButton), false, palette)
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings(window, cx)
-                                    }),
-                                ),
+                                    })),
                             ),
                     ),
             )
@@ -1575,7 +1600,7 @@ impl FastFind {
                                     .child(result.path.clone()),
                             )
                             .child(
-                                control("reveal-selected", "Show in folder", false, palette)
+                                control("reveal-selected", t(Key::ShowInFolder), false, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(result) = this.actionable_result(cx) {
                                             reveal_path(&result.path);
@@ -1583,15 +1608,14 @@ impl FastFind {
                                     })),
                             )
                             .child(
-                                control("copy-selected", "Copy path", false, palette).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                control("copy-selected", t(Key::CopyPath), false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(result) = this.actionable_result(cx) {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 result.path.clone(),
                                             ));
                                         }
-                                    }),
-                                ),
+                                    })),
                             ),
                     )
                     .when(mode == SearchMode::FullText, |detail| {
@@ -1605,7 +1629,7 @@ impl FastFind {
                                     result
                                         .snippet
                                         .as_deref()
-                                        .unwrap_or("Content match · preview unavailable")
+                                        .unwrap_or(t(Key::ContentMatchUnavailable))
                                         .replace(['\n', '\r'], " "),
                                 ),
                         )
@@ -1633,12 +1657,11 @@ impl FastFind {
                         self.conn.is_none() && self.pending.is_none() && !self.searching,
                         |d| {
                             d.child(
-                                control("retry-connect", "Try again", false, palette).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                control("retry-connect", t(Key::TryAgain), false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.recovery_attempted = false;
                                         this.reconnect(cx);
-                                    }),
-                                ),
+                                    })),
                             )
                         },
                     ),
@@ -1687,17 +1710,20 @@ impl FastFind {
                         .flex_shrink_0()
                         .gap_3()
                         .child(if !current && count > 0 {
-                            "Updating results…".to_string()
+                            t(Key::UpdatingResults).to_string()
                         } else if self.searching {
-                            "Searching…".to_string()
+                            t(Key::Searching).to_string()
                         } else {
                             status_text(count, more, nodes, self.matches, self.unranked)
                         })
                         .when(current, |d| {
                             d.child(if let Some(sample) = self.metrics.latest(revision) {
-                                format!("{:.0} ms to draw", sample.input_to_paint_ms)
+                                tf(
+                                    Key::MsToDraw,
+                                    &[&format!("{:.0}", sample.input_to_paint_ms)],
+                                )
                             } else {
-                                format!("{took:.1} ms engine")
+                                tf(Key::MsEngine, &[&format!("{took:.1}")])
                             })
                         })
                         .child(mode_label(mode)),
@@ -1712,7 +1738,7 @@ impl FastFind {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .children(hotkey.map(|k| div().text_color(palette.subtle).child(k)))
-                        .child("↑↓ · ↵ Open · Esc"),
+                        .child(t(Key::ShortcutHints)),
                 ),
         )
         .on_action(
@@ -1909,12 +1935,12 @@ fn row(
                     palette.subtle
                 })
                 .child(if r.is_dir {
-                    "Folder".to_string()
+                    t(Key::Folder).to_string()
                 } else {
                     r.size.map(human_bytes).unwrap_or_default()
                 })
                 .when(r.volume_missing, |d| {
-                    d.child(div().text_color(palette.warning).child("Offline"))
+                    d.child(div().text_color(palette.warning).child(t(Key::Offline)))
                 }),
         )
 }
@@ -1957,29 +1983,30 @@ fn parent_location(path: &str) -> String {
 /// answer and the page is where to start reading.
 fn status_text(count: usize, more: bool, nodes: usize, matches: usize, unranked: bool) -> String {
     if unranked {
-        format!(
-            "{} of {} matches · unranked",
-            num(count as u64),
-            num(matches as u64)
+        tf(
+            Key::StatusUnranked,
+            &[&num(count as u64), &num(matches as u64)],
         )
     } else {
-        format!(
-            "{}{} shown · {} indexed",
-            num(count as u64),
-            if more { "+" } else { "" },
-            num(nodes as u64)
+        tf(
+            Key::StatusShown,
+            &[
+                &num(count as u64),
+                if more { "+" } else { "" },
+                &num(nodes as u64),
+            ],
         )
     }
 }
 
 fn mode_label(mode: SearchMode) -> &'static str {
     match mode {
-        SearchMode::Filename => "filename",
+        SearchMode::Filename => t(Key::ModeFilename),
         // The user-facing word for "search inside the files", not the enum's.
         // `fulltext` is the engine's name for it; nobody types `fulltext` into
         // a launcher and expects it to mean "look at the contents".
-        SearchMode::FullText => "content",
-        SearchMode::Combined => "combined",
+        SearchMode::FullText => t(Key::ModeContent),
+        SearchMode::Combined => t(Key::ModeCombined),
     }
 }
 
@@ -1994,13 +2021,13 @@ fn mode_label(mode: SearchMode) -> &'static str {
 /// honest answer.
 fn empty_state(empty_query: bool, starting: bool, notice: Option<&str>) -> String {
     if starting {
-        "Starting the index — this takes a few seconds on a full disk.".to_string()
+        t(Key::EmptyStarting).to_string()
     } else if empty_query {
-        "Type to search.".to_string()
+        t(Key::EmptyTypeToSearch).to_string()
     } else if let Some(n) = notice {
         n.to_string()
     } else {
-        "No matches.".to_string()
+        t(Key::EmptyNoMatches).to_string()
     }
 }
 
@@ -2048,7 +2075,7 @@ fn open_path(path: &str) -> Result<(), String> {
     let result = Command::new("explorer").arg(path).output();
     #[cfg(all(unix, not(target_os = "macos")))]
     let result = Command::new("xdg-open").arg(path).output();
-    let output = result.map_err(|e| format!("Could not open the file: {e}"))?;
+    let output = result.map_err(|e| tf(Key::OpenFileFailed, &[&e.to_string()]))?;
     // Explorer may report a nonzero status after handing off successfully.
     // Windows needs ShellExecuteEx-based reporting in the platform follow-up.
     if output.status.success() || cfg!(target_os = "windows") {
@@ -2056,9 +2083,9 @@ fn open_path(path: &str) -> Result<(), String> {
     }
     let message = String::from_utf8_lossy(&output.stderr);
     Err(if message.trim().is_empty() {
-        "Could not open the file with its default application.".into()
+        t(Key::OpenFileDefaultFailed).into()
     } else {
-        format!("Could not open the file: {}", truncate(message.trim(), 180))
+        tf(Key::OpenFileFailed, &[&truncate(message.trim(), 180)])
     })
 }
 
@@ -2120,27 +2147,27 @@ fn open_in_terminal(path: &str) {
 /// it*, *put its name somewhere*.
 fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Reveal in Finder"
+        t(Key::MenuRevealFinder)
     } else if cfg!(target_os = "windows") {
-        "Show in Explorer"
+        t(Key::MenuShowExplorer)
     } else {
-        "Open Containing Folder"
+        t(Key::MenuOpenContainingFolder)
     }
 }
 
 fn row_menu(menu: PopupMenu, path: SharedString, name: SharedString) -> PopupMenu {
-    menu.menu("Open", Box::new(OpenFile { path: path.clone() }))
+    menu.menu(t(Key::MenuOpen), Box::new(OpenFile { path: path.clone() }))
         .menu(
             reveal_label(),
             Box::new(RevealInFinder { path: path.clone() }),
         )
         .menu(
-            "Open in Terminal",
+            t(Key::MenuOpenInTerminal),
             Box::new(OpenInTerminal { path: path.clone() }),
         )
         .separator()
-        .menu("Copy Path", Box::new(CopyPath { text: path }))
-        .menu("Copy Name", Box::new(CopyName { text: name }))
+        .menu(t(Key::MenuCopyPath), Box::new(CopyPath { text: path }))
+        .menu(t(Key::MenuCopyName), Box::new(CopyName { text: name }))
 }
 
 /// A daemon connection that is being established on another thread.
@@ -2196,12 +2223,12 @@ enum Connect {
 /// spinning disk would be slower than that.
 fn start_daemon(db: &Path) -> Result<Conn, String> {
     let bin = cli_binary()?;
-    std::fs::create_dir_all(db).map_err(|e| format!("Cannot open the index folder: {e}"))?;
+    std::fs::create_dir_all(db).map_err(|e| tf(Key::CannotOpenIndexFolder, &[&e.to_string()]))?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(db.join("service.log"))
-        .map_err(|e| format!("Cannot write the index service log: {e}"))?;
+        .map_err(|e| tf(Key::CannotWriteServiceLog, &[&e.to_string()]))?;
     let mut child = Command::new(&bin)
         .arg("serve")
         .arg("--db")
@@ -2210,7 +2237,7 @@ fn start_daemon(db: &Path) -> Result<Conn, String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(log))
         .spawn()
-        .map_err(|e| format!("Cannot start the index service: {e}"))?;
+        .map_err(|e| tf(Key::CannotStartService, &[&e.to_string()]))?;
 
     // 90 s. The daemon's own first act is to reconcile the disk, and the index
     // it is reconciling is now every disk rather than one folder.
@@ -2228,13 +2255,10 @@ fn start_daemon(db: &Path) -> Result<Conn, String> {
             .flatten()
             .is_some_and(|status| !status.success())
         {
-            return Err(
-                "The index service could not start. Try again or rebuild the index in Settings."
-                    .into(),
-            );
+            return Err(t(Key::ServiceCouldNotStart).into());
         }
     }
-    Err("The index could not be opened. Try again or rebuild it in Settings.".to_string())
+    Err(t(Key::IndexCouldNotOpen).to_string())
 }
 
 fn cli_binary() -> Result<PathBuf, String> {
@@ -2242,7 +2266,7 @@ fn cli_binary() -> Result<PathBuf, String> {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(exe_name())))
         .filter(|bin| bin.exists())
-        .ok_or_else(|| "The indexing component is missing. Reinstall FastFind.".to_string())
+        .ok_or_else(|| t(Key::IndexingComponentMissing).to_string())
 }
 
 fn control(
@@ -2537,7 +2561,8 @@ mod scroll_pages {
     /// test. `conn: None` is also what keeps `maybe_page` from sending: this
     /// test is about the scroll reaching the decision, not about the wire.
     pub(super) fn one_page(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::SearchPlaceholder)));
         let (first_run_tx, first_run_rx) = async_channel::unbounded();
         FastFind {
             conn: None,
@@ -2644,7 +2669,8 @@ mod first_run_flow {
     /// A view with a first-run panel and no connection, built field by field:
     /// `FastFind::new` would call `connect_or_start`, which can spawn a daemon.
     pub(super) fn with_panel(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::SearchPlaceholder)));
         let (first_run_tx, first_run_rx) = async_channel::unbounded();
         FastFind {
             conn: None,
@@ -3572,7 +3598,7 @@ mod onboarding_keyboard {
         vx.update(|window, cx| window.render_frame(cx));
         vx.update(|window, cx| window.render_frame(cx));
         vx.update(|window, _| {
-            let checkbox = window.find_by_label(first_run::CONTENT_LABEL);
+            let checkbox = window.find_by_label(first_run::content_label());
             assert_eq!(checkbox.focused(), Some(true));
             assert!(checkbox.visible());
         });

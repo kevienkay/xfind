@@ -4648,6 +4648,10 @@ fn cmd_config(argv: &[String]) -> i32 {
                 println!("  (absent — defaults apply)");
             }
             println!("  theme = {}", cfg.theme.as_str());
+            println!(
+                "  language = {}",
+                cfg.language.as_deref().unwrap_or("system (default)")
+            );
             match &cfg.hotkey {
                 Some(h) => println!("  hotkey = {h}"),
                 None => println!("  hotkey = (default)"),

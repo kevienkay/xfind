@@ -7,7 +7,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub const CANCELLED: &str = "Indexing stopped. Saved indexes are kept; you can retry when ready.";
+use crate::i18n::{t, tf, Key};
+
+/// Why a job ended early. A function, not a constant, so the message is in the
+/// language the window is in when the job stops.
+pub fn cancelled() -> &'static str {
+    t(Key::Cancelled)
+}
 
 pub fn run(
     command: &mut Command,
@@ -15,13 +21,13 @@ pub fn run(
     mut line: impl FnMut(&str) -> bool,
 ) -> Result<ExitStatus, String> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(CANCELLED.into());
+        return Err(cancelled().into());
     }
     let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Could not start indexing: {e}"))?;
+        .map_err(|e| tf(Key::CouldNotStartIndexing, &[&e.to_string()]))?;
     let stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = mpsc::sync_channel(8);
     let reader = std::thread::spawn(move || {
@@ -34,25 +40,25 @@ pub fn run(
     let result = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
-            break Err(CANCELLED.into());
+            break Err(cancelled().into());
         }
         match rx.recv_timeout(Duration::from_millis(40)) {
             Ok(Ok(value)) => {
                 if !line(&value) {
                     let _ = child.kill();
-                    break Err(CANCELLED.into());
+                    break Err(cancelled().into());
                 }
             }
             Ok(Err(error)) => {
                 let _ = child.kill();
-                break Err(format!("Could not read indexing progress: {error}"));
+                break Err(tf(Key::CouldNotReadProgress, &[&error.to_string()]));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(error) => {
                     let _ = child.kill();
-                    break Err(format!("Could not wait for indexing: {error}"));
+                    break Err(tf(Key::CouldNotWaitIndexing, &[&error.to_string()]));
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -70,8 +76,8 @@ mod tests {
     #[test]
     fn cancellation_stops_a_silent_child_and_reaps_it() {
         use std::sync::Arc;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let signal = cancelled.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        let signal = flag.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             signal.store(true, Ordering::Relaxed);
@@ -80,11 +86,11 @@ mod tests {
         let start = std::time::Instant::now();
         let result = run(
             Command::new("sh").args(["-c", "exec sleep 30"]),
-            &cancelled,
+            &flag,
             |_| true,
         );
         thread.join().unwrap();
-        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(result.unwrap_err(), cancelled());
         assert!(start.elapsed() < Duration::from_secs(3));
     }
     #[test]

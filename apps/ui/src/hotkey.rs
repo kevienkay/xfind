@@ -26,6 +26,8 @@ use async_channel::Receiver;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
+use crate::i18n::{tf, Key};
+
 /// ⌘⇧Space on macOS, Ctrl+Shift+Space elsewhere.
 ///
 /// Both are the launcher convention on their platform, and neither is claimed
@@ -60,13 +62,19 @@ impl Hotkey {
             .is_ok_and(|session| session.eq_ignore_ascii_case("wayland"))
             || std::env::var_os("WAYLAND_DISPLAY").is_some()
         {
-            return Err("Global shortcuts are not available on Wayland yet. Add a desktop shortcut to launch FastFind.".into());
+            return Err(tf(Key::WaylandUnsupported, &[]));
         }
-        let hotkey = HotKey::from_str(spec).map_err(|e| format!("hotkey {spec:?}: {e}"))?;
-        let manager = GlobalHotKeyManager::new().map_err(|e| format!("hotkey manager: {e}"))?;
+        let hotkey = HotKey::from_str(spec).map_err(|e| {
+            tf(
+                Key::HotkeyInvalidSpec,
+                &[&format!("{spec:?}"), &e.to_string()],
+            )
+        })?;
+        let manager =
+            GlobalHotKeyManager::new().map_err(|e| tf(Key::HotkeyManager, &[&e.to_string()]))?;
         manager
             .register(hotkey)
-            .map_err(|e| format!("cannot register {spec}: {e}"))?;
+            .map_err(|e| tf(Key::HotkeyCannotRegister, &[spec, &e.to_string()]))?;
 
         let (tx, rx) = async_channel::unbounded();
         let active_id = Arc::new(AtomicU32::new(hotkey.id()));
@@ -87,7 +95,7 @@ impl Hotkey {
                     }
                 }
             })
-            .map_err(|e| format!("hotkey thread: {e}"))?;
+            .map_err(|e| tf(Key::HotkeyThread, &[&e.to_string()]))?;
 
         Ok(Self {
             manager,
@@ -142,16 +150,17 @@ impl Hotkey {
     }
 
     pub fn set_spec(&mut self, spec: &str) -> Result<(), String> {
-        let key = HotKey::from_str(spec).map_err(|e| format!("Invalid shortcut: {e}"))?;
+        let key =
+            HotKey::from_str(spec).map_err(|e| tf(Key::ShortcutInvalid, &[&e.to_string()]))?;
         if key == self.key {
             return Ok(());
         }
         self.manager
             .register(key)
-            .map_err(|e| format!("Shortcut unavailable: {e}"))?;
+            .map_err(|e| tf(Key::ShortcutUnavailable, &[&e.to_string()]))?;
         if let Err(e) = self.manager.unregister(self.key) {
             let _ = self.manager.unregister(key);
-            return Err(format!("Could not change shortcut: {e}"));
+            return Err(tf(Key::ShortcutChangeFailed, &[&e.to_string()]));
         }
         self.active_id.store(key.id(), Ordering::Relaxed);
         self.key = key;
