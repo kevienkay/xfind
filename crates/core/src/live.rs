@@ -145,7 +145,7 @@ impl<'a> Mutator<'a> {
                 self.snap.tombs = self.snap.tombs.saturating_sub(1);
             }
             self.snap.table.name[i] = nid;
-            self.snap.table.size[i] = size;
+            self.snap.table.size.set(i, size);
             self.snap.table.set_mtime(node, mtime);
             self.snap.table.set_ctime(node, ctime);
             self.snap.table.set_attrs(
@@ -254,7 +254,7 @@ impl<'a> Mutator<'a> {
             return false;
         };
         let i = node as usize;
-        self.snap.table.size[i] = size;
+        self.snap.table.size.set(i, size);
         self.snap.table.set_mtime(node, mtime);
         if let Some(a) = attrs {
             self.snap.table.set_attrs(node, a);
@@ -433,7 +433,7 @@ impl LiveIndex {
                 Row {
                     node: h.node,
                     path: g.path_of(h.node),
-                    size: g.table.size[i],
+                    size: g.table.size.get(i),
                     mtime: g.table.mtime_at(h.node),
                     attrs: g.table.attrs_of(h.node),
                     score: h.score,
@@ -761,6 +761,6 @@ mod tests {
             m.finish()
         });
         assert_eq!(m.delta, 0);
-        assert_eq!(live.read(|s| s.table.size[3]), 999);
+        assert_eq!(live.read(|s| s.table.size.get(3)), 999);
     }
 }

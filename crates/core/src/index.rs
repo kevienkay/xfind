@@ -22,6 +22,8 @@
 //! a decode on the query path, which is why `substring_candidates` still starts
 //! by materialising the rarest list once and then streams the rest into an
 //! intersection — the merge is linear either way, and the decode is sequential.
+//! Dense lists use a bitmap when it is smaller; intersecting those is a bit
+//! membership test per candidate, without scanning or decoding the dense list.
 
 use crate::model::{NameId, NodeId};
 use crate::namepool::NamePool;
@@ -80,6 +82,7 @@ fn build_ngram(names: &NamePool, n: usize) -> (Vec<TriEntry>, Vec<u8>, u32) {
         postings += count;
         rows.push(TriEntry { key, count, at });
     }
+    adapt_postings(&mut rows, &mut bytes, names.len());
     (rows, bytes, postings)
 }
 
@@ -127,6 +130,105 @@ pub(crate) struct TriEntry {
     /// `u32` because the arena is 47 MB now and would need 4 GB of postings to
     /// overflow — an index that large would have run out of `NodeId` first.
     pub at: u32,
+}
+
+// N-gram keys use at most 24 bits. The high bit tags a dense bitmap without
+// widening every row or restricting the number of names to 31 bits.
+pub(crate) const BITMAP: u32 = 1 << 31;
+impl TriEntry {
+    pub(crate) fn gram(&self) -> u32 {
+        self.key & !BITMAP
+    }
+    pub(crate) fn is_bitmap(&self) -> bool {
+        self.key & BITMAP != 0
+    }
+}
+
+/// Compact in place, so converting an old snapshot never keeps a second copy
+/// of its entire posting arena. Only lists smaller as a bitmap are converted.
+fn adapt_postings(rows: &mut [TriEntry], bytes: &mut Vec<u8>, names: usize) {
+    let bitmap_len = names.div_ceil(8);
+    let mut write = 0;
+    for i in 0..rows.len() {
+        let start = rows[i].at as usize;
+        let end = end_of(rows, bytes, i);
+        let bitmap = if !rows[i].is_bitmap() && bitmap_len < end - start {
+            bitmap_from_varints(&bytes[start..end], bitmap_len, names, rows[i].count)
+        } else {
+            None
+        };
+        rows[i].at = write as u32;
+        if let Some(bitmap) = bitmap {
+            bytes[write..write + bitmap_len].copy_from_slice(&bitmap);
+            rows[i].key |= BITMAP;
+            write += bitmap_len;
+        } else {
+            bytes.copy_within(start..end, write);
+            write += end - start;
+        }
+    }
+    bytes.truncate(write);
+    bytes.shrink_to_fit();
+}
+
+fn bitmap_from_varints(bytes: &[u8], len: usize, names: usize, count: u32) -> Option<Vec<u8>> {
+    let mut bitmap = vec![0u8; len];
+    let (mut p, mut prev, mut seen) = (0, 0u32, 0u32);
+    while p < bytes.len() {
+        let (mut delta, mut shift) = (0u32, 0u32);
+        loop {
+            let b = *bytes.get(p)?;
+            p += 1;
+            if shift > 28 || (shift == 28 && b > 15) {
+                return None;
+            }
+            delta |= ((b & 127) as u32) << shift;
+            if b < 128 {
+                break;
+            }
+            shift += 7;
+        }
+        let node = prev.checked_add(delta)?;
+        if node as usize >= names || (seen > 0 && node <= prev) {
+            return None;
+        }
+        bitmap[node as usize / 8] |= 1 << (node % 8);
+        prev = node;
+        seen += 1;
+    }
+    (seen == count).then_some(bitmap)
+}
+
+#[derive(Clone, Copy)]
+struct Posting<'a> {
+    count: u32,
+    bytes: &'a [u8],
+    bitmap: bool,
+}
+impl Posting<'_> {
+    fn decode(self) -> Vec<u32> {
+        if !self.bitmap {
+            return decode_list(self.bytes, self.count);
+        }
+        let mut out = Vec::with_capacity(self.count as usize);
+        for (i, &byte) in self.bytes.iter().enumerate() {
+            let mut bits = byte;
+            while bits != 0 {
+                out.push((i * 8 + bits.trailing_zeros() as usize) as u32);
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+    fn intersect(self, acc: &[u32]) -> Vec<u32> {
+        if !self.bitmap {
+            return intersect_stream(acc, self.bytes);
+        }
+        acc.iter()
+            .copied()
+            .filter(|&n| self.bytes[n as usize / 8] & (1 << (n % 8)) != 0)
+            .collect()
+    }
 }
 
 #[inline]
@@ -272,14 +374,16 @@ impl NameIndex {
         names: &NamePool,
         table: &FileTable,
         sorted: Vec<NameId>,
-        tri: Vec<TriEntry>,
-        tri_bytes: Vec<u8>,
+        mut tri: Vec<TriEntry>,
+        mut tri_bytes: Vec<u8>,
         postings: u32,
-        bi: Vec<TriEntry>,
-        bi_bytes: Vec<u8>,
+        mut bi: Vec<TriEntry>,
+        mut bi_bytes: Vec<u8>,
         bi_postings: u32,
     ) -> Self {
         let (by_name_offsets, by_name_ids) = build_by_name(table, names.len());
+        adapt_postings(&mut tri, &mut tri_bytes, sorted.len());
+        adapt_postings(&mut bi, &mut bi_bytes, sorted.len());
         Self {
             by_name_offsets,
             by_name_ids,
@@ -317,16 +421,18 @@ impl NameIndex {
 
     /// The trigram key at position `i`, for diagnostics.
     pub fn trigram_at(&self, i: usize) -> u32 {
-        self.tri[i].key
+        self.tri[i].gram()
     }
 
     /// The decoded posting list at position `i`, for diagnostics.
     pub fn posting_list(&self, i: usize) -> Vec<u32> {
         let e = &self.tri[i];
-        decode_list(
-            &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)],
-            e.count,
-        )
+        Posting {
+            count: e.count,
+            bytes: &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)],
+            bitmap: e.is_bitmap(),
+        }
+        .decode()
     }
 
     /// Encoded size of the posting list at position `i`, for diagnostics.
@@ -445,24 +551,26 @@ impl NameIndex {
     /// never truncated or dropped to save memory: doing so would turn a query
     /// into a false negative, not a slow answer.
     #[inline]
-    fn postings(&self, key: u32) -> Option<(u32, &[u8])> {
-        let i = self.tri.binary_search_by(|t| t.key.cmp(&key)).ok()?;
+    fn postings(&self, key: u32) -> Option<Posting<'_>> {
+        let i = self.tri.binary_search_by(|t| t.gram().cmp(&key)).ok()?;
         let e = &self.tri[i];
-        Some((
-            e.count,
-            &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)],
-        ))
+        Some(Posting {
+            count: e.count,
+            bytes: &self.tri_bytes[e.at as usize..end_of(&self.tri, &self.tri_bytes, i)],
+            bitmap: e.is_bitmap(),
+        })
     }
 
     /// The same lookup against the bigram table.
     #[inline]
-    fn bigram_posting(&self, key: u32) -> Option<(u32, &[u8])> {
-        let i = self.bi.binary_search_by(|t| t.key.cmp(&key)).ok()?;
+    fn bigram_posting(&self, key: u32) -> Option<Posting<'_>> {
+        let i = self.bi.binary_search_by(|t| t.gram().cmp(&key)).ok()?;
         let e = &self.bi[i];
-        Some((
-            e.count,
-            &self.bi_bytes[e.at as usize..end_of(&self.bi, &self.bi_bytes, i)],
-        ))
+        Some(Posting {
+            count: e.count,
+            bytes: &self.bi_bytes[e.at as usize..end_of(&self.bi, &self.bi_bytes, i)],
+            bitmap: e.is_bitmap(),
+        })
     }
 
     /// Candidate name ids for a substring needle, sorted ascending.
@@ -490,14 +598,14 @@ impl NameIndex {
             // corpus, which is 52 ms on a full disk and the first thing anyone
             // types.
             return Some(match self.bigram_posting(bigram(needle[0], needle[1])) {
-                Some((count, bytes)) => decode_list(bytes, count),
+                Some(posting) => posting.decode(),
                 // Absent from the corpus, which proves zero matches the same
                 // way a missing trigram does.
                 None => Vec::new(),
             });
         }
         let limit = needle.len().min(MAX_NEEDLE_TRIGRAMS);
-        let mut lists: Vec<(u32, &[u8])> = Vec::with_capacity(limit - 2);
+        let mut lists: Vec<Posting<'_>> = Vec::with_capacity(limit - 2);
         for w in 0..=limit - 3 {
             let key = trigram(needle[w], needle[w + 1], needle[w + 2]);
             match self.postings(key) {
@@ -509,13 +617,13 @@ impl NameIndex {
         // Rarest first: the accumulator starts as small as the corpus allows,
         // and every later intersection can only shrink it. This is the one
         // place `count` has to be exact, and it is.
-        lists.sort_unstable_by_key(|(count, _)| *count);
-        let mut acc = decode_list(lists[0].1, lists[0].0);
-        for (_, bytes) in &lists[1..] {
+        lists.sort_unstable_by_key(|p| p.count);
+        let mut acc = lists[0].decode();
+        for posting in &lists[1..] {
             if acc.is_empty() {
                 break;
             }
-            acc = intersect_stream(&acc, bytes);
+            acc = posting.intersect(&acc);
         }
         Some(acc)
     }
@@ -567,6 +675,44 @@ fn build_by_name(table: &FileTable, n_names: usize) -> (Vec<u32>, Vec<NodeId>) {
 mod tests {
     use super::*;
     use crate::model::ATTR_DIRECTORY;
+
+    #[test]
+    fn dense_postings_preserve_decoding_intersection_and_repeated_compaction() {
+        let mut bytes = Vec::new();
+        let mut rows = Vec::new();
+        let lists = [vec![0, 17, 63], (0..65).collect(), vec![2, 64]];
+        for (key, list) in lists.iter().enumerate() {
+            rows.push(TriEntry {
+                key: key as u32,
+                count: list.len() as u32,
+                at: bytes.len() as u32,
+            });
+            let mut prev = 0;
+            for &v in list {
+                write_varint(&mut bytes, v - prev);
+                prev = v;
+            }
+        }
+        let before = bytes.len();
+        adapt_postings(&mut rows, &mut bytes, 65);
+        assert!(rows[1].is_bitmap());
+        assert!(!rows[0].is_bitmap());
+        assert!(bytes.len() < before);
+        for _ in 0..2 {
+            for (i, expected) in lists.iter().enumerate() {
+                let posting = Posting {
+                    count: rows[i].count,
+                    bytes: &bytes[rows[i].at as usize..end_of(&rows, &bytes, i)],
+                    bitmap: rows[i].is_bitmap(),
+                };
+                assert_eq!(&posting.decode(), expected);
+                let acc = [0, 2, 17, 63, 64];
+                let want: Vec<_> = acc.into_iter().filter(|v| expected.contains(v)).collect();
+                assert_eq!(posting.intersect(&acc), want);
+            }
+            adapt_postings(&mut rows, &mut bytes, 65);
+        }
+    }
 
     fn fixture() -> (NamePool, FileTable, NameIndex) {
         let mut names = NamePool::new();

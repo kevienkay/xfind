@@ -16,6 +16,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE4.md`](docs/PHASE4.md) — 宽查询：`a` 11.8 ms → 3.8 ms，`path:node_modules` 1.71 ms → 405 µs（并且推翻了"需要上界剪枝"这个判断）
 - [`docs/PHASE5.md`](docs/PHASE5.md) — 全文：Tantivy + CJK bigram，3,000 文件 445 ms / 9.1 MB，查询 ~300 µs；三个静默 bug
 - [`docs/PHASE6.md`](docs/PHASE6.md) — 常驻服务：`chrome` 17 ms → **22 µs**（加载 16.8 ms vs 搜索 0.06 ms），`a` 3.87 ms
+- [`docs/MEMORY.md`](docs/MEMORY.md) — 内存优化：338 万节点上减少约 51 MB 分配；搜索延迟、快照兼容与复现方法
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
 - [`docs/PHASE9.md`](docs/PHASE9.md) — 迁移到 gpui-kit：nightly 工具链、虚拟列表的四个布局坑、按键绑定先于事件监听
@@ -164,12 +165,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 319 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 324 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 33 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 319 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 33 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 324 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

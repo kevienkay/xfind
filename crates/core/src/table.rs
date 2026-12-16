@@ -5,8 +5,8 @@
 //! predicate scan streams 13 bytes per file instead of 56, which is roughly a
 //! 4x reduction in memory bandwidth — the dominant cost of a substring scan.
 //!
-//! Per node: 8 (frn) + 4 (parent) + 4 (name) + 8 (size) + 4 (mtime) + 4 (ctime)
-//! + 2 (attrs) + 1 (flags) + 1 (depth) = 36 bytes, plus the interned name
+//! Per node: 8 (frn) + 4 (parent) + 4 (name) + 4 (size) + 4 (mtime) + 4 (ctime)
+//! + 2 (attrs) + 1 (flags) + 1 (depth) = 32 bytes, plus overflow sizes and the interned name
 //! amortized once per *unique* name. Times are seconds since the epoch in a
 //! u32 (1970..2106); attributes are the low 16 bits.
 
@@ -175,7 +175,7 @@ pub struct FileTable {
     pub frn: Vec<u64>,
     pub parent: Vec<NodeId>,
     pub name: Vec<NameId>,
-    pub size: Vec<u64>,
+    pub size: crate::sizes::SizeColumn,
     /// Stored as seconds since the epoch; see [`crate::model::encode_time`].
     /// A timestamp outside 1970..2106 is stored as unknown.
     pub mtime: Vec<u32>,
@@ -204,7 +204,7 @@ impl FileTable {
             frn: Vec::with_capacity(n),
             parent: Vec::with_capacity(n),
             name: Vec::with_capacity(n),
-            size: Vec::with_capacity(n),
+            size: crate::sizes::SizeColumn::with_capacity(n),
             mtime: Vec::with_capacity(n),
             ctime: Vec::with_capacity(n),
             attrs: Vec::with_capacity(n),
@@ -227,7 +227,7 @@ impl FileTable {
             frn: Vec::new(),
             parent: Vec::new(),
             name: Vec::new(),
-            size: Vec::new(),
+            size: crate::sizes::SizeColumn::new(),
             mtime: Vec::new(),
             ctime: Vec::new(),
             attrs: Vec::new(),
@@ -337,7 +337,7 @@ impl FileTable {
         (self.frn.capacity() * 8)
             + (self.parent.capacity() * 4)
             + (self.name.capacity() * 4)
-            + (self.size.capacity() * 8)
+            + self.size.heap_bytes()
             + (self.mtime.capacity() * 4)
             + (self.ctime.capacity() * 4)
             + (self.attrs.capacity() * 2)
@@ -603,7 +603,7 @@ pub fn apply_layout(table: &mut FileTable, layout: &DfsLayout) -> Vec<(NodeId, u
             table.frn[i],
             layout.parent[new],
             table.name[i],
-            table.size[i],
+            table.size.get(i),
             table.mtime_at(old),
             table.ctime_at(old),
             table.attrs_of(old),
@@ -690,7 +690,7 @@ pub fn compact(table: &mut FileTable, roots: &[NodeId]) -> (FileTable, Vec<Optio
             table.frn[node],
             NODE_NONE,
             table.name[node],
-            table.size[node],
+            table.size.get(node),
             table.mtime_at(node as NodeId),
             table.ctime_at(node as NodeId),
             table.attrs_of(node as NodeId),

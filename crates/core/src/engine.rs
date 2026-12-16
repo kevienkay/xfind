@@ -56,7 +56,7 @@ pub struct Stats {
     /// The name bytes themselves.
     pub name_arena_bytes: usize,
     /// The arena *plus* the three arrays that make a name id and a name string
-    /// reachable: offsets (8 bytes a name), hashes (8) and the open-addressed
+    /// reachable: offsets (4 bytes a name plus a sentinel), hashes (4) and the open-addressed
     /// bucket table (about 10.7, since it is sized at twice the count).
     ///
     /// These used to be counted nowhere, so `total_bytes` reported 23% less
@@ -438,7 +438,7 @@ impl IndexBuilder {
         if let Some(node) = self.table.node_for_frn(frn) {
             let i = node as usize;
             self.table.name[i] = nid;
-            self.table.size[i] = size;
+            self.table.size.set(i, size);
             self.table.set_mtime(node, mtime);
             self.table.set_ctime(node, ctime);
             self.table.set_attrs(node, attrs);

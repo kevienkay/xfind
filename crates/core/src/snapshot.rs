@@ -6,18 +6,17 @@
 //! header   "FFSN" | u32 version | u32 volume_id | u64 generation
 //!          | i64 built_at | u8 sep
 //! names    u32 arena_len | arena bytes
-//!          u32 count      | (u32 off, u32 len) * count
+//!          u32 count      | u32 offsets[count + 1]
 //! table    u32 count      | frn u64* | parent u32* | name u32*
-//!                         | size u64* | mtime u32* | ctime u32*
-//!                         | attrs u16* | flags u8*
+//!                         | size u32* | u32 large_count | (u32 node, u64 size)*
+//!                         | mtime u32* | ctime u32* | attrs u16* | flags u8* | depth u8*
 //! roots    u32 count      | node u32*
 //! delta    u32 count      | node u32*
 //! subtree  u32 count      | (u32 dir, u32 end) * count
 //! sorted   u32 count      | name_id u32*
-//! trigram  u32 keys       | u32 keys* | u32 offsets (keys+1)*
-//!                         | u32 ids   | u32 ids*
-//! bigram   u32 keys       | u32 keys* | u32 offsets (keys+1)*
-//!                         | u32 ids   | u32 ids*
+//! trigram  u32 keys       | (u32 key, u32 count, u32 offset)*
+//!          u32 byte_count | posting bytes (key's high bit selects bitmap)
+//! bigram   same layout as trigram
 //! ```
 //!
 //! Derived state (`NamePool` hashes, `FrnMap`, `ChildrenIndex`) is *not* stored:
@@ -35,9 +34,9 @@ use crate::table::FileTable;
 use crate::Error;
 
 const MAGIC: &[u8; 4] = b"FFSN";
-/// v7 narrows the timestamp and attribute columns (u32/u16). v6 is still read
-/// and converted on load, so upgrading does not force an 85-second rebuild.
-pub const SNAPSHOT_VERSION: u32 = 7;
+/// v8 stores name offsets, compact sizes and adaptive n-gram postings.
+/// v6/v7 are converted on load without rescanning the filesystem.
+pub const SNAPSHOT_VERSION: u32 = 8;
 /// The last layout before the narrowed columns.
 const SNAPSHOT_VERSION_V6: u32 = 6;
 
@@ -86,23 +85,25 @@ pub fn write_snapshot<W: Write>(snap: &Snapshot, w: &mut W) -> Result<(), Error>
     w.write_all(&snap.built_at.to_le_bytes())?;
     w.write_all(&[snap.sep])?;
 
-    let (arena, spans) = snap.names.raw_parts();
+    let (arena, offsets) = snap.names.raw_parts();
     put_u32(w, arena.len() as u32)?;
     w.write_all(arena)?;
-    put_u32(w, spans.len() as u32)?;
-    for &(off, len) in spans {
-        w.write_all(&off.to_le_bytes())?;
-        w.write_all(&len.to_le_bytes())?;
-    }
+    put_u32(w, snap.names.len() as u32)?;
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
+    put_u32s(w, offsets, &mut buf)?;
 
     let t = &snap.table;
     let n = t.len();
-    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
     put_u32(w, n as u32)?;
     put_u64s(w, &t.frn, &mut buf)?;
     put_u32s(w, &t.parent, &mut buf)?;
     put_u32s(w, &t.name, &mut buf)?;
-    put_u64s(w, &t.size, &mut buf)?;
+    put_u32s(w, t.size.small(), &mut buf)?;
+    put_u32(w, t.size.large().len() as u32)?;
+    for &(node, size) in t.size.large() {
+        put_u32(w, node)?;
+        w.write_all(&size.to_le_bytes())?;
+    }
     put_u32s(w, &t.mtime, &mut buf)?;
     put_u32s(w, &t.ctime, &mut buf)?;
     put_u16s(w, &t.attrs, &mut buf)?;
@@ -224,7 +225,7 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
         return Err(Error::Corrupt("bad magic"));
     }
     let version = r.u32()?;
-    if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V6 {
+    if !matches!(version, 6 | 7 | SNAPSHOT_VERSION) {
         return Err(Error::Corrupt("snapshot version mismatch"));
     }
     let v6 = version == SNAPSHOT_VERSION_V6;
@@ -236,14 +237,37 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     let arena_len = r.u32()? as usize;
     let arena = r.take(arena_len)?.to_vec();
     let span_count = r.u32()? as usize;
-    let mut spans = Vec::with_capacity(span_count);
-    for _ in 0..span_count {
-        let off = r.u32()?;
-        let len = r.u32()?;
-        spans.push((off, len));
+    let offsets = if version >= 8 {
+        read_u32s(
+            r,
+            span_count
+                .checked_add(1)
+                .ok_or(Error::Corrupt("name count overflow"))?,
+        )?
+    } else {
+        let mut offsets = Vec::with_capacity(span_count + 1);
+        offsets.push(0u32);
+        for _ in 0..span_count {
+            let off = r.u32()?;
+            let len = r.u32()?;
+            if offsets.last() != Some(&off) {
+                return Err(Error::Corrupt("non-contiguous name spans"));
+            }
+            offsets.push(
+                off.checked_add(len)
+                    .ok_or(Error::Corrupt("name span overflow"))?,
+            );
+        }
+        offsets
+    };
+    if offsets.first() != Some(&0)
+        || offsets.last().copied() != Some(arena_len as u32)
+        || offsets.windows(2).any(|w| w[0] > w[1])
+    {
+        return Err(Error::Corrupt("invalid name offsets"));
     }
     mark("header+names-read");
-    let names = NamePool::from_raw(arena, spans);
+    let names = NamePool::from_raw(arena, offsets);
     mark("namepool-hash");
 
     let n = r.u32()? as usize;
@@ -253,7 +277,42 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     table.frn = read_u64s(r, n)?;
     table.parent = read_u32s(r, n)?;
     table.name = read_u32s(r, n)?;
-    table.size = read_u64s(r, n)?;
+    table.size = if version >= 8 {
+        let small = read_u32s(r, n)?;
+        let count = r.u32()? as usize;
+        if count > n {
+            return Err(Error::Corrupt("too many large sizes"));
+        }
+        let mut large = Vec::with_capacity(count);
+        for _ in 0..count {
+            let node = r.u32()?;
+            let value = r.u64()?;
+            if node as usize >= n
+                || small[node as usize] != crate::sizes::LARGE
+                || large.last().is_some_and(|&(prev, _)| prev >= node)
+                || value < crate::sizes::LARGE as u64
+                || value == crate::model::SIZE_UNKNOWN
+            {
+                return Err(Error::Corrupt("invalid large size"));
+            }
+            large.push((node, value));
+        }
+        if small.iter().filter(|&&v| v == crate::sizes::LARGE).count() != count {
+            return Err(Error::Corrupt("missing large sizes"));
+        }
+        crate::sizes::SizeColumn::from_parts(small, large)
+    } else {
+        let mut sizes = crate::sizes::SizeColumn::with_capacity(n);
+        let mut buf = [0u8; READ_CHUNK];
+        for start in (0..n).step_by(READ_CHUNK / 8) {
+            let k = (n - start).min(READ_CHUNK / 8);
+            r.fill(&mut buf[..k * 8])?;
+            for chunk in buf[..k * 8].chunks_exact(8) {
+                sizes.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+        }
+        sizes
+    };
     if v6 {
         // The pre-narrowing layout stored i64 times and a u32 attribute word.
         // Convert in place: the old column is read, then dropped before the next.
@@ -307,6 +366,8 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     let (bi, bi_postings) = read_rows(r)?;
     let bytes_len = r.u32()? as usize;
     let bi_bytes = r.take(bytes_len)?.to_vec();
+    validate_postings(&tri, &tri_bytes, sorted_count, version)?;
+    validate_postings(&bi, &bi_bytes, sorted_count, version)?;
 
     // by_name CSR: rebuilt from the table, cheaper than a second 40 MB section.
     mark("sorted+ngram-read");
@@ -342,6 +403,46 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
     // replaced.
     snap.drop_orphan_roots();
     Ok(snap)
+}
+
+fn validate_postings(
+    rows: &[TriEntry],
+    bytes: &[u8],
+    names: usize,
+    version: u32,
+) -> Result<(), Error> {
+    if rows.is_empty() {
+        return if bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Corrupt("orphan postings"))
+        };
+    }
+    if rows[0].at != 0 {
+        return Err(Error::Corrupt("invalid posting offset"));
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let end = rows.get(i + 1).map_or(bytes.len(), |r| r.at as usize);
+        if end > bytes.len()
+            || row.at as usize > end
+            || row.count as usize > names
+            || row.gram() > 0x00ff_ffff
+            || (version < 8 && row.is_bitmap())
+            || (i > 0 && rows[i - 1].gram() >= row.gram())
+        {
+            return Err(Error::Corrupt("invalid posting row"));
+        }
+        if row.is_bitmap() {
+            let data = &bytes[row.at as usize..end];
+            if data.len() != names.div_ceil(8)
+                || data.iter().map(|b| b.count_ones() as usize).sum::<usize>() != row.count as usize
+                || (names % 8 != 0 && data.last().is_some_and(|&b| b >> (names % 8) != 0))
+            {
+                return Err(Error::Corrupt("invalid posting bitmap"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ io ----
@@ -501,4 +602,118 @@ fn read_i64s(r: &mut R, n: usize) -> Result<Vec<i64>, Error> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use crate::{IndexBuilder, ATTR_DIRECTORY, SIZE_UNKNOWN};
+
+    // Emit the actual v6/v7 wire layout, rather than changing just a version
+    // byte on a v8 snapshot. Single-byte names have no n-gram postings.
+    fn legacy(snap: &Snapshot, version: u32) -> Vec<u8> {
+        let mut current = Vec::new();
+        write_snapshot(snap, &mut current).unwrap();
+        let (arena, offsets) = snap.names.raw_parts();
+        let t = &snap.table;
+        let table_end = 29
+            + 4
+            + arena.len()
+            + 4
+            + offsets.len() * 4
+            + 4
+            + t.len() * 32
+            + 4
+            + t.size.large().len() * 12;
+        let mut out = current[..29].to_vec();
+        out[4..8].copy_from_slice(&version.to_le_bytes());
+        let mut scratch = Vec::new();
+        put_u32(&mut out, arena.len() as u32).unwrap();
+        out.extend_from_slice(arena);
+        put_u32(&mut out, snap.names.len() as u32).unwrap();
+        for pair in offsets.windows(2) {
+            put_u32(&mut out, pair[0]).unwrap();
+            put_u32(&mut out, pair[1] - pair[0]).unwrap();
+        }
+        put_u32(&mut out, t.len() as u32).unwrap();
+        put_u64s(&mut out, &t.frn, &mut scratch).unwrap();
+        put_u32s(&mut out, &t.parent, &mut scratch).unwrap();
+        put_u32s(&mut out, &t.name, &mut scratch).unwrap();
+        put_u64s(&mut out, &t.size.iter().collect::<Vec<_>>(), &mut scratch).unwrap();
+        for col in [&t.mtime, &t.ctime] {
+            if version == 6 {
+                for &v in col {
+                    out.extend_from_slice(&crate::model::decode_time(v).to_le_bytes());
+                }
+            } else {
+                put_u32s(&mut out, col, &mut scratch).unwrap();
+            }
+        }
+        if version == 6 {
+            for &v in &t.attrs {
+                put_u32(&mut out, v as u32).unwrap();
+            }
+        } else {
+            put_u16s(&mut out, &t.attrs, &mut scratch).unwrap();
+        }
+        out.extend_from_slice(&t.flags);
+        out.extend_from_slice(&t.depth);
+        out.extend_from_slice(&current[table_end..]);
+        out
+    }
+
+    #[test]
+    fn old_snapshots_and_v8_preserve_sizes_names_and_incremental_growth() {
+        let mut b = IndexBuilder::new(8, 1, b'/');
+        b.upsert(1, 1, "/", SIZE_UNKNOWN, 123, 123, ATTR_DIRECTORY);
+        for (i, size) in [0, u32::MAX as u64, 1u64 << 40, u64::MAX - 1]
+            .into_iter()
+            .enumerate()
+        {
+            b.upsert(
+                i as u64 + 2,
+                1,
+                &((b'a' + i as u8) as char).to_string(),
+                size,
+                123,
+                123,
+                0,
+            );
+        }
+        let snap = b.finish();
+        let mut current = Vec::new();
+        write_snapshot(&snap, &mut current).unwrap();
+        for bytes in [legacy(&snap, 6), legacy(&snap, 7), current] {
+            let mut loaded = read_snapshot(&bytes).unwrap();
+            assert_eq!(
+                loaded.table.size.iter().collect::<Vec<_>>(),
+                snap.table.size.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(loaded.names.get(0), b"/");
+            assert_eq!(loaded.table.mtime_at(0), 123);
+            let id = loaded.names.intern(b"new.txt");
+            assert_eq!(loaded.names.get(id), b"new.txt");
+            let mut migrated = Vec::new();
+            write_snapshot(&loaded, &mut migrated).unwrap();
+            let again = read_snapshot(&migrated).unwrap();
+            assert_eq!(again.names.get(id), b"new.txt");
+            assert_eq!(
+                again.table.size.iter().collect::<Vec<_>>(),
+                snap.table.size.iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_bitmap_rows_are_rejected() {
+        let row = TriEntry {
+            key: crate::index::BITMAP | 1,
+            count: 1,
+            at: 0,
+        };
+        assert!(validate_postings(&[row], &[1], 9, 8).is_err());
+        assert!(validate_postings(&[row], &[0, 2], 9, 8).is_err());
+        assert!(validate_postings(&[row], &[0, 1], 9, 8).is_ok());
+        assert!(validate_postings(&[row], &[0, 1], 9, 7).is_err());
+    }
 }

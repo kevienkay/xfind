@@ -11,8 +11,8 @@
 //! Layout:
 //! ```text
 //! arena   : [u8]                      all unique names, back to back
-//! spans   : [(offset: u32, len: u32)] name_id -> slice of arena
-//! hashes  : [u64]                     name_id -> hash (probe + fast compare)
+//! offsets : [u32]                     name_id -> arena range (one sentinel)
+//! hashes  : [u32]                     name_id -> hash (probe + fast compare)
 //! buckets : [u32]                     open-addressed table, 0 = empty, else name_id+1
 //! ```
 //!
@@ -34,16 +34,22 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NamePool {
     arena: Vec<u8>,
-    spans: Vec<(u32, u32)>,
+    offsets: Vec<u32>,
     /// 32-bit hashes. The hash only narrows the probe; an exact byte compare
     /// still decides equality, so a collision costs one comparison and never a
     /// wrong answer. Half the bytes of the u64 column: 6 MB at 1.6M names.
     hashes: Vec<u32>,
     buckets: Vec<u32>,
     mask: usize,
+}
+
+impl Default for NamePool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NamePool {
@@ -53,9 +59,11 @@ impl NamePool {
 
     pub fn with_capacity(n: usize) -> Self {
         let cap = (n.max(16) * 2).next_power_of_two();
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0);
         Self {
             arena: Vec::with_capacity(n * 16),
-            spans: Vec::with_capacity(n),
+            offsets,
             hashes: Vec::with_capacity(n),
             buckets: vec![0; cap],
             mask: cap - 1,
@@ -63,11 +71,11 @@ impl NamePool {
     }
 
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.offsets.len() - 1
     }
 
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.len() == 0
     }
 
     pub fn arena_bytes(&self) -> usize {
@@ -76,8 +84,8 @@ impl NamePool {
 
     #[inline]
     pub fn get(&self, id: NameId) -> &[u8] {
-        let (off, len) = self.spans[id as usize];
-        &self.arena[off as usize..(off + len) as usize]
+        let i = id as usize;
+        &self.arena[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 
     #[inline]
@@ -90,7 +98,8 @@ impl NamePool {
     /// `(offset, len)` of a name inside the arena, for zero-copy path building.
     #[inline]
     pub fn span(&self, id: NameId) -> (u32, u32) {
-        self.spans[id as usize]
+        let i = id as usize;
+        (self.offsets[i], self.offsets[i + 1] - self.offsets[i])
     }
 
     #[inline]
@@ -121,16 +130,16 @@ impl NamePool {
             idx = (idx + 1) & self.mask;
         }
 
-        let id = self.spans.len() as NameId;
+        let id = self.len() as NameId;
         debug_assert!(id != NAME_NONE);
-        let off = self.arena.len() as u32;
         self.arena.extend_from_slice(name);
-        self.spans.push((off, name.len() as u32));
+        self.offsets
+            .push(u32::try_from(self.arena.len()).expect("name arena exceeds 4 GiB"));
         self.hashes.push(h);
         self.buckets[idx] = id + 1;
 
         // Keep the load factor below 0.7.
-        if self.spans.len() * 10 > self.buckets.len() * 7 {
+        if self.len() * 10 > self.buckets.len() * 7 {
             self.rehash();
         }
         id
@@ -153,10 +162,10 @@ impl NamePool {
     }
 
     fn rehash(&mut self) {
-        let cap = (self.spans.len() * 2).next_power_of_two();
+        let cap = (self.len() * 2).next_power_of_two();
         self.buckets = vec![0; cap];
         self.mask = cap - 1;
-        for id in 0..self.spans.len() {
+        for id in 0..self.len() {
             let h = self.hashes[id];
             let mut idx = (h as usize) & self.mask;
             while self.buckets[idx] != 0 {
@@ -170,14 +179,14 @@ impl NamePool {
     /// they are not stored in the snapshot).
     pub fn rebuild_index(&mut self) {
         self.hashes.clear();
-        self.hashes.reserve(self.spans.len());
-        for id in 0..self.spans.len() {
+        self.hashes.reserve(self.len());
+        for id in 0..self.len() {
             self.hashes.push(hash_bytes(self.get(id as NameId)) as u32);
         }
-        let cap = (self.spans.len().max(16) * 2).next_power_of_two();
+        let cap = (self.len().max(16) * 2).next_power_of_two();
         self.buckets = vec![0; cap];
         self.mask = cap - 1;
-        for id in 0..self.spans.len() {
+        for id in 0..self.len() {
             let h = self.hashes[id];
             let mut idx = (h as usize) & self.mask;
             while self.buckets[idx] != 0 {
@@ -190,7 +199,7 @@ impl NamePool {
     /// Release growth overshoot after a bulk build.
     pub fn shrink(&mut self) {
         self.arena.shrink_to_fit();
-        self.spans.shrink_to_fit();
+        self.offsets.shrink_to_fit();
         self.hashes.shrink_to_fit();
         // The bucket table is the one array `shrink_to_fit` cannot help: there is
         // no "fit" for a power of two chosen from the count. It only overshoots
@@ -202,7 +211,7 @@ impl NamePool {
         // is not ideal". A real index measures load 0.37 with slots at the
         // smallest power of two above twice the names, so a rebuild there frees
         // nothing and costs a full re-probe of every name.
-        if self.buckets.capacity() > (self.spans.len().max(16) * 4).next_power_of_two() {
+        if self.buckets.capacity() > (self.len().max(16) * 4).next_power_of_two() {
             self.rehash();
         }
         // Then put back the headroom `shrink_to_fit` just destroyed. This is not
@@ -222,17 +231,17 @@ impl NamePool {
     /// or four times the minimum, and the two are indistinguishable in the byte
     /// count.
     pub fn bucket_stats(&self) -> (usize, usize) {
-        (self.buckets.len(), self.spans.len())
+        (self.buckets.len(), self.len())
     }
 
     pub fn heap_bytes(&self) -> usize {
         self.arena.capacity()
-            + self.spans.capacity() * 8
+            + self.offsets.capacity() * 4
             + self.hashes.capacity() * 4
             + self.buckets.capacity() * 4
     }
 
-    /// The four allocations separately: `(arena, spans, hashes, buckets)`.
+    /// The four allocations separately: `(arena, offsets, hashes, buckets)`.
     ///
     /// `heap_bytes` answers "how much", and that number is not actionable on its
     /// own: 106 MB of "hash" could be offsets that are too wide, hashes that
@@ -241,7 +250,7 @@ impl NamePool {
     pub fn parts_bytes(&self) -> (usize, usize, usize, usize) {
         (
             self.arena.capacity(),
-            self.spans.capacity() * 8,
+            self.offsets.capacity() * 4,
             self.hashes.capacity() * 4,
             self.buckets.capacity() * 4,
         )
@@ -249,14 +258,14 @@ impl NamePool {
 
     // ---- serialization helpers (used by snapshot.rs) ----
 
-    pub(crate) fn raw_parts(&self) -> (&[u8], &[(u32, u32)]) {
-        (&self.arena, &self.spans)
+    pub(crate) fn raw_parts(&self) -> (&[u8], &[u32]) {
+        (&self.arena, &self.offsets)
     }
 
-    pub(crate) fn from_raw(arena: Vec<u8>, spans: Vec<(u32, u32)>) -> Self {
+    pub(crate) fn from_raw(arena: Vec<u8>, offsets: Vec<u32>) -> Self {
         let mut pool = Self {
             arena,
-            spans,
+            offsets,
             hashes: Vec::new(),
             buckets: Vec::new(),
             mask: 0,
@@ -284,8 +293,8 @@ impl NamePool {
     /// thousands of new names on a real volume. Past that the pool doubles,
     /// which by then is a pool that has genuinely grown.
     fn reserve_headroom(&mut self) {
-        let extra = self.spans.len() / 16 + 64;
-        self.spans.reserve_exact(extra);
+        let extra = self.len() / 16 + 64;
+        self.offsets.reserve_exact(extra);
         self.hashes.reserve_exact(extra);
         // Names average 30 bytes on the machine this was measured on; the arena
         // gets the same proportion rather than the same count, because one byte

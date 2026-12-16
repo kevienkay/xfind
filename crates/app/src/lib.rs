@@ -479,7 +479,8 @@ impl Engine {
         let t = &snap.table;
         let i = node as usize;
         let name = String::from_utf8_lossy(snap.names.get(t.name[i])).into_owned();
-        let size = (t.size[i] != SIZE_UNKNOWN).then_some(t.size[i]);
+        let size = t.size.get(i);
+        let size = (size != SIZE_UNKNOWN).then_some(size);
         let mtime = t.mtime_at(node);
         let modified_at = (mtime != TIME_UNKNOWN).then_some(mtime);
         SearchResult {

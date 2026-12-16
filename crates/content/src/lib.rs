@@ -306,11 +306,15 @@ impl ContentEngine {
         };
         let fields = resolve_fields(&schema);
 
-        let state = match StateTable::load(&dir.join(STATE_FILE)) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateTable::new(),
+        // The state is a writer's change-detection cache, not query data. A
+        // daemon only needs Tantivy's reader; loading the hash table here used
+        // ~20 MiB for 195k records without serving a single query.
+        let state = match writable.then(|| StateTable::load(&dir.join(STATE_FILE))) {
+            None => StateTable::new(),
+            Some(Ok(s)) => s,
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => StateTable::new(),
             // A corrupt state file is recoverable: rebuild it by re-indexing.
-            Err(_) => StateTable::new(),
+            Some(Err(_)) => StateTable::new(),
         };
 
         Ok(Self {
@@ -350,6 +354,7 @@ impl ContentEngine {
         self.volume
     }
 
+    /// Writer's change-detection state; empty on query-only instances.
     pub fn state(&self) -> &StateTable {
         &self.state
     }
@@ -583,6 +588,9 @@ impl ContentEngine {
         size: u64,
         mtime: i64,
     ) -> Result<IndexOutcome> {
+        if !self.is_writable() {
+            return Err(ContentError::ReadOnly);
+        }
         let ext = extract::ext_of(path);
         let skipped = |s: &mut Self| {
             let mut rec = ContentIndexRecord::new(file_id, [0; 32], size, mtime);
@@ -632,6 +640,9 @@ impl ContentEngine {
 
     /// Forget a file: remove its document and its state record.
     pub fn forget(&mut self, file_id: u64) -> Result<()> {
+        if !self.is_writable() {
+            return Err(ContentError::ReadOnly);
+        }
         if self.state.remove(file_id).is_some() {
             self.remove(file_id)?;
         }
@@ -640,6 +651,9 @@ impl ContentEngine {
 
     /// Persist the state table without forcing a Tantivy commit.
     pub fn save_state(&self) -> Result<()> {
+        if !self.is_writable() {
+            return Err(ContentError::ReadOnly);
+        }
         self.state.save(&self.dir.join(STATE_FILE))?;
         Ok(())
     }
@@ -874,6 +888,9 @@ mod tests {
         let dir = tmpdir("readonly");
         let mut writer = ContentEngine::open(&dir, 1, 16 << 20).unwrap();
         writer.upsert(&doc(1, "a.txt", "alpha")).unwrap();
+        let mut rec = ContentIndexRecord::new(1, [7; 32], 12, 123);
+        rec.status = IndexStatus::Indexed;
+        writer.state.put(rec);
         writer.commit().unwrap();
 
         let reader = ContentEngine::open_read_only(&dir, 1).expect("no writer, no lock");
@@ -881,6 +898,20 @@ mod tests {
         // And the reader must not be able to write, rather than silently
         // accepting a document nobody will ever see.
         let mut reader = reader;
+        assert!(
+            reader.state().is_empty(),
+            "queries must not retain the writer's state"
+        );
+        assert!(matches!(reader.save_state(), Err(ContentError::ReadOnly)));
+        assert!(matches!(reader.forget(1), Err(ContentError::ReadOnly)));
+        assert!(matches!(
+            reader.index_file(1, &dir.join("a.txt"), 12, 123),
+            Err(ContentError::ReadOnly)
+        ));
+        assert_eq!(
+            StateTable::load(&dir.join(STATE_FILE)).unwrap().get(1),
+            Some(&rec)
+        );
         assert!(matches!(
             reader.upsert(&doc(2, "b.txt", "beta")),
             Err(ContentError::ReadOnly)

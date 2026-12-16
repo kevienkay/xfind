@@ -30,6 +30,7 @@ pub mod live;
 pub mod model;
 pub mod namepool;
 pub mod query;
+pub mod sizes;
 pub mod snapshot;
 pub mod table;
 

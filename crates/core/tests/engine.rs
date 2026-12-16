@@ -6,6 +6,60 @@ use fastfind_core::{search, snapshot, IndexBuilder, Query, Snapshot};
 
 const DIR: u32 = ATTR_DIRECTORY;
 
+#[test]
+fn compact_sizes_match_scalar_predicates_including_large_files_and_unknown() {
+    use fastfind_core::{eval_node, ATTR_HIDDEN};
+    let mut b = IndexBuilder::new(16, 1, b'/');
+    b.upsert(1, 1, "/", SIZE_UNKNOWN, 0, 0, DIR);
+    for (i, size) in [
+        0,
+        1,
+        u32::MAX as u64 - 2,
+        u32::MAX as u64 - 1,
+        u32::MAX as u64,
+        1u64 << 40,
+        u64::MAX - 1,
+        SIZE_UNKNOWN,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.upsert(
+            i as u64 + 2,
+            1,
+            &format!("f{i}"),
+            size,
+            0,
+            0,
+            if i % 2 == 0 { ATTR_HIDDEN } else { 0 },
+        );
+    }
+    let snap = b.finish();
+    for op in ["<", "<=", ">", ">=", "="] {
+        for bound in [0, 1, u32::MAX as u64 - 1, 1u64 << 40] {
+            for shape in [
+                format!("size:{op}{bound}"),
+                format!("is:hidden size:{op}{bound}"),
+                format!("size:{op}{bound} is:hidden"),
+                format!("size:{op}{bound} | is:hidden"),
+            ] {
+                let q = Query::parse(&shape, 0);
+                let mut expected: Vec<_> = (0..snap.table.len() as u32)
+                    .filter(|&n| eval_node(&snap, &q.expr, n, q.now))
+                    .collect();
+                let mut actual: Vec<_> = search(&snap, &q, 100)
+                    .0
+                    .into_iter()
+                    .map(|h| h.node)
+                    .collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{shape}");
+            }
+        }
+    }
+}
+
 fn tree() -> Snapshot {
     let mut b = IndexBuilder::new(64, 7, b'/');
     let now = now_unix();

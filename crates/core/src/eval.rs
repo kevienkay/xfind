@@ -302,15 +302,42 @@ impl ColPred {
     ///   keeps one comparison per node.
     fn mark<const FIRST: bool>(self, t: &FileTable, now: i64, acc: &mut [u8]) {
         match self {
-            ColPred::Size(op, want) => match op {
-                // Unknown size can never satisfy a comparison; treating it as 0
-                // would make `size:<1KB` claim every Windows record.
-                CmpOp::Lt => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s < want),
-                CmpOp::Le => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s <= want),
-                CmpOp::Gt => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s > want),
-                CmpOp::Ge => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s >= want),
-                CmpOp::Eq => set::<FIRST, _>(acc, &t.size, |s| s != SIZE_UNKNOWN && s == want),
-            },
+            ColPred::Size(op, want) => {
+                // Keep the hot pass entirely u32, including the bound. Large
+                // files are rare and patched afterwards; preserve earlier AND
+                // predicates before overwriting their compact sentinels.
+                let previous: Vec<u8> = if FIRST {
+                    Vec::new()
+                } else {
+                    t.size
+                        .large()
+                        .iter()
+                        .map(|&(node, _)| acc[node as usize])
+                        .collect()
+                };
+                let col = t.size.small();
+                let valid = crate::sizes::LARGE;
+                if want < valid as u64 {
+                    let bound = want as u32;
+                    match op {
+                        CmpOp::Lt => set::<FIRST, _>(acc, col, |s| s < bound),
+                        CmpOp::Le => set::<FIRST, _>(acc, col, |s| s <= bound),
+                        CmpOp::Gt => set::<FIRST, _>(acc, col, |s| s < valid && s > bound),
+                        CmpOp::Ge => set::<FIRST, _>(acc, col, |s| s < valid && s >= bound),
+                        CmpOp::Eq => set::<FIRST, _>(acc, col, |s| s == bound),
+                    }
+                } else {
+                    match op {
+                        CmpOp::Lt | CmpOp::Le => set::<FIRST, _>(acc, col, |s| s < valid),
+                        _ => set::<FIRST, _>(acc, col, |_| false),
+                    }
+                }
+                for (i, &(node, size)) in t.size.large().iter().enumerate() {
+                    let passes = op.test_u64(size, want) as u8;
+                    acc[node as usize] = if FIRST { passes } else { previous[i] & passes };
+                }
+            }
+
             ColPred::Modified(spec) => match spec {
                 TimeSpec::Age(op, secs) => {
                     time_mask::<FIRST>(acc, &t.mtime, op, secs, |ts| now - ts)
@@ -651,7 +678,7 @@ impl Ctx<'_> {
             }
             Matcher::Ext(p) => p.matches(snap.ext_of(node)),
             Matcher::Size(op, want) => {
-                let size = t.size[i];
+                let size = t.size.get(i);
                 size != SIZE_UNKNOWN && op.test_u64(size, *want)
             }
             Matcher::Time(field, spec) => {

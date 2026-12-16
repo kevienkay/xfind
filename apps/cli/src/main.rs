@@ -2240,7 +2240,7 @@ fn survey_text(snap: &Snapshot, from: u32, hi: u32) -> (usize, u64) {
             name,
         ))) {
             count += 1;
-            let size = snap.table.size[i];
+            let size = snap.table.size.get(i);
             if size != SIZE_UNKNOWN {
                 bytes += size;
             }
@@ -2701,7 +2701,7 @@ fn cmd_content(argv: &[String]) -> i32 {
             }
             considered += 1;
             let path = snap.path_of(node);
-            let size = snap.table.size[i];
+            let size = snap.table.size.get(i);
             let mtime = snap.table.mtime_at(node);
             match engine.index_file(snap.table.frn[i], Path::new(&path), size, mtime) {
                 Ok(fastfind_content::IndexOutcome::Indexed) => {
@@ -2904,7 +2904,7 @@ fn cmd_stats(argv: &[String]) -> i32 {
         let n = s.names.max(1) as f64;
         let (slots, names) = snap.names.bucket_stats();
         println!(
-            "  parts     arena {:.1} B/name · spans {:.1} · hashes {:.1} · buckets {:.1}",
+            "  parts     arena {:.1} B/name · offsets {:.1} · hashes {:.1} · buckets {:.1}",
             arena as f64 / n,
             spans as f64 / n,
             hashes as f64 / n,
@@ -3663,7 +3663,7 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
     let size_sum = scan(&mut || {
         let mut acc = 0u64;
         for i in 0..n {
-            acc = acc.wrapping_add(t.size[i]);
+            acc = acc.wrapping_add(t.size.get(i));
         }
         acc
     });
@@ -3692,7 +3692,7 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
     let mut bytes = vec![0u8; n];
     let cmp_sum = scan(&mut || {
         let mut c = 0u64;
-        for &s in t.size.iter() {
+        for s in t.size.iter() {
             if s > want {
                 c += 1;
             }
@@ -3701,7 +3701,7 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
     });
     let bits_sum = scan(&mut || {
         bits.iter_mut().for_each(|w| *w = 0);
-        for (i, &s) in t.size.iter().enumerate() {
+        for (i, s) in t.size.iter().enumerate() {
             if s > want {
                 bits[i >> 6] |= 1u64 << (i & 63);
             }
@@ -3709,7 +3709,7 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
         bits[0]
     });
     let bytes_sum = scan(&mut || {
-        for (slot, &s) in bytes.iter_mut().zip(t.size.iter()) {
+        for (slot, s) in bytes.iter_mut().zip(t.size.iter()) {
             *slot = (s != SIZE_UNKNOWN && s > want) as u8;
         }
         bytes[0] as u64
@@ -3722,12 +3722,12 @@ fn bench_columns(snap: &Snapshot, iter: usize) {
     );
     println!("{}", "-".repeat(76));
     for (label, t_ns, bytes) in [
-        ("size   (u64, 8 B/node)", size_sum, 8),
-        ("mtime  (i64, 8 B/node)", mtime_sum, 8),
-        ("attrs  (u32, 4 B/node)", attr_sum, 4),
-        ("compare only, counted", cmp_sum, 8),
-        ("compare -> bitmap", bits_sum, 8),
-        ("compare -> bytes", bytes_sum, 8),
+        ("size   (u32 + overflow)", size_sum, 4),
+        ("mtime  (u32, 4 B/node)", mtime_sum, 4),
+        ("attrs  (u16, 2 B/node)", attr_sum, 2),
+        ("compare only, counted", cmp_sum, 4),
+        ("compare -> bitmap", bits_sum, 4),
+        ("compare -> bytes", bytes_sum, 4),
     ] {
         let gbs = if t_ns == 0 {
             0.0
