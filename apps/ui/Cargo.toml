@@ -37,6 +37,14 @@ async-channel = "2"
 serde = { workspace = true }
 schemars = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Backend features are target-scoped: Linux needs a real window backend, while
+# enabling X11 on macOS pulls in libraries the macOS app must not link.
+gpui-kit = { version = "0.12", default-features = false, features = ["x11"] }
+# gpui-kit 0.12 does not forward the Wayland feature. Unify its pinned platform
+# snapshot explicitly so native Wayland sessions can open the same UI.
+gpui-platform-wayland = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["wayland"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI exposes no `Window::hide`, so the toggle goes through AppKit directly.
 # Same versions GPUI itself already links, so this adds no new build units.

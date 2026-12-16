@@ -55,6 +55,13 @@ impl Hotkey {
     /// holding the same key is the common cause, and that is worth reporting
     /// rather than crashing on.
     pub fn install(spec: &str) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if std::env::var("XDG_SESSION_TYPE")
+            .is_ok_and(|session| session.eq_ignore_ascii_case("wayland"))
+            || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            return Err("Global shortcuts are not available on Wayland yet. Add a desktop shortcut to launch FastFind.".into());
+        }
         let hotkey = HotKey::from_str(spec).map_err(|e| format!("hotkey {spec:?}: {e}"))?;
         let manager = GlobalHotKeyManager::new().map_err(|e| format!("hotkey manager: {e}"))?;
         manager

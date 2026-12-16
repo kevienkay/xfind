@@ -1,0 +1,64 @@
+name: Desktop UI
+
+on:
+  pull_request:
+    paths: &ui-paths
+      - 'apps/ui/**'
+      - 'crates/app/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ui.yml'
+  push:
+    branches: [main]
+    paths: *ui-paths
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      # Reads the pinned nightly from rust-toolchain.toml; the backend workflow
+      # remains on stable. Windows builds resources with the runner's MSVC SDK.
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-ui-${{ matrix.os }}
+      - name: Install Linux window and font libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev libvulkan-dev libssl-dev
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+          if ! xcrun --sdk macosx metal -v; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Test desktop interactions
+        run: cargo test --locked -p fastfind-ui --bin fastfind-ui
+      - name: Build UI and companion CLI
+        run: cargo build --locked --release -p fastfind-ui -p fastfind
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            target/release/fastfind-ui
+            target/release/fastfind
+            target/release/fastfind-ui.exe
+            target/release/fastfind.exe
+          if-no-files-found: error

@@ -18,6 +18,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/PHASE6.md`](docs/PHASE6.md) — 常驻服务：`chrome` 17 ms → **22 µs**（加载 16.8 ms vs 搜索 0.06 ms），`a` 3.87 ms
 - [`docs/MEMORY.md`](docs/MEMORY.md) — 内存优化：338 万节点上减少约 51 MB 分配；搜索延迟、快照兼容与复现方法
 - [`docs/MMAP-DEFAULT.md`](docs/MMAP-DEFAULT.md) — 守护进程默认 mmap：私有 backing、安全回退和最新实测
+- [`docs/UI-EXPERIENCE.md`](docs/UI-EXPERIENCE.md) — 新界面、交互改进及三平台适配的进度与验收
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
@@ -61,6 +62,8 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 守护进程默认使用私有 mmap 倒排存储，索引重建后会自动恢复映射。`fastfind stats` 的 `daemon` 行显示运行中服务实际映射的字节数；`fastfind serve --heap` 可手动回退。映射准备失败时继续用 heap 搜索，并记录原因。
 
 窗口右上角的 **Settings** 可以添加索引目录、重建索引、建立正文索引、查看正文状态、排除目录和修改全局热键。修改排除目录后会自动重建索引，保存热键后立即生效。重建期间窗口显示当前任务，结束后自动恢复搜索。
+
+**Settings → Appearance** 可选择跟随系统、浅色或深色，立即生效并自动保存。结果列表单击选中，双击或 Enter 打开；连续输入时暂留的旧结果会淡化且不可打开。也可使用 `fastfind config theme system`（或 `light` / `dark`），下次打开窗口时生效。
 
 设置仍放在索引旁的 `~/.fastfind/config`，命令行也可以修改，注释和手写的行会保留：
 
@@ -169,12 +172,12 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 341 项
+cargo test --workspace --exclude fastfind-ui --all-targets   # 本机 343 项
 cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 33 项测试（`cargo test -p fastfind-ui`）。单实例、交接与 IPC 这些「会出错就整条链路都错」的部分在 `crates/app`，属于上面那 341 项，CI 三平台每次 push 都跑。Windows 目标的 UI 检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 39 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 343 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

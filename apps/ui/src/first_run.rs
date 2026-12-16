@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use gpui_kit::prelude::*;
-use gpui_kit::{div, rgb, App, Window};
+use gpui_kit::{div, App, Window};
 
 /// How much of the disk to index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,6 +494,7 @@ pub const CONTENT_LABEL: &str = "Also search inside files";
 /// click handlers it takes are the same shape a test can record.
 pub fn render(
     panel: &Panel,
+    palette: crate::appearance::Palette,
     root: Option<&Path>,
     // `Rc<dyn Fn>` rather than a generic: there are two scope buttons and the
     // callback is shared between them, and GPUI's own listeners are not `Clone`
@@ -524,17 +525,17 @@ pub fn render(
                 .rounded_md()
                 .border_1()
                 .border_color(if selected {
-                    rgb(0x3b82f6)
+                    palette.accent
                 } else {
-                    rgb(0x232733)
+                    palette.border
                 })
                 .bg(if selected {
-                    rgb(0x16202f)
+                    palette.selected
                 } else {
-                    rgb(0x15181f)
+                    palette.surface
                 })
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(0x1b2130)))
+                .hover(|d| d.bg(palette.hover))
                 .on_click(move |_, window, cx| on_scope(scope, window, cx))
                 // The accessible name is the visible one: a test that looks
                 // for "The whole disk" is then looking at what a person sees,
@@ -544,16 +545,16 @@ pub fn render(
                     div()
                         .text_sm()
                         .text_color(if selected {
-                            rgb(0xe6e8ec)
+                            palette.text
                         } else {
-                            rgb(0xb9c0cd)
+                            palette.muted
                         })
                         .child(scope.label()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x8b93a7))
+                        .text_color(palette.subtle)
                         .child(scope.detail()),
                 ),
         );
@@ -565,15 +566,15 @@ pub fn render(
         .py_2()
         .rounded_md()
         .bg(if panel.running {
-            rgb(0x232733)
+            palette.border
         } else {
-            rgb(0x2563eb)
+            palette.accent
         })
         .text_sm()
         .text_color(if panel.running {
-            rgb(0x6b7280)
+            palette.subtle
         } else {
-            rgb(0xffffff)
+            palette.on_accent
         })
         .child(if panel.running {
             "Indexing…"
@@ -586,7 +587,7 @@ pub fn render(
     if !panel.running {
         start = start
             .cursor_pointer()
-            .hover(|d| d.bg(rgb(0x1d4ed8)))
+            .hover(|d| d.bg(palette.accent))
             .on_click(move |_, window, cx| on_start(window, cx));
     }
 
@@ -597,17 +598,17 @@ pub fn render(
         .child(
             div()
                 .text_lg()
-                .text_color(rgb(0xe6e8ec))
+                .text_color(palette.text)
                 .child(panel.phase.heading()),
         )
-        .child(div().text_sm().text_color(rgb(0x8b93a7)).child(
+        .child(div().text_sm().text_color(palette.subtle).child(
             "Choose where to search. FastFind builds the index once, then follows file changes.",
         ))
         .child(scopes)
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x5f6a7d))
+                .text_color(palette.subtle)
                 .child(format!("Will index: {root_line}")),
         );
 
@@ -633,17 +634,17 @@ pub fn render(
                 .rounded_sm()
                 .border_1()
                 .border_color(if checked {
-                    rgb(0x3b82f6)
+                    palette.accent
                 } else {
-                    rgb(0x2f3644)
+                    palette.border
                 })
                 .bg(if checked {
-                    rgb(0x2563eb)
+                    palette.accent
                 } else {
-                    rgb(0x15181f)
+                    palette.surface
                 })
                 .text_xs()
-                .text_color(rgb(0xffffff))
+                .text_color(palette.on_accent)
                 .child(if checked { "✓" } else { "" }),
         )
         .child(
@@ -655,23 +656,23 @@ pub fn render(
                     div()
                         .text_sm()
                         .text_color(if panel.running {
-                            rgb(0x6b7280)
+                            palette.subtle
                         } else {
-                            rgb(0xe6e8ec)
+                            palette.text
                         })
                         .child(CONTENT_LABEL),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x8b93a7))
+                        .text_color(palette.subtle)
                         .child("Search the text in documents, notes and code. This adds a second indexing pass."),
                 ),
         );
     if !panel.running {
         toggle = toggle
             .cursor_pointer()
-            .hover(|d| d.bg(rgb(0x1b2130)))
+            .hover(|d| d.bg(palette.hover))
             .on_click(move |_, window, cx| on_content(window, cx));
     }
     body = body.child(toggle);
@@ -689,7 +690,7 @@ pub fn render(
                     .items_center()
                     .gap_3()
                     .child(
-                        div().flex_1().text_xs().text_color(rgb(0xd97757)).child(
+                        div().flex_1().text_xs().text_color(palette.warning).child(
                             "Without Full Disk Access, protected folders are indexed as empty.",
                         ),
                     )
@@ -700,11 +701,11 @@ pub fn render(
                             .py_1()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(0x2f3644))
+                            .border_color(palette.border)
                             .text_xs()
-                            .text_color(rgb(0xb9c0cd))
+                            .text_color(palette.muted)
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(0x1b2130)))
+                            .hover(|d| d.bg(palette.hover))
                             .on_click(move |_, window, cx| on_privacy(window, cx))
                             .aria_label("Open Privacy settings")
                             .child("Open Privacy settings"),
@@ -728,9 +729,9 @@ pub fn render(
                     .text_ellipsis()
                     .text_xs()
                     .text_color(if panel.failed.is_some() {
-                        rgb(0xf87171)
+                        palette.danger
                     } else {
-                        rgb(0x8b93a7)
+                        palette.subtle
                     })
                     .child(panel.status_line()),
             ),

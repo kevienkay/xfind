@@ -4647,6 +4647,7 @@ fn cmd_config(argv: &[String]) -> i32 {
             if !path.exists() {
                 println!("  (absent — defaults apply)");
             }
+            println!("  theme = {}", cfg.theme.as_str());
             match &cfg.hotkey {
                 Some(h) => println!("  hotkey = {h}"),
                 None => println!("  hotkey = (default)"),

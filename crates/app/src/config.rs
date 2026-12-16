@@ -33,7 +33,13 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "config";
 
 /// Keys this build understands.
-const KNOWN: &[&str] = &["hotkey", "content-interval", "save-interval", "exclude"];
+const KNOWN: &[&str] = &[
+    "hotkey",
+    "content-interval",
+    "save-interval",
+    "exclude",
+    "theme",
+];
 
 /// Keys that may appear more than once, in order.
 const REPEATABLE: &[&str] = &["exclude"];
@@ -49,8 +55,37 @@ pub fn known() -> &'static [&'static str] {
     KNOWN
 }
 
+/// Desktop appearance; the engine only preserves the preference.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Config {
+    pub theme: Appearance,
     /// The summoning key, in the syntax `global-hotkey` parses:
     /// `cmd+shift+space`, `ctrl+alt+f`.
     pub hotkey: Option<String>,
@@ -86,6 +121,10 @@ impl Config {
         let mut out = Self::default();
         for (key, value) in entries(text) {
             match key.as_str() {
+                "theme" => match Appearance::parse(&value) {
+                    Some(theme) => out.theme = theme,
+                    None => out.unknown.push(format!("theme={value}")),
+                },
                 "hotkey" => out.hotkey = Some(value),
                 // A value that is not a number is reported as unknown rather
                 // than silently read as zero: `content-interval = 30s` would
@@ -193,6 +232,9 @@ pub fn set(db: &Path, key: &str, value: &str) -> Result<PathBuf, String> {
             KNOWN.join(", ")
         ));
     }
+    if key == "theme" && Appearance::parse(value).is_none() {
+        return Err("theme must be system, light or dark".into());
+    }
     let path = path(db);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
@@ -276,6 +318,32 @@ pub fn clear_excludes(db: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_defaults_and_invalid_values_are_reported() {
+        assert_eq!(Config::parse("").theme, Appearance::System);
+        for (value, expected) in [
+            ("system", Appearance::System),
+            ("LIGHT", Appearance::Light),
+            ("dark", Appearance::Dark),
+        ] {
+            let cfg = Config::parse(&format!("theme = {value}"));
+            assert_eq!(cfg.theme, expected);
+            assert!(cfg.unknown.is_empty());
+        }
+        let invalid = Config::parse("theme = midnight");
+        assert_eq!(invalid.theme, Appearance::System);
+        assert_eq!(invalid.unknown, ["theme=midnight"]);
+    }
+
+    #[test]
+    fn invalid_appearance_does_not_replace_existing_preferences() {
+        let db = std::env::temp_dir().join(format!("ff-theme-{}", std::process::id()));
+        set(&db, "theme", "light").unwrap();
+        assert!(set(&db, "theme", "midnight").is_err());
+        assert_eq!(Config::load(&db).theme, Appearance::Light);
+        std::fs::remove_dir_all(db).unwrap();
+    }
 
     #[test]
     fn comments_and_blank_lines_are_not_settings() {

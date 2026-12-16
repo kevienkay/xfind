@@ -5,6 +5,7 @@
 //! reading content snippets never blocks text input. A revision prevents an
 //! older reply from replacing the current query.
 
+mod appearance;
 mod first_run;
 mod hotkey;
 mod settings;
@@ -16,25 +17,30 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+use appearance::Palette;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, IconName, Theme, ThemeMode};
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
+use gpui_kit::Focusable;
 use gpui_kit::{
-    div, px, rgb, size, uniform_list, App, Bounds, ClipboardItem, Context, Entity, KeyBinding,
+    div, px, size, uniform_list, App, Bounds, ClipboardItem, Context, Entity, KeyBinding,
     ScrollStrategy, SharedString, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
 };
 
 use fastfind_app::ipc::{Conn, Request};
 use fastfind_app::paths::{default_db, find_index_dir, has_native};
 use fastfind_app::single;
-use fastfind_app::{MatchedField, SearchMode, SearchResult};
+#[cfg(test)]
+use fastfind_app::MatchedField;
+use fastfind_app::{SearchMode, SearchResult};
 
 use hotkey::Hotkey;
 
-const ROW: f32 = 26.0;
+const ROW: f32 = 58.0;
+const CONTENT_ROW: f32 = 80.0;
 
 /// How many rows one request returns.
 ///
@@ -57,7 +63,15 @@ const PREFETCH: usize = 40;
 
 gpui_kit::actions!(
     fastfind,
-    [MoveUp, MoveDown, OpenSelected, Dismiss, ToggleMode]
+    [
+        MoveUp,
+        MoveDown,
+        PageUp,
+        PageDown,
+        OpenSelected,
+        Dismiss,
+        ToggleMode
+    ]
 );
 
 // The row menu's items carry the path they act on.
@@ -101,6 +115,25 @@ struct CopyName {
     text: SharedString,
 }
 
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct SelectResult {
+    index: usize,
+    revision: u64,
+    open: bool,
+}
+
+fn bind_search_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", MoveUp, Some("Input")),
+        KeyBinding::new("down", MoveDown, Some("Input")),
+        KeyBinding::new("pageup", PageUp, Some("Input")),
+        KeyBinding::new("pagedown", PageDown, Some("Input")),
+        KeyBinding::new("escape", Dismiss, Some("Input")),
+        KeyBinding::new("tab", ToggleMode, Some("Input")),
+    ]);
+}
+
 fn main() {
     let Startup {
         db,
@@ -128,16 +161,15 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            // Components read colours from the theme; without this the input
-            // renders in the light palette on our dark background.
-            Theme::change(ThemeMode::Dark, None, cx);
+            appearance::apply(fastfind_app::config::Config::load(&db).theme, None, cx);
 
             // Before the window opens, so the Dock icon never flashes. This is
             // also the only piece of UI that survives the window being hidden,
             // which is why it comes before anything that can fail: an app with
             // no Dock icon and no menu bar item cannot be quit.
-            if !tray::install() {
-                eprintln!("fastfind-ui: no menu bar item; quitting needs a terminal");
+            let tray_available = tray::install();
+            if !tray_available {
+                eprintln!("fastfind-ui: system tray unavailable; closing the window quits the app");
             }
 
             // The input binds up/down/escape/tab in its own `Input` context,
@@ -146,13 +178,7 @@ fn main() {
             // never see them. At equal context depth the later registration
             // wins, so binding after `init` takes these keys back. That
             // ordering is load-bearing.
-            cx.bind_keys([
-                KeyBinding::new("up", MoveUp, Some("Input")),
-                KeyBinding::new("down", MoveDown, Some("Input")),
-                KeyBinding::new("enter", OpenSelected, Some("Input")),
-                KeyBinding::new("escape", Dismiss, Some("Input")),
-                KeyBinding::new("tab", ToggleMode, Some("Input")),
-            ]);
+            bind_search_keys(cx);
 
             // Registered before the window exists: if the key is taken
             // (another launcher, another index) the window still opens, and
@@ -169,12 +195,12 @@ fn main() {
                 (Some(e), _) => Some(e),
                 (None, false) => Some(format!(
                     "config: unknown setting {} (known: {})",
-                    fastfind_app::config::known().join(", "),
                     unknown_settings
                         .iter()
                         .map(|k| format!("{k:?}"))
                         .collect::<Vec<_>>()
-                        .join(", ")
+                        .join(", "),
+                    fastfind_app::config::known().join(", ")
                 )),
                 (None, true) => None,
             };
@@ -190,7 +216,7 @@ fn main() {
                     // `focus: false` keeps the app from stealing the keyboard
                     // from whatever the user is doing at login — which, at
                     // login, is often typing a password.
-                    show: !hidden,
+                    show: !hidden || !tray_available,
                     focus: !hidden,
                     ..Default::default()
                 },
@@ -209,12 +235,21 @@ fn main() {
             handle
                 .update(cx, |_, window, cx| {
                     window.set_window_title(summon::TITLE);
+                    appearance::follow_system(window, cx);
+                    window
+                        .observe_window_appearance(appearance::follow_system)
+                        .detach();
                     // The close button dismisses, it does not end the app. A
                     // launcher whose red button kills the process behind the
                     // hotkey is a launcher you have to restart to use again.
-                    window.on_window_should_close(cx, |window, _cx| {
-                        summon::hide(window);
-                        false
+                    window.on_window_should_close(cx, move |window, cx| {
+                        if tray_available {
+                            summon::hide(window);
+                            false
+                        } else {
+                            cx.quit();
+                            true
+                        }
                     });
                     view.update(cx, |view, cx| view.focus_input(window, cx));
                 })
@@ -410,6 +445,7 @@ struct FastFind {
     settings: Option<settings::Settings>,
     searching: bool,
     query_revision: u64,
+    results_revision: Option<u64>,
     connection_revision: u64,
     recovery_attempted: bool,
     /// A daemon that is still starting.
@@ -509,6 +545,7 @@ impl FastFind {
             settings: None,
             searching: false,
             query_revision: 0,
+            results_revision: None,
             connection_revision: 0,
             recovery_attempted: false,
             exhausted: false,
@@ -518,8 +555,11 @@ impl FastFind {
         // Typing is the only input event that matters, and it is the one event
         // the component does emit — no per-frame string comparison.
         cx.subscribe(&this.input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.search(cx);
+            match event {
+                InputEvent::Change => this.search(cx),
+                // Let the input handle Enter first, including IME confirmation.
+                InputEvent::PressEnter { .. } => this.open_selected(cx),
+                _ => {}
             }
         })
         .detach();
@@ -693,6 +733,7 @@ impl FastFind {
 
     fn clear_results(&mut self) {
         self.results = Rc::new(Vec::new());
+        self.results_revision = None;
         self.selected = 0;
         self.scroll_to = None;
         self.matches = 0;
@@ -752,7 +793,9 @@ impl FastFind {
 
     fn search(&mut self, cx: &mut Context<Self>) {
         self.query_revision += 1;
-        self.clear_results();
+        if self.input.read(cx).value().trim().is_empty() {
+            self.clear_results();
+        }
         self.query_notice = None;
         if self.first_run.is_some()
             || self.pending.is_some()
@@ -820,6 +863,7 @@ impl FastFind {
                                 } else { warning.clone() }
                             });
                             if offset == 0 {
+                                this.results_revision = Some(revision);
                                 this.results = Rc::new(if empty_query { Vec::new() } else { resp.results });
                                 this.selected = 0;
                                 this.scroll_to = Some(0);
@@ -865,14 +909,17 @@ impl FastFind {
     }
 
     fn maybe_page(&mut self, at: usize, cx: &mut Context<Self>) {
-        if self.searching || !wants_more(self.results.len(), self.exhausted, at) {
+        if !self.results_current()
+            || self.searching
+            || !wants_more(self.results.len(), self.exhausted, at)
+        {
             return;
         }
         self.run_query(self.results.len(), cx);
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+        if !self.results_current() || self.results.is_empty() {
             return;
         }
         let last = self.results.len() - 1;
@@ -889,14 +936,77 @@ impl FastFind {
         self.maybe_page(next, cx);
     }
 
-    fn open_selected(&mut self) {
-        if let Some(r) = self
-            .results
-            .get(self.selected)
-            .filter(|r| !r.volume_missing)
+    fn page_step(&self) -> isize {
+        let list = self.list.0.borrow();
+        let height = if self.mode == SearchMode::FullText {
+            CONTENT_ROW
+        } else {
+            ROW
+        };
+        (list.base_handle.bounds().size.height / px(height))
+            .floor()
+            .max(1.0) as isize
+    }
+
+    fn results_current(&self) -> bool {
+        self.results_revision == Some(self.query_revision)
+    }
+
+    fn search_keys_allowed(&self, window: &Window, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        input.focus_handle(cx).is_focused(window) && !input.is_composing()
+    }
+
+    fn select_result(
+        &mut self,
+        action: &SelectResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.results_current()
+            || action.revision != self.query_revision
+            || action.index >= self.results.len()
         {
-            open_path(&r.path);
+            return;
         }
+        self.selected = action.index;
+        self.focus_input(window, cx);
+        if action.open {
+            self.open_selected(cx);
+        }
+        cx.notify();
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
+        if let Some(path) = self.results.get(self.selected).map(|r| r.path.clone()) {
+            self.open_file(path, cx);
+        }
+    }
+
+    fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.results_current()
+            || !self
+                .results
+                .iter()
+                .any(|r| r.path == path && !r.volume_missing)
+        {
+            return;
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { open_path(&path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.query_notice = Some(error);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_mode(&mut self, cx: &mut Context<Self>) {
@@ -928,6 +1038,12 @@ fn next_mode(mode: SearchMode) -> SearchMode {
 
 impl Render for FastFind {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = appearance::palette(cx);
+        let current = self.results_current();
+        let query = self.input.read(cx).value().to_string();
+        let revision = self.query_revision;
+        // UniformList requires equal height, including rows without a snippet.
+        let content_rows = self.mode == SearchMode::FullText;
         let nodes = self.nodes;
         let took = self.took_ms;
         let mode = self.mode;
@@ -953,7 +1069,18 @@ impl Render for FastFind {
             // scroll offset, and it is the only place the range exists.
             visible_end.set(range.end);
             range
-                .map(|i| row(i, &results[i], i == selected))
+                .map(|i| {
+                    row(
+                        i,
+                        &results[i],
+                        i == selected && current,
+                        content_rows,
+                        current,
+                        revision,
+                        palette,
+                        &query,
+                    )
+                })
                 .collect::<Vec<_>>()
         })
         .flex_1()
@@ -991,6 +1118,7 @@ impl Render for FastFind {
                 .listener(|_: &mut Self, _: &(), _window, _cx| first_run::open_privacy_settings());
             first_run::render(
                 panel,
+                palette,
                 scope_root.as_deref(),
                 std::rc::Rc::new(move |scope, window, cx| on_scope(&scope, window, cx)),
                 move |window, cx| on_content(&(), window, cx),
@@ -1004,8 +1132,8 @@ impl Render for FastFind {
                 .flex()
                 .flex_col()
                 .size_full()
-                .bg(rgb(0x111318))
-                .text_color(rgb(0xe6e8ec))
+                .bg(palette.background)
+                .text_color(palette.text)
                 .child(self.render_settings(cx))
                 .into_any_element();
         }
@@ -1014,21 +1142,72 @@ impl Render for FastFind {
                 .flex()
                 .flex_col()
                 .size_full()
-                .bg(rgb(0x111318))
-                .text_color(rgb(0xe6e8ec))
+                .bg(palette.background)
+                .text_color(palette.text)
                 .child(panel)
                 .into_any_element();
         }
+        let needs_content = notice
+            .as_deref()
+            .is_some_and(|message| message.starts_with("File contents have not been indexed"));
         let body = if count == 0 {
+            let (title, detail) = if starting {
+                (
+                    "Preparing your index",
+                    "Search will be ready after startup changes are checked.".to_string(),
+                )
+            } else if self.searching {
+                (
+                    "Searching…",
+                    "Your latest query is being processed.".to_string(),
+                )
+            } else if needs_content {
+                (
+                    "Search inside your files",
+                    "Build a file contents index to search text inside documents and code."
+                        .to_string(),
+                )
+            } else if notice.is_some() {
+                (
+                    "Search needs attention",
+                    empty_state(empty_query, starting, notice.as_deref()),
+                )
+            } else if empty_query {
+                (
+                    "Find a file. Keep your flow.",
+                    "Search by name, or switch to file contents. Try ext:pdf or path:Documents."
+                        .to_string(),
+                )
+            } else {
+                ("No matching files", "Try a shorter name, another search mode, or check your indexed folders in Settings.".to_string())
+            };
             div()
                 .flex_1()
-                .p_4()
-                .text_sm()
-                .text_color(rgb(0x6b7280))
-                .child(if self.searching {
-                    "Searching…".to_string()
-                } else {
-                    empty_state(empty_query, starting, notice.as_deref())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .child(
+                    Icon::new(IconName::Search)
+                        .size_8()
+                        .text_color(palette.subtle),
+                )
+                .child(div().text_lg().child(title))
+                .child(div().text_sm().text_color(palette.muted).child(detail))
+                .when(needs_content, |d| {
+                    d.child(
+                        control(
+                            "empty-content-settings",
+                            "Set up file contents…",
+                            false,
+                            palette,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                        ),
+                    )
                 })
                 .into_any_element()
         } else {
@@ -1040,70 +1219,93 @@ impl Render for FastFind {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x111318))
-            .text_color(rgb(0xe6e8ec))
+            .bg(palette.background)
+            .text_color(palette.text)
             .child(
-                // Search bar.
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
+                    .gap_3()
                     .px_4()
-                    .py_2()
+                    .py_3()
                     .border_b_1()
-                    .border_color(rgb(0x232733))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size_4()
-                            .text_color(rgb(0x6b7280)),
-                    )
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .child(
                         div()
-                            .flex_1()
-                            .ml_2()
-                            .child(Input::new(&self.input).appearance(false).bordered(false)),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size_5()
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().text_lg().child(
+                                    Input::new(&self.input).appearance(false).bordered(false),
+                                ),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
-                            .gap_1()
-                            .ml_2()
+                            .items_center()
+                            .justify_between()
                             .child(
-                                control("mode-filename", "Names", false)
-                                    .when(mode == SearchMode::Filename, |d| d.bg(rgb(0x263b59)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mode = SearchMode::Filename;
-                                        this.search(cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        control("mode-filename", "File names", false, palette)
+                                            .when(mode == SearchMode::Filename, |d| {
+                                                d.bg(palette.selected).text_color(palette.accent)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.mode = SearchMode::Filename;
+                                                this.search(cx);
+                                                this.focus_input(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        control("mode-content", "File contents", false, palette)
+                                            .when(mode == SearchMode::FullText, |d| {
+                                                d.bg(palette.selected).text_color(palette.accent)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.mode = SearchMode::FullText;
+                                                this.search(cx);
+                                                this.focus_input(window, cx);
+                                            })),
+                                    ),
                             )
                             .child(
-                                control("mode-content", "Contents", false)
-                                    .when(mode == SearchMode::FullText, |d| d.bg(rgb(0x263b59)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mode = SearchMode::FullText;
-                                        this.search(cx);
-                                    })),
+                                control("open-settings", "Settings", false, palette).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx)
+                                    }),
+                                ),
                             ),
-                    )
-                    .child(control("open-settings", "Settings", false).ml_2().on_click(
-                        cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                    )),
+                    ),
             )
             .child(body);
 
-        if let Some(result) = self.results.get(self.selected) {
+        if let Some(result) = self.results.get(self.selected).filter(|_| current) {
             root = root.child(
                 div()
                     .px_4()
                     .py_2()
                     .border_t_1()
-                    .border_color(rgb(0x232733))
+                    .border_color(palette.border)
                     .text_xs()
-                    .text_color(rgb(0xa8b4c8))
+                    .text_color(palette.muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .child(result.path.clone()),
             );
         }
-        if let Some(message) = notice.clone() {
+        if let Some(message) = notice.clone().filter(|_| count > 0 || self.conn.is_none()) {
             root = root.child(
                 div()
                     .flex()
@@ -1112,23 +1314,25 @@ impl Render for FastFind {
                     .px_4()
                     .py_2()
                     .border_t_1()
-                    .border_color(rgb(0x3a2226))
+                    .border_color(palette.border)
                     .child(
                         div()
                             .flex_1()
                             .text_sm()
-                            .text_color(rgb(0xfca5a5))
+                            .text_color(palette.danger)
                             .child(message),
                     )
                     .when(
                         self.conn.is_none() && self.pending.is_none() && !self.searching,
                         |d| {
-                            d.child(control("retry-connect", "Try again", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.recovery_attempted = false;
-                                    this.reconnect(cx);
-                                }),
-                            ))
+                            d.child(
+                                control("retry-connect", "Try again", false, palette).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.recovery_attempted = false;
+                                        this.reconnect(cx);
+                                    }),
+                                ),
+                            )
                         },
                     ),
             );
@@ -1146,10 +1350,10 @@ impl Render for FastFind {
                     .px_4()
                     .py_1()
                     .border_t_1()
-                    .border_color(rgb(0x3a2226))
-                    .bg(rgb(0x1c1417))
+                    .border_color(palette.border)
+                    .bg(palette.danger_surface)
                     .text_xs()
-                    .text_color(rgb(0xf87171))
+                    .text_color(palette.danger)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(truncate(&problem, 140)),
@@ -1166,17 +1370,23 @@ impl Render for FastFind {
                 .px_4()
                 .py_1()
                 .border_t_1()
-                .border_color(rgb(0x232733))
+                .border_color(palette.border)
                 .text_xs()
-                .text_color(rgb(0x8b93a7))
+                .text_color(palette.subtle)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .flex_shrink_0()
                         .gap_3()
-                        .child(status_text(count, more, nodes, self.matches, self.unranked))
-                        .child(format!("{:.1} ms", took))
+                        .child(if !current && count > 0 {
+                            "Updating results…".to_string()
+                        } else if self.searching {
+                            "Searching…".to_string()
+                        } else {
+                            status_text(count, more, nodes, self.matches, self.unranked)
+                        })
+                        .when(current, |d| d.child(format!("{:.1} ms", took)))
                         .child(mode_label(mode)),
                 )
                 .child(
@@ -1188,22 +1398,61 @@ impl Render for FastFind {
                         .gap_3()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .children(hotkey.map(|k| {
-                            div()
-                                .text_color(rgb(0x5f6a7d))
-                                .child(format!("{k} to summon"))
-                        }))
-                        .child("↑↓ ⏎ · tab · esc"),
+                        .children(hotkey.map(|k| div().text_color(palette.subtle).child(k)))
+                        .child("↑↓ · ↵ Open · Esc"),
                 ),
         )
-        .on_action(cx.listener(|this, _: &MoveDown, _window, cx| this.move_selection(1, cx)))
-        .on_action(cx.listener(|this, _: &MoveUp, _window, cx| this.move_selection(-1, cx)))
-        .on_action(cx.listener(|this, _: &OpenSelected, _window, _cx| this.open_selected()))
-        .on_action(cx.listener(|_this, _: &Dismiss, window, _cx| summon::hide(window)))
-        .on_action(cx.listener(|this, _: &ToggleMode, _window, cx| this.toggle_mode(cx)))
+        .on_action(
+            cx.listener(|this, a: &SelectResult, window, cx| this.select_result(a, window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
+            if this.search_keys_allowed(window, cx) {
+                this.move_selection(1, cx);
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
+            if this.search_keys_allowed(window, cx) {
+                this.move_selection(-1, cx);
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+            if this.search_keys_allowed(window, cx) {
+                this.move_selection(this.page_step(), cx);
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+            if this.search_keys_allowed(window, cx) {
+                this.move_selection(-this.page_step(), cx);
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &OpenSelected, _window, cx| this.open_selected(cx)))
+        .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+            if this.search_keys_allowed(window, cx) {
+                summon::hide(window);
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ToggleMode, window, cx| {
+            if this.search_keys_allowed(window, cx) {
+                this.toggle_mode(cx);
+            } else {
+                cx.propagate();
+            }
+        }))
         // The row menu. Each action names its own target, so there is no
         // "which row was clicked" state to get out of step with the list.
-        .on_action(cx.listener(|_this, a: &OpenFile, _window, _cx| open_path(&a.path)))
+        .on_action(
+            cx.listener(|this, a: &OpenFile, _window, cx| this.open_file(a.path.to_string(), cx)),
+        )
         .on_action(cx.listener(|_this, a: &RevealInFinder, _window, _cx| reveal_path(&a.path)))
         .on_action(cx.listener(|_this, a: &OpenInTerminal, _window, _cx| open_in_terminal(&a.path)))
         .on_action(cx.listener(|_this, a: &CopyPath, _window, cx| {
@@ -1216,90 +1465,168 @@ impl Render for FastFind {
     }
 }
 
-fn row(index: usize, r: &SearchResult, selected: bool) -> impl IntoElement {
-    let content_hit = r.matched.contains(&MatchedField::Content);
-    let offline = r.volume_missing;
+/// All rows in one list use the same height, even when a content snippet is absent.
+fn row(
+    index: usize,
+    r: &SearchResult,
+    selected: bool,
+    content_rows: bool,
+    current: bool,
+    revision: u64,
+    palette: Palette,
+    query: &str,
+) -> impl IntoElement {
     let path = SharedString::from(r.path.clone());
-    let full_path = path.clone();
     let menu_path = path.clone();
     let menu_name = SharedString::from(r.name.clone());
     div()
         .id(("row", index))
+        .role(gpui_kit::Role::ListItem)
+        .aria_label(r.name.clone())
+        .aria_description(r.path.clone())
+        .aria_selected(selected)
         .flex()
-        .flex_col()
-        .justify_center()
+        .items_center()
+        .gap_3()
         .w_full()
-        .h(px(if content_hit { 60.0 } else { ROW }))
+        .h(px(if content_rows { CONTENT_ROW } else { ROW }))
         .px_4()
-        .text_sm()
-        .when(selected, |d| d.bg(rgb(0x1f2e43)))
-        .hover(|d| d.bg(rgb(0x1b2433)))
-        .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
-        .on_click(move |_, _, _| {
-            if !offline {
-                open_path(&path);
+        .border_l_2()
+        .border_color(if selected {
+            palette.accent
+        } else {
+            palette.background
+        })
+        .when(selected, |d| d.bg(palette.selected))
+        .when(current, |d| {
+            d.cursor_pointer().hover(|d| d.bg(palette.hover))
+        })
+        .when(!current, |d| d.opacity(0.55))
+        .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+        .on_click(move |event, window, cx| {
+            if current {
+                window.dispatch_action(
+                    Box::new(SelectResult {
+                        index,
+                        revision,
+                        open: event.click_count() == 2,
+                    }),
+                    cx,
+                );
             }
         })
-        .context_menu(move |menu, _, _| row_menu(menu, menu_path.clone(), menu_name.clone()))
+        .context_menu(move |menu, _, _| {
+            if current {
+                row_menu(menu, menu_path.clone(), menu_name.clone())
+            } else {
+                menu
+            }
+        })
+        .child(
+            Icon::new(if r.is_dir {
+                IconName::Folder
+            } else {
+                IconName::FileText
+            })
+            .size_5()
+            .text_color(if r.is_dir {
+                palette.accent
+            } else {
+                palette.muted
+            }),
+        )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .w_full()
-                .gap_3()
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
-                        .w(px(240.0))
-                        .min_w_0()
-                        .flex_shrink_0()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(r.name.clone()),
+                        .child(
+                            gpui_kit::StyledText::new(r.name.clone()).with_highlights(
+                                literal_name_ranges(&r.name, query)
+                                    .into_iter()
+                                    .map(|range| {
+                                        (
+                                            range,
+                                            gpui_kit::HighlightStyle {
+                                                color: Some(palette.accent),
+                                                font_weight: Some(gpui_kit::FontWeight::BOLD),
+                                                ..Default::default()
+                                            },
+                                        )
+                                    }),
+                            ),
+                        ),
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.muted)
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_color(rgb(0xa1aec4))
                         .child(parent_location(&r.path)),
                 )
-                .when(offline, |d| {
-                    d.child(div().text_xs().text_color(rgb(0xfbbf24)).child("offline"))
-                })
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .flex_shrink_0()
-                        .text_right()
-                        .text_color(rgb(0x91a0b6))
-                        .child(match r.size {
-                            Some(size) if !r.is_dir => human_bytes(size),
-                            _ => String::new(),
-                        }),
-                ),
+                .when(content_rows, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.snippet)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(
+                                r.snippet
+                                    .as_deref()
+                                    .unwrap_or("Content match · preview unavailable")
+                                    .replace(['\n', '\r'], " "),
+                            ),
+                    )
+                }),
         )
-        .when(content_hit, |d| {
-            d.child(
-                div()
-                    .mt_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_xs()
-                    .text_color(rgb(0x9cbbad))
-                    .child(
-                        r.snippet
-                            .as_deref()
-                            .unwrap_or("Content match · preview unavailable")
-                            .replace(['\n', '\r'], " "),
-                    ),
-            )
-        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_1()
+                .text_xs()
+                .text_color(palette.subtle)
+                .child(if r.is_dir {
+                    "Folder".to_string()
+                } else {
+                    r.size.map(human_bytes).unwrap_or_default()
+                })
+                .when(r.volume_missing, |d| {
+                    d.child(div().text_color(palette.warning).child("Offline"))
+                }),
+        )
+}
+
+fn literal_name_ranges(name: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let query = query.trim();
+    if query.is_empty()
+        || query
+            .chars()
+            .any(|c| c.is_whitespace() || ":*?()|!\"".contains(c))
+    {
+        return Vec::new();
+    }
+    let folded = name.to_ascii_lowercase();
+    let needle = query.to_ascii_lowercase();
+    folded
+        .match_indices(&needle)
+        .map(|(start, value)| start..start + value.len())
+        .collect()
 }
 
 fn parent_location(path: &str) -> String {
@@ -1406,13 +1733,25 @@ fn num(n: u64) -> String {
     out
 }
 
-fn open_path(path: &str) {
+fn open_path(path: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(path).spawn();
+    let result = Command::new("open").arg(path).output();
     #[cfg(target_os = "windows")]
-    let _ = Command::new("explorer").arg(path).spawn();
+    let result = Command::new("explorer").arg(path).output();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(path).spawn();
+    let result = Command::new("xdg-open").arg(path).output();
+    let output = result.map_err(|e| format!("Could not open the file: {e}"))?;
+    // Explorer may report a nonzero status after handing off successfully.
+    // Windows needs ShellExecuteEx-based reporting in the platform follow-up.
+    if output.status.success() || cfg!(target_os = "windows") {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&output.stderr);
+    Err(if message.trim().is_empty() {
+        "Could not open the file with its default application.".into()
+    } else {
+        format!("Could not open the file: {}", truncate(message.trim(), 180))
+    })
 }
 
 /// Show the file in the file manager, selected.
@@ -1471,10 +1810,20 @@ fn open_in_terminal(path: &str) {
 /// Built per row rather than once, because every item carries that row's path.
 /// The order is the order of the questions a person asks: *open it*, *where is
 /// it*, *put its name somewhere*.
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Show in Explorer"
+    } else {
+        "Open Containing Folder"
+    }
+}
+
 fn row_menu(menu: PopupMenu, path: SharedString, name: SharedString) -> PopupMenu {
     menu.menu("Open", Box::new(OpenFile { path: path.clone() }))
         .menu(
-            "Reveal in Finder",
+            reveal_label(),
             Box::new(RevealInFinder { path: path.clone() }),
         )
         .menu(
@@ -1592,22 +1941,25 @@ fn control(
     id: impl Into<gpui_kit::ElementId>,
     label: &str,
     disabled: bool,
+    palette: Palette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label.to_string())
         .px_3()
         .py_1()
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x394357))
+        .border_color(palette.border)
         .text_sm()
         .text_color(if disabled {
-            rgb(0x647086)
+            palette.subtle
         } else {
-            rgb(0xdbe3f0)
+            palette.text
         })
         .when(!disabled, |d| {
-            d.cursor_pointer().hover(|d| d.bg(rgb(0x263247)))
+            d.cursor_pointer().hover(|d| d.bg(palette.hover))
         })
         .child(label.to_string())
 }
@@ -1647,13 +1999,29 @@ mod menu {
     /// would be a worse bug than the one this is looking for.
     struct Harness {
         seen: Rc<RefCell<Vec<String>>>,
+        focus: gpui_kit::FocusHandle,
     }
 
     impl Render for Harness {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(row(0, &fixture(), false))
+                .track_focus(&self.focus)
+                .child(row(
+                    0,
+                    &fixture(),
+                    false,
+                    false,
+                    true,
+                    0,
+                    appearance::palette(cx),
+                    "",
+                ))
+                .on_action(cx.listener(|this, a: &SelectResult, _w, _cx| {
+                    this.seen
+                        .borrow_mut()
+                        .push(format!("select {} {} {}", a.index, a.revision, a.open));
+                }))
                 .on_action(cx.listener(|this, a: &RevealInFinder, _w, _cx| {
                     this.seen.borrow_mut().push(format!("reveal {}", a.path));
                 }))
@@ -1705,12 +2073,51 @@ mod menu {
     }
 
     #[gpui_kit::test]
+    fn one_click_selects_and_two_clicks_request_open(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_view, vx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Harness { seen, focus }
+            }
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.simulate_mouse_move(on_the_row(), None, Modifiers::default());
+        for count in [1, 2] {
+            vx.simulate_event(gpui_kit::MouseDownEvent {
+                position: on_the_row(),
+                button: MouseButton::Left,
+                click_count: count,
+                ..Default::default()
+            });
+            vx.simulate_event(gpui_kit::MouseUpEvent {
+                position: on_the_row(),
+                button: MouseButton::Left,
+                click_count: count,
+                ..Default::default()
+            });
+            vx.update(|window, cx| window.render_frame(cx));
+        }
+        assert_eq!(
+            seen.borrow().as_slice(),
+            ["select 0 0 false", "select 0 0 true"]
+        );
+    }
+
+    #[gpui_kit::test]
     fn right_click_opens_the_row_menu(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let seen = Rc::new(RefCell::new(Vec::new()));
         let (_view, vx) = cx.add_window_view({
             let seen = seen.clone();
-            move |_, _| Harness { seen }
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Harness { seen, focus }
+            }
         });
         vx.update(|window, cx| window.render_frame(cx));
 
@@ -1725,7 +2132,7 @@ mod menu {
 
         for label in [
             "Open",
-            "Reveal in Finder",
+            reveal_label(),
             "Open in Terminal",
             "Copy Path",
             "Copy Name",
@@ -1743,7 +2150,11 @@ mod menu {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let (_view, vx) = cx.add_window_view({
             let seen = seen.clone();
-            move |_, _| Harness { seen }
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Harness { seen, focus }
+            }
         });
         vx.update(|window, cx| window.render_frame(cx));
         right_click_the_row(vx);
@@ -1752,13 +2163,7 @@ mod menu {
         // right click, menu, item — and it has to end at a handler holding the
         // path the row was showing.
         let item = vx
-            .update(|window, _| {
-                window
-                    .find_by_label("Reveal in Finder")
-                    .path()
-                    .last()
-                    .cloned()
-            })
+            .update(|window, _| window.find_by_label(reveal_label()).path().last().cloned())
             .expect("the menu item has an element id");
         vx.update(|window, cx| window.click(item, cx));
         vx.update(|window, cx| window.render_frame(cx));
@@ -1842,7 +2247,7 @@ mod scroll_pages {
     /// `connect_or_start` — that would try to spawn a daemon inside a unit
     /// test. `conn: None` is also what keeps `maybe_page` from sending: this
     /// test is about the scroll reaching the decision, not about the wire.
-    fn one_page(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
+    pub(super) fn one_page(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
         let (first_run_tx, first_run_rx) = async_channel::unbounded();
         FastFind {
@@ -1869,6 +2274,7 @@ mod scroll_pages {
             settings: None,
             searching: false,
             query_revision: 0,
+            results_revision: Some(0),
             connection_revision: 0,
             recovery_attempted: false,
             exhausted: false,
@@ -1976,6 +2382,7 @@ mod first_run_flow {
             settings: None,
             searching: false,
             query_revision: 0,
+            results_revision: None,
             connection_revision: 0,
             recovery_attempted: false,
             exhausted: false,
@@ -2005,7 +2412,7 @@ mod first_run_flow {
 
     #[cfg(unix)]
     #[gpui_kit::test]
-    fn a_late_connection_runs_the_latest_query_and_clears_stale_results(
+    fn a_late_connection_runs_the_latest_query_and_disables_stale_results(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use std::sync::Arc;
@@ -2066,7 +2473,11 @@ mod first_run_flow {
                 view.input
                     .update(cx, |input, cx| input.set_value("latest", window, cx));
                 view.search(cx);
-                assert!(view.results.is_empty(), "old rows survived a new query");
+                assert!(
+                    !view.results.is_empty(),
+                    "the list flashed empty while updating"
+                );
+                assert!(!view.results_current(), "old results were still actionable");
                 view.input
                     .update(cx, |input, cx| input.set_value("old", window, cx));
                 view.search(cx);
@@ -2370,5 +2781,177 @@ mod mode_toggle {
         // nothing. `fulltext` is the engine's word, not theirs.
         assert_eq!(mode_label(SearchMode::FullText), "content");
         assert_eq!(mode_label(SearchMode::Filename), "filename");
+    }
+}
+
+#[cfg(test)]
+mod experience {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::EntityInputHandler;
+
+    #[test]
+    fn literal_highlights_preserve_unicode_boundaries_and_do_not_guess_query_syntax() {
+        let name = "报告Report-report.md";
+        let ranges = literal_name_ranges(name, "REPORT");
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| &name[range.clone()])
+                .collect::<Vec<_>>(),
+            ["Report", "report"]
+        );
+        assert_eq!(&name[literal_name_ranges(name, "报告")[0].clone()], "报告");
+        for query in ["", "ext:md", "rep*", "report | doc", "!report", "(report)"] {
+            assert!(literal_name_ranges(name, query).is_empty());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stale_rows_and_events_from_previous_queries_cannot_change_selection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.selected = 3;
+                view.query_revision = 1;
+                view.select_result(
+                    &SelectResult {
+                        index: 8,
+                        revision: 0,
+                        open: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(view.selected, 3);
+                view.move_selection(1, cx);
+                assert_eq!(view.selected, 3);
+                view.results_revision = Some(1);
+                view.select_result(
+                    &SelectResult {
+                        index: 8,
+                        revision: 0,
+                        open: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    view.selected, 3,
+                    "a delayed click targeted new rows by old index"
+                );
+                view.select_result(
+                    &SelectResult {
+                        index: 8,
+                        revision: 1,
+                        open: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(view.selected, 8);
+                assert!(view.input.read(cx).focus_handle(cx).is_focused(window));
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_navigation_leaves_ime_composition_to_the_input(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| view.update(cx, |view, cx| view.focus_input(window, cx)));
+        vx.update(|window, cx| window.render_frame(cx));
+        let expected = vx.update(|_, cx| 1 + view.read(cx).page_step() as usize);
+        vx.simulate_keystrokes("down pagedown");
+        assert_eq!(vx.update(|_, cx| view.read(cx).selected), expected);
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "文件", Some(0..2), window, cx)
+                });
+                assert!(view.input.read(cx).is_composing());
+                assert!(!view.search_keys_allowed(window, cx));
+            })
+        });
+        vx.simulate_keystrokes("down");
+        assert_eq!(
+            vx.update(|_, cx| view.read(cx).selected),
+            expected,
+            "IME arrow moved file selection"
+        );
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input
+                    .update(cx, |input, cx| input.unmark_text(window, cx));
+            })
+        });
+        vx.simulate_keystrokes("up");
+        assert_eq!(vx.update(|_, cx| view.read(cx).selected), expected - 1);
+    }
+
+    #[gpui_kit::test]
+    fn content_rows_keep_equal_height_when_one_has_no_snippet(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        for content_hit in [true, false] {
+            let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+            vx.update(|_, cx| {
+                view.update(cx, |view, _| {
+                    view.mode = SearchMode::FullText;
+                    let first = &mut Rc::make_mut(&mut view.results)[0];
+                    first.matched = if content_hit {
+                        vec![MatchedField::Content]
+                    } else {
+                        vec![MatchedField::Name]
+                    };
+                    first.snippet = content_hit.then(|| "A matching content excerpt".into());
+                })
+            });
+            vx.update(|window, cx| window.render_frame(cx));
+            let measured = vx.update(|_, cx| {
+                view.read(cx)
+                    .list
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .unwrap()
+                    .contents
+                    .height
+                    / PAGE as f32
+            });
+            assert_eq!(
+                measured,
+                px(CONTENT_ROW),
+                "snippet availability changed the virtual list geometry"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn changing_appearance_is_immediate_persistent_and_does_not_restart_search(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use fastfind_app::config::{Appearance, Config};
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        let db = std::env::temp_dir().join(format!("ff-ui-theme-{}", std::process::id()));
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.db = db.clone();
+                for value in [Appearance::Dark, Appearance::Light, Appearance::System] {
+                    view.change_appearance(value, window, cx);
+                    assert_eq!(appearance::preference(cx), value);
+                    assert_eq!(Config::load(&db).theme, value);
+                    assert_eq!(view.results.len(), PAGE);
+                    assert!(view.pending.is_none());
+                }
+            })
+        });
+        std::fs::remove_dir_all(db).unwrap();
     }
 }

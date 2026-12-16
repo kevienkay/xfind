@@ -3,13 +3,14 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::{cli_binary, control, hotkey, FastFind, Hotkey};
+use crate::appearance;
 use crate::settings;
 use fastfind_app::config::{self, Config};
 use fastfind_app::lock::VolumeLock;
 use fastfind_app::paths::{content_dir, indexed_volumes, native_dir, volume_dir};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::div;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, rgb};
 use gpui_kit::{AppContext, Context, Entity, Window};
 
 pub struct Root {
@@ -230,6 +231,23 @@ mod tests {
 }
 
 impl FastFind {
+    pub(super) fn change_appearance(
+        &mut self,
+        value: config::Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.as_ref().is_some_and(|s| s.busy) {
+            return;
+        }
+        if let Err(error) = config::set(&self.db, "theme", value.as_str()) {
+            self.settings_error(error, cx);
+            return;
+        }
+        appearance::apply(value, Some(window), cx);
+        cx.notify();
+    }
+
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             if !self.settings.as_ref().is_some_and(|s| s.busy) {
@@ -500,6 +518,7 @@ impl FastFind {
     }
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let palette = appearance::palette(cx);
         let settings = self.settings.as_ref().unwrap();
         let busy = settings.busy;
         let mut roots = div().flex().flex_col().gap_2();
@@ -513,12 +532,12 @@ impl FastFind {
                     .gap_1()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(0x181d26))
+                    .bg(palette.surface)
                     .child(div().text_sm().child(root.path.display().to_string()))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0x9ca8bb))
+                            .text_color(palette.muted)
                             .child(root.content.clone()),
                     )
                     .child(
@@ -527,8 +546,8 @@ impl FastFind {
                             .gap_2()
                             .mt_1()
                             .child(
-                                control(("rebuild-root", index), "Rebuild index", busy).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                control(("rebuild-root", index), "Rebuild index", busy, palette)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.start_settings_job(
                                             settings::Job {
                                                 roots: vec![rebuild_root.clone()],
@@ -537,12 +556,17 @@ impl FastFind {
                                             },
                                             cx,
                                         );
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                control(("content-root", index), "Index file contents", busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                control(
+                                    ("content-root", index),
+                                    "Index file contents",
+                                    busy,
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.start_settings_job(
                                             settings::Job {
                                                 roots: vec![content_root.clone()],
@@ -551,7 +575,8 @@ impl FastFind {
                                             },
                                             cx,
                                         );
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -560,7 +585,7 @@ impl FastFind {
             roots = roots.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x9ca8bb))
+                    .text_color(palette.muted)
                     .child("No folders indexed yet."),
             );
         }
@@ -573,9 +598,11 @@ impl FastFind {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().min_w_0().text_sm().child(path.clone()))
-                    .child(control(("remove-exclude", index), "Remove", busy).on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_exclusion(&path, cx)),
-                    )),
+                    .child(
+                        control(("remove-exclude", index), "Remove", busy, palette).on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_exclusion(&path, cx)),
+                        ),
+                    ),
             );
         }
         let message = settings.message.clone();
@@ -594,20 +621,59 @@ impl FastFind {
                     .items_center()
                     .justify_between()
                     .child(div().text_lg().child("Settings"))
-                    .child(control("settings-back", "Back to search", busy).on_click(
-                        cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                    )),
+                    .child(
+                        control("settings-back", "Back to search", busy, palette).on_click(
+                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                        ),
+                    ),
             )
             .children(message.map(|message| {
                 div()
                     .text_sm()
                     .text_color(if settings.failed {
-                        rgb(0xfca5a5)
+                        palette.danger
                     } else {
-                        rgb(0x9ca8bb)
+                        palette.muted
                     })
                     .child(message)
             }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Appearance"),
+                    )
+                    .child(
+                        div().flex().gap_2().children(
+                            [
+                                ("theme-system", "System", config::Appearance::System),
+                                ("theme-light", "Light", config::Appearance::Light),
+                                ("theme-dark", "Dark", config::Appearance::Dark),
+                            ]
+                            .into_iter()
+                            .map(|(id, label, value)| {
+                                control(id, label, busy, palette)
+                                    .when(appearance::preference(cx) == value, |d| {
+                                        d.bg(palette.selected).text_color(palette.accent)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.change_appearance(value, window, cx)
+                                    }))
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child("Changes apply immediately and are saved automatically."),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -621,7 +687,7 @@ impl FastFind {
                     )
                     .child(roots)
                     .child(
-                        control("add-root", "Add folder…", busy)
+                        control("add-root", "Add folder…", busy, palette)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
                     ),
             )
@@ -639,12 +705,12 @@ impl FastFind {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0x9ca8bb))
+                            .text_color(palette.muted)
                             .child("Adding or removing an exclusion rebuilds your indexes."),
                     )
                     .child(excludes)
                     .child(
-                        control("add-exclude", "Exclude folder…", busy)
+                        control("add-exclude", "Exclude folder…", busy, palette)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_folder(true, cx))),
                     ),
             )
@@ -655,7 +721,7 @@ impl FastFind {
                     .gap_2()
                     .child(div().text_sm().child("Global shortcut"))
                     .child(Input::new(&settings.hotkey).disabled(busy))
-                    .child(div().text_xs().text_color(rgb(0x9ca8bb)).child(
+                    .child(div().text_xs().text_color(palette.muted).child(
                         "For example, cmd+alt+k on Mac or ctrl+shift+space on Windows and Linux.",
                     ))
                     .child(
@@ -667,6 +733,7 @@ impl FastFind {
                                 "Automatically update file contents"
                             },
                             busy,
+                            palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(settings) = this.settings.as_mut().filter(|s| !s.busy) {
@@ -676,7 +743,7 @@ impl FastFind {
                         })),
                     )
                     .child(
-                        control("save-preferences", "Save preferences", busy).on_click(
+                        control("save-preferences", "Save preferences", busy, palette).on_click(
                             cx.listener(|this, _, window, cx| this.save_preferences(window, cx)),
                         ),
                     ),
