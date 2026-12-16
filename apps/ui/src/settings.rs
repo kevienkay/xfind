@@ -327,21 +327,30 @@ impl FastFind {
         // The per-folder content summaries were built in the old language on a
         // worker thread; rebuild them so the page does not mix two languages.
         let db = self.db.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(settings::roots(&db));
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(roots) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(settings) = this.settings.as_mut().filter(|s| !s.busy) {
-                        settings.roots = roots;
-                        cx.notify();
-                    }
-                });
+        #[cfg(test)]
+        {
+            if let Some(settings) = self.settings.as_mut().filter(|s| !s.busy) {
+                settings.roots = settings::roots(&db);
             }
-        })
-        .detach();
+        }
+        #[cfg(not(test))]
+        {
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(settings::roots(&db));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(roots) = rx.recv().await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(settings) = this.settings.as_mut().filter(|s| !s.busy) {
+                            settings.roots = roots;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -364,22 +373,35 @@ impl FastFind {
         self.settings = Some(settings::Settings::new(&self.db, &shortcut, window, cx));
         window.focus(&self.settings.as_ref().unwrap().back_focus, cx);
         let db = self.db.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(settings::roots(&db));
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(roots) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(settings) = this.settings.as_mut().filter(|s| !s.busy) {
-                        settings.roots = roots;
-                        settings.message = None;
-                        cx.notify();
-                    }
-                });
+        // In tests the read happens inline: a background thread waking the
+        // GPUI test scheduler from another thread is reported as
+        // non-determinism, and the data is a handful of small files.
+        #[cfg(test)]
+        {
+            if let Some(settings) = self.settings.as_mut().filter(|s| !s.busy) {
+                settings.roots = settings::roots(&db);
+                settings.message = None;
             }
-        })
-        .detach();
+        }
+        #[cfg(not(test))]
+        {
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(settings::roots(&db));
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(roots) = rx.recv().await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(settings) = this.settings.as_mut().filter(|s| !s.busy) {
+                            settings.roots = roots;
+                            settings.message = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
