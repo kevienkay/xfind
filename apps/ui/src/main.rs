@@ -6,8 +6,13 @@
 //! older reply from replacing the current query.
 
 mod appearance;
+mod controls;
+mod filters;
 mod first_run;
 mod hotkey;
+mod job_process;
+mod metrics;
+mod probe;
 mod settings;
 mod summon;
 mod tray;
@@ -70,7 +75,13 @@ gpui_kit::actions!(
         PageDown,
         OpenSelected,
         Dismiss,
-        ToggleMode
+        ToggleMode,
+        FocusNext,
+        FocusPrevious,
+        FocusSearch,
+        ShowSettings,
+        RevealSelected,
+        CopySelectedPath
     ]
 );
 
@@ -125,12 +136,30 @@ struct SelectResult {
 
 fn bind_search_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("enter", OpenSelected, Some("Input")),
         KeyBinding::new("up", MoveUp, Some("Input")),
         KeyBinding::new("down", MoveDown, Some("Input")),
         KeyBinding::new("pageup", PageUp, Some("Input")),
         KeyBinding::new("pagedown", PageDown, Some("Input")),
         KeyBinding::new("escape", Dismiss, Some("Input")),
-        KeyBinding::new("tab", ToggleMode, Some("Input")),
+        KeyBinding::new("ctrl-tab", ToggleMode, Some("FastFind")),
+        KeyBinding::new("tab", FocusNext, Some("FastFind")),
+        KeyBinding::new("shift-tab", FocusPrevious, Some("FastFind")),
+        KeyBinding::new("tab", FocusNext, Some("Input")),
+        KeyBinding::new("shift-tab", FocusPrevious, Some("Input")),
+    ]);
+    let (find, settings, reveal, copy) = if cfg!(target_os = "macos") {
+        ("cmd-f", "cmd-,", "cmd-enter", "cmd-shift-c")
+    } else {
+        ("ctrl-f", "ctrl-,", "ctrl-enter", "ctrl-shift-c")
+    };
+    cx.bind_keys([
+        KeyBinding::new(find, FocusSearch, Some("FastFind")),
+        KeyBinding::new(settings, ShowSettings, Some("FastFind")),
+        KeyBinding::new(reveal, RevealSelected, Some("FastFind")),
+        KeyBinding::new(copy, CopySelectedPath, Some("FastFind")),
+        KeyBinding::new(reveal, RevealSelected, Some("Input")),
+        KeyBinding::new("escape", Dismiss, Some("FastFind")),
     ]);
 }
 
@@ -306,6 +335,7 @@ fn main() {
             // One foreground task owns the hotkey for the life of the app. It
             // awaits a channel the listener thread feeds, so it costs nothing
             // while the window is hidden.
+            probe::start(&view, handle, cx);
             if let Some(hotkey) = hotkey {
                 let presses = hotkey.presses();
                 view.update(cx, |view, _| view.hotkey_handle = Some(hotkey));
@@ -427,6 +457,10 @@ struct FastFind {
     unranked: bool,
     took_ms: f64,
     mode: SearchMode,
+    filters: filters::Filters,
+    metrics: metrics::Metrics,
+    #[cfg(test)]
+    opened: Vec<String>,
     /// Set once, at startup, and never cleared: the hotkey did not register,
     /// the index is missing, the daemon would not start. All of these stay true
     /// for the life of the process, so a later success must not erase them.
@@ -448,6 +482,8 @@ struct FastFind {
     results_revision: Option<u64>,
     connection_revision: u64,
     recovery_attempted: bool,
+    ime_shortcut_blocked: bool,
+    restore_focus: bool,
     /// A daemon that is still starting.
     ///
     /// Resuming a whole disk is not instant — 3.1M nodes takes ~20 s, most of
@@ -474,6 +510,7 @@ struct FastFind {
     /// rather than being handed to `run` because `new` is what creates it and
     /// `run` only has the entity.
     first_run_rx: async_channel::Receiver<first_run::Event>,
+    first_run_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The last row the list actually painted, written by the render closure.
     ///
     /// This is how "the viewport has reached the end" gets from the element
@@ -510,6 +547,8 @@ impl FastFind {
                 None,
                 None,
                 Some(first_run::Panel {
+                    scroll: gpui_kit::ScrollHandle::new(),
+                    entry_focus: Some(cx.focus_handle()),
                     scope: first_run::Scope::Home,
                     content: false,
                     phase: first_run::Phase::Names,
@@ -528,6 +567,7 @@ impl FastFind {
             first_run,
             first_run_tx,
             first_run_rx,
+            first_run_cancel: None,
             input,
             results: Rc::new(Vec::new()),
             list: UniformListScrollHandle::new(),
@@ -538,6 +578,10 @@ impl FastFind {
             unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
+            filters: filters::Filters::default(),
+            metrics: metrics::Metrics::default(),
+            #[cfg(test)]
+            opened: Vec::new(),
             startup: startup_notice.or(notice),
             query_notice: None,
             hotkey,
@@ -548,6 +592,8 @@ impl FastFind {
             results_revision: None,
             connection_revision: 0,
             recovery_attempted: false,
+            ime_shortcut_blocked: false,
+            restore_focus: false,
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         };
@@ -557,8 +603,8 @@ impl FastFind {
         cx.subscribe(&this.input, |this, _, event: &InputEvent, cx| {
             match event {
                 InputEvent::Change => this.search(cx),
-                // Let the input handle Enter first, including IME confirmation.
-                InputEvent::PressEnter { .. } => this.open_selected(cx),
+                // Enter is guarded before the input can clear its preedit.
+                // A PressEnter emitted while confirming IME text never opens a file.
                 _ => {}
             }
         })
@@ -621,7 +667,13 @@ impl FastFind {
         panel.failed = None;
         panel.progress = None;
         panel.content_progress = None;
-        panel.phase = first_run::Phase::Names;
+        let resume_content = panel.phase == first_run::Phase::Content
+            && fastfind_app::paths::indexed_volumes(&self.db)
+                .iter()
+                .any(|(_, indexed)| indexed == &root.canonicalize().unwrap_or(root.clone()));
+        if !resume_content {
+            panel.phase = first_run::Phase::Names;
+        }
         let content = panel.content;
 
         let bin = match std::env::current_exe()
@@ -642,7 +694,11 @@ impl FastFind {
         };
         let db = self.db.clone();
         let tx = self.first_run_tx.clone();
-        std::thread::spawn(move || first_run::run(&bin, &db, &root, content, tx));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.first_run_cancel = Some(cancel.clone());
+        std::thread::spawn(move || {
+            first_run::run_cancellable(&bin, &db, &root, content, resume_content, tx, &cancel)
+        });
         cx.notify();
     }
 
@@ -670,11 +726,15 @@ impl FastFind {
                 cx.notify();
             }
             first_run::Event::Failed(e) => {
+                self.restore_focus = true;
+                self.first_run_cancel = None;
                 panel.running = false;
                 panel.failed = Some(e);
                 cx.notify();
             }
             first_run::Event::Finished => {
+                self.restore_focus = true;
+                self.first_run_cancel = None;
                 panel.running = false;
                 // The panel's job is done: from here the window is the window
                 // it always was. It does not report a node count, because the
@@ -728,6 +788,14 @@ impl FastFind {
     }
 
     fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self
+            .first_run
+            .as_ref()
+            .and_then(|panel| panel.entry_focus.as_ref())
+        {
+            window.focus(focus, cx);
+            return;
+        }
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -793,7 +861,8 @@ impl FastFind {
 
     fn search(&mut self, cx: &mut Context<Self>) {
         self.query_revision += 1;
-        if self.input.read(cx).value().trim().is_empty() {
+        self.metrics.begin(self.query_revision);
+        if self.input.read(cx).value().trim().is_empty() && !self.filters.active() {
             self.clear_results();
         }
         self.query_notice = None;
@@ -824,19 +893,20 @@ impl FastFind {
             mode: self.mode,
             limit: PAGE,
             offset,
-            filters: Vec::new(),
+            filters: self.filters.wire(),
             snippets: self.mode == SearchMode::FullText,
         };
-        let empty_query = req.query.trim().is_empty();
+        let empty_query = req.query.trim().is_empty() && req.filters.is_empty();
         let revision = self.query_revision;
         let connection_revision = self.connection_revision;
         self.searching = true;
         let task = cx.background_executor().spawn(async move {
+            let worker_start = std::time::Instant::now();
             let result = conn.send(&req);
-            (conn, result)
+            (conn, result, worker_start, std::time::Instant::now())
         });
         cx.spawn(async move |this, cx| {
-            let (conn, result) = task.await;
+            let (conn, result, worker_start, received) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.connection_revision != connection_revision {
                     return;
@@ -844,7 +914,7 @@ impl FastFind {
                 this.searching = false;
                 this.conn = Some(conn);
                 if revision != this.query_revision {
-                    this.search(cx);
+                    this.run_query(0, cx);
                     return;
                 }
                 match result {
@@ -863,6 +933,7 @@ impl FastFind {
                                 } else { warning.clone() }
                             });
                             if offset == 0 {
+                                this.metrics.reply(revision, worker_start, received, resp.took_ms, resp.results.len());
                                 this.results_revision = Some(revision);
                                 this.results = Rc::new(if empty_query { Vec::new() } else { resp.results });
                                 this.selected = 0;
@@ -905,7 +976,7 @@ impl FastFind {
         self.conn = Some(conn);
         self.pending = None;
         self.query_notice = None;
-        self.search(cx);
+        self.run_query(0, cx);
     }
 
     fn maybe_page(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -995,18 +1066,26 @@ impl FastFind {
         {
             return;
         }
-        let task = cx
-            .background_executor()
-            .spawn(async move { open_path(&path) });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.query_notice = Some(error);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        #[cfg(test)]
+        {
+            self.opened.push(path);
+            let _ = cx;
+        }
+        #[cfg(not(test))]
+        {
+            let task = cx
+                .background_executor()
+                .spawn(async move { open_path(&path) });
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.query_notice = Some(error);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn toggle_mode(&mut self, cx: &mut Context<Self>) {
@@ -1036,8 +1115,155 @@ fn next_mode(mode: SearchMode) -> SearchMode {
     }
 }
 
+impl Drop for FastFind {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.first_run_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.settings.as_ref().and_then(|s| s.cancel.as_ref()) {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl Render for FastFind {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.restore_focus) {
+            if let Some(settings) = self.settings.as_ref() {
+                window.focus(&settings.back_focus, cx);
+            } else {
+                self.focus_input(window, cx);
+            }
+        }
+        let trace = if self.results_current() {
+            self.metrics.take_frame(self.query_revision)
+        } else {
+            None
+        };
+        let this = cx.entity().downgrade();
+        let paint_marker = trace.map(move |trace| {
+            gpui_kit::canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    // Last child: after the result list has been painted on the CPU.
+                    // No hitbox, drawing command or GPU allocation is added.
+                    let painted = std::time::Instant::now();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.results_current() && this.query_revision == trace.revision {
+                                this.metrics.frame(trace, painted);
+                                cx.notify();
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+        });
+        let screen = self.render_screen(window, cx);
+        div()
+            .id("fastfind-shell")
+            .relative()
+            .key_context("FastFind")
+            .tab_group()
+            .size_full()
+            .child(screen)
+            .children(paint_marker)
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.preserve_composition(cx) {
+                    return;
+                }
+                if this.settings.is_some() {
+                    if !this.settings.as_ref().is_some_and(|s| s.busy) {
+                        this.open_settings(window, cx);
+                    }
+                } else {
+                    summon::hide(window);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if !this.preserve_composition(cx) {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                if !this.preserve_composition(cx) {
+                    window.focus_prev(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.preserve_composition(cx) {
+                    return;
+                }
+                if this.settings.as_ref().is_some_and(|s| s.busy) {
+                    return;
+                }
+                this.settings = None;
+                this.focus_input(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                if !this.preserve_composition(cx) {
+                    this.open_settings(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevealSelected, _, cx| {
+                if let Some(result) = this.actionable_result(cx) {
+                    reveal_path(&result.path);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopySelectedPath, _, cx| {
+                if let Some(result) = this.actionable_result(cx) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(result.path.clone()));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &filters::SetFilter, _, cx| this.set_filter(a, cx)))
+    }
+}
+
+impl FastFind {
+    /// A native input handler can clear preedit and propagate to another
+    /// matching binding during the same key event. Remember the guard until
+    /// that whole event has finished, rather than checking the mutated input.
+    fn preserve_composition(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.ime_shortcut_blocked {
+            return true;
+        }
+        if self.composing(cx) {
+            self.ime_shortcut_blocked = true;
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, _| this.ime_shortcut_blocked = false);
+            });
+            cx.propagate();
+            return true;
+        }
+        false
+    }
+    fn composing(&self, cx: &App) -> bool {
+        self.input.read(cx).is_composing()
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.hotkey.read(cx).is_composing())
+    }
+    fn actionable_result(&self, cx: &App) -> Option<&SearchResult> {
+        if !self.results_current()
+            || self.settings.is_some()
+            || self.composing(cx)
+            || self.ime_shortcut_blocked
+        {
+            return None;
+        }
+        self.results
+            .get(self.selected)
+            .filter(|r| !r.volume_missing)
+    }
+}
+
+impl FastFind {
+    fn render_screen(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = appearance::palette(cx);
         let current = self.results_current();
         let query = self.input.read(cx).value().to_string();
@@ -1053,7 +1279,7 @@ impl Render for FastFind {
         let notice = self.query_notice.clone();
         let startup = self.startup.clone();
         let hotkey = self.hotkey.clone();
-        let empty_query = self.input.read(cx).value().trim().is_empty();
+        let empty_query = self.input.read(cx).value().trim().is_empty() && !self.filters.active();
         let results = Rc::clone(&self.results);
         let scroll_to = self.scroll_to.take();
 
@@ -1145,6 +1371,45 @@ impl Render for FastFind {
                 .bg(palette.background)
                 .text_color(palette.text)
                 .child(panel)
+                .when(self.first_run.as_ref().is_some_and(|p| p.running), |d| {
+                    d.child(
+                        control(
+                            "stop-first-run",
+                            if self
+                                .first_run_cancel
+                                .as_ref()
+                                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                            {
+                                "Stopping…"
+                            } else {
+                                "Stop indexing"
+                            },
+                            self.first_run_cancel
+                                .as_ref()
+                                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(cancel) = &this.first_run_cancel {
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(
+                    self.first_run.as_ref().is_some_and(|p| !p.running)
+                        && !fastfind_app::paths::indexed_volumes(&self.db).is_empty(),
+                    |d| {
+                        d.child(
+                            control("use-saved-index", "Search saved index", false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.first_run = None;
+                                    this.reconnect(cx);
+                                })),
+                        )
+                    },
+                )
                 .into_any_element();
         }
         let needs_content = notice
@@ -1288,6 +1553,7 @@ impl Render for FastFind {
                             ),
                     ),
             )
+            .child(self.render_filters(cx))
             .child(body);
 
         if let Some(result) = self.results.get(self.selected).filter(|_| current) {
@@ -1302,7 +1568,38 @@ impl Render for FastFind {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(result.path.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(result.path.clone()),
+                    )
+                    .child(
+                        control("reveal-selected", "Show in folder", false, palette).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(result) = this.actionable_result(cx) {
+                                    reveal_path(&result.path);
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        control("copy-selected", "Copy path", false, palette).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(result) = this.actionable_result(cx) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        result.path.clone(),
+                                    ));
+                                }
+                            }),
+                        ),
+                    ),
             );
         }
         if let Some(message) = notice.clone().filter(|_| count > 0 || self.conn.is_none()) {
@@ -1386,7 +1683,13 @@ impl Render for FastFind {
                         } else {
                             status_text(count, more, nodes, self.matches, self.unranked)
                         })
-                        .when(current, |d| d.child(format!("{:.1} ms", took)))
+                        .when(current, |d| {
+                            d.child(if let Some(sample) = self.metrics.latest(revision) {
+                                format!("{:.0} ms to draw", sample.input_to_paint_ms)
+                            } else {
+                                format!("{took:.1} ms engine")
+                            })
+                        })
                         .child(mode_label(mode)),
                 )
                 .child(
@@ -1433,19 +1736,19 @@ impl Render for FastFind {
                 cx.propagate();
             }
         }))
-        .on_action(cx.listener(|this, _: &OpenSelected, _window, cx| this.open_selected(cx)))
-        .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+        .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+            if this.preserve_composition(cx) {
+                return;
+            }
             if this.search_keys_allowed(window, cx) {
-                summon::hide(window);
+                this.open_selected(cx);
             } else {
                 cx.propagate();
             }
         }))
-        .on_action(cx.listener(|this, _: &ToggleMode, window, cx| {
-            if this.search_keys_allowed(window, cx) {
+        .on_action(cx.listener(|this, _: &ToggleMode, _window, cx| {
+            if !this.preserve_composition(cx) {
                 this.toggle_mode(cx);
-            } else {
-                cx.propagate();
             }
         }))
         // The row menu. Each action names its own target, so there is no
@@ -1600,7 +1903,11 @@ fn row(
                 .items_end()
                 .gap_1()
                 .text_xs()
-                .text_color(palette.subtle)
+                .text_color(if selected {
+                    palette.muted
+                } else {
+                    palette.subtle
+                })
                 .child(if r.is_dir {
                     "Folder".to_string()
                 } else {
@@ -1733,6 +2040,7 @@ fn num(n: u64) -> String {
     out
 }
 
+#[cfg(not(test))]
 fn open_path(path: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let result = Command::new("open").arg(path).output();
@@ -1942,26 +2250,8 @@ fn control(
     label: &str,
     disabled: bool,
     palette: Palette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .role(gpui_kit::Role::Button)
-        .aria_label(label.to_string())
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(palette.border)
-        .text_sm()
-        .text_color(if disabled {
-            palette.subtle
-        } else {
-            palette.text
-        })
-        .when(!disabled, |d| {
-            d.cursor_pointer().hover(|d| d.bg(palette.hover))
-        })
-        .child(label.to_string())
+) -> controls::Control {
+    controls::Control::new(id, label, disabled, palette)
 }
 
 fn exe_name() -> &'static str {
@@ -2257,6 +2547,7 @@ mod scroll_pages {
             first_run: None,
             first_run_tx,
             first_run_rx,
+            first_run_cancel: None,
             input,
             results: Rc::new((0..PAGE).map(result).collect()),
             list: UniformListScrollHandle::new(),
@@ -2267,6 +2558,10 @@ mod scroll_pages {
             unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
+            filters: filters::Filters::default(),
+            metrics: metrics::Metrics::default(),
+            #[cfg(test)]
+            opened: Vec::new(),
             startup: None,
             query_notice: None,
             hotkey: None,
@@ -2277,6 +2572,8 @@ mod scroll_pages {
             results_revision: Some(0),
             connection_revision: 0,
             recovery_attempted: false,
+            ime_shortcut_blocked: false,
+            restore_focus: false,
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         }
@@ -2347,7 +2644,7 @@ mod first_run_flow {
 
     /// A view with a first-run panel and no connection, built field by field:
     /// `FastFind::new` would call `connect_or_start`, which can spawn a daemon.
-    fn with_panel(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
+    pub(super) fn with_panel(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files…"));
         let (first_run_tx, first_run_rx) = async_channel::unbounded();
         FastFind {
@@ -2355,6 +2652,8 @@ mod first_run_flow {
             pending: None,
             db: PathBuf::from("/nonexistent"),
             first_run: Some(first_run::Panel {
+                scroll: gpui_kit::ScrollHandle::new(),
+                entry_focus: Some(cx.focus_handle()),
                 scope: first_run::Scope::Home,
                 content: false,
                 phase: first_run::Phase::Names,
@@ -2365,6 +2664,7 @@ mod first_run_flow {
             }),
             first_run_tx,
             first_run_rx,
+            first_run_cancel: None,
             input,
             results: Rc::new(Vec::new()),
             list: UniformListScrollHandle::new(),
@@ -2375,6 +2675,10 @@ mod first_run_flow {
             unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
+            filters: filters::Filters::default(),
+            metrics: metrics::Metrics::default(),
+            #[cfg(test)]
+            opened: Vec::new(),
             startup: None,
             query_notice: None,
             hotkey: None,
@@ -2385,6 +2689,8 @@ mod first_run_flow {
             results_revision: None,
             connection_revision: 0,
             recovery_attempted: false,
+            ime_shortcut_blocked: false,
+            restore_focus: false,
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         }
@@ -2524,6 +2830,33 @@ mod first_run_flow {
             "an empty search displayed arbitrary files"
         );
         assert_eq!(vx.update(|_, cx| view.read(cx).nodes), 3);
+        vx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter(&filters::SetFilter { group: 0, value: 1 }, cx)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vx.run_until_parked();
+            if vx.update(|_, cx| view.read(cx).results.len() == 2 && !view.read(cx).searching) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a filter without query text never produced results"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vx.update(|window, cx| window.render_frame(cx));
+        use gpui_kit::test::TestQueryExt as _;
+        let clear = vx
+            .update(|window, _| window.find_by_label("Clear filters").path().last().cloned())
+            .unwrap();
+        vx.update(|window, cx| window.click(clear, cx));
+        vx.run_until_parked();
+        assert!(vx.update(|_, cx| !view.read(cx).filters.active()));
+        assert!(vx.update(|_, cx| view.read(cx).results.is_empty()));
+
         fastfind_app::ipc::shutdown(&db).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(db).unwrap();
@@ -2953,5 +3286,323 @@ mod experience {
             })
         });
         std::fs::remove_dir_all(db).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod product_compatibility {
+    use super::*;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+    #[gpui_kit::test]
+    fn tab_traverses_controls_enter_activates_and_escape_returns_from_settings(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| view.update(cx, |view, cx| view.focus_input(window, cx)));
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.simulate_keystrokes("tab");
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("File names").focused()),
+            Some(true)
+        );
+        vx.simulate_keystrokes("tab tab");
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("Settings").focused()),
+            Some(true)
+        );
+        let key = gpui_kit::Keystroke::parse("enter").unwrap();
+        vx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: key.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vx.simulate_event(gpui_kit::KeyUpEvent { keystroke: key });
+        assert!(
+            vx.update(|_, cx| view.read(cx).settings.is_some()),
+            "Enter did not activate Settings"
+        );
+        vx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("Back to search").focused()),
+            Some(true)
+        );
+        vx.simulate_keystrokes("tab tab");
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("Light").focused()),
+            Some(true)
+        );
+        vx.simulate_keystrokes("escape");
+        assert!(vx.update(|window, cx| view.read(cx).settings.is_none()
+            && view
+                .read(cx)
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)));
+    }
+
+    #[gpui_kit::test]
+    fn logical_layout_survives_scale_changes_and_long_multilingual_paths(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                let rows = Rc::make_mut(&mut view.results);
+                rows[0].name = "年度报告-é-😀-日本語-".repeat(20) + ".md";
+                rows[0].path = format!("/{}/{}", "很长的目录/".repeat(40), rows[0].name);
+            })
+        });
+        for width in [560., 760., 1200.] {
+            vx.simulate_resize(size(px(width), px(520.)));
+            for scale in [1., 1.25, 1.5, 2.] {
+                vx.simulate_scale_factor_change(scale);
+                vx.update(|window, cx| window.render_frame(cx));
+                assert!(vx.update(|_, cx| view.read(cx).visible_end.get() > 0));
+                vx.update(|window, _| {
+                    for label in [
+                        "File names",
+                        "File contents",
+                        "Settings",
+                        "Any type",
+                        "Copy path",
+                    ] {
+                        let bounds = window.find_by_label(label).bounds();
+                        assert!(
+                            bounds.origin.x >= px(0.)
+                                && bounds.origin.x + bounds.size.width <= px(width + 1.),
+                            "{label} clipped at {width} / {scale}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn copy_path_shortcut_uses_selected_row_and_ignores_stale_results(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.selected = 3;
+                view.focus_input(window, cx);
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-c"
+        } else {
+            "ctrl-shift-c"
+        });
+        assert_eq!(
+            vx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+            Some("/tmp/file003.txt".into())
+        );
+        vx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.query_revision += 1;
+                cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+            })
+        });
+        vx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-c"
+        } else {
+            "ctrl-shift-c"
+        });
+        assert_eq!(
+            vx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+            Some("unchanged".into())
+        );
+    }
+}
+
+#[cfg(test)]
+mod ime_confirmation {
+    use super::*;
+    use gpui_kit::{test::TestWindowExt as _, EntityInputHandler};
+    #[gpui_kit::test]
+    fn confirming_preedit_does_not_open_a_file_but_committed_enter_does(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.focus_input(window, cx);
+                view.input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "文件", Some(0..2), window, cx)
+                });
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        for key in ["enter", "escape", "ctrl-tab", "tab"] {
+            vx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.input.update(cx, |input, cx| {
+                        input.replace_and_mark_text_in_range(None, "文件", Some(0..2), window, cx)
+                    });
+                })
+            });
+            vx.simulate_keystrokes(key);
+        }
+        vx.update(|_, cx| {
+            assert!(view.read(cx).opened.is_empty());
+            assert_eq!(view.read(cx).mode, SearchMode::Filename);
+        });
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input
+                    .update(cx, |input, cx| input.unmark_text(window, cx));
+            })
+        });
+        vx.simulate_keystrokes("enter");
+        assert_eq!(
+            vx.update(|_, cx| view.read(cx).opened.clone()),
+            ["/tmp/file000.txt"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod keyboard_panels {
+    use super::*;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    fn release_key(vx: &mut gpui_kit::VisualTestContext, key: &'static str) {
+        let key = gpui_kit::Keystroke::parse(key).unwrap();
+        vx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: key.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vx.simulate_event(gpui_kit::KeyUpEvent { keystroke: key });
+    }
+    #[gpui_kit::test]
+    fn keyboard_opens_type_menu_and_applies_document_filter(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| view.update(cx, |view, cx| view.focus_input(window, cx)));
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.simulate_keystrokes("tab tab tab tab");
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("Any type").focused()),
+            Some(true)
+        );
+        release_key(vx, "space");
+        vx.update(|window, cx| window.render_frame(cx));
+        assert!(vx.update(|window, _| window.try_find_by_label("Documents").is_some()));
+        vx.simulate_keystrokes("down down enter");
+        vx.run_until_parked();
+        assert_eq!(vx.update(|_, cx| view.read(cx).filters.values[0]), 1);
+    }
+    #[gpui_kit::test]
+    fn tab_reveals_save_preferences_in_a_small_scrolling_window(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.simulate_resize(size(px(560.), px(320.)));
+        vx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
+        vx.update(|window, cx| window.render_frame(cx));
+        for _ in 0..20 {
+            if vx.update(|window, _| {
+                window.find_by_label("Save preferences").focused() == Some(true)
+            }) {
+                break;
+            }
+            vx.simulate_keystrokes("tab");
+            vx.update(|window, cx| window.render_frame(cx));
+            vx.update(|window, cx| window.render_frame(cx));
+        }
+        vx.update(|window, _| {
+            let button = window.find_by_label("Save preferences");
+
+            assert_eq!(button.focused(), Some(true));
+            assert!(
+                button.visible(),
+                "Tab left keyboard focus outside the scroll viewport"
+            );
+            assert!(button.bounds().origin.y + button.bounds().size.height <= px(320.));
+        });
+    }
+}
+
+#[cfg(test)]
+mod onboarding_keyboard {
+    use super::*;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    #[gpui_kit::test]
+    fn first_run_is_keyboard_reachable_and_failure_restores_retry_focus(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(first_run_flow::with_panel);
+        vx.simulate_resize(size(px(560.), px(320.)));
+        vx.update(|window, cx| view.update(cx, |view, cx| view.focus_input(window, cx)));
+        vx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("My files").focused()),
+            Some(true)
+        );
+        vx.simulate_keystrokes("tab tab");
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.update(|window, _| {
+            let checkbox = window.find_by_label(first_run::CONTENT_LABEL);
+            assert_eq!(checkbox.focused(), Some(true));
+            assert!(checkbox.visible());
+        });
+        let key = gpui_kit::Keystroke::parse("space").unwrap();
+        vx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: key.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vx.simulate_event(gpui_kit::KeyUpEvent { keystroke: key });
+        assert!(vx.update(|_, cx| view.read(cx).first_run.as_ref().unwrap().content));
+        vx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.on_first_run(first_run::Event::Failed("disk full".into()), cx)
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vx.update(|window, _| window.find_by_label("Try again").focused()),
+            Some(true)
+        );
+        vx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.on_first_run(first_run::Event::Finished, cx)
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        assert!(vx.update(|window, cx| view
+            .read(cx)
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)));
     }
 }

@@ -49,7 +49,7 @@
 //! implementation of "how far along is the scan" to drift.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{div, App, Window};
@@ -256,117 +256,62 @@ pub enum Event {
 
 /// Run the indexer, then optionally the content pass, reporting as they go.
 /// Blocks: call it on a thread.
+#[cfg(test)]
 pub fn run(bin: &Path, db: &Path, root: &Path, content: bool, tx: async_channel::Sender<Event>) {
-    let mut child = match spawn(bin, &argv(db, root)) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tx.send_blocking(Event::Failed(e));
-            return;
-        }
-    };
-    // Line by line, not read-to-end: the point is a number that moves while the
-    // scan runs, and a `read_to_string` would deliver all of it at the end.
-    if !pump(&mut child, &tx, |line| {
-        parse_progress(line).map(Event::Progress)
-    }) {
-        return;
-    }
-    match child.wait() {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            let _ = tx.send_blocking(Event::Failed(format!(
-                "the indexer exited with {}",
-                s.code().map(|c| c.to_string()).unwrap_or("a signal".into())
-            )));
-            return;
-        }
-        Err(e) => {
-            let _ = tx.send_blocking(Event::Failed(format!("cannot wait for the indexer: {e}")));
-            return;
-        }
-    }
-
-    if content {
-        if tx.send_blocking(Event::Phase(Phase::Content)).is_err() {
-            return;
-        }
-        let mut child = match spawn(bin, &argv_content(db, root)) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send_blocking(Event::Failed(format!(
-                    "{e} — file names are searchable, their contents are not indexed"
-                )));
-                return;
-            }
-        };
-        if !pump(&mut child, &tx, |line| {
-            parse_content_progress(line).map(Event::ContentProgress)
-        }) {
-            return;
-        }
-        match child.wait() {
-            Ok(s) if s.success() => {}
-            Ok(s) => {
-                // The name index is on disk and usable, so this is not "indexing
-                // failed" — it is a partial text index. Saying otherwise would
-                // offer a "try again" button that rebuilds names nobody
-                // complained about.
-                let _ = tx.send_blocking(Event::Failed(format!(
-                    "the text pass exited with {} — file names are searchable, \
-                     their contents are partly indexed",
-                    s.code().map(|c| c.to_string()).unwrap_or("a signal".into())
-                )));
-                return;
-            }
-            Err(e) => {
-                let _ =
-                    tx.send_blocking(Event::Failed(format!("cannot wait for the text pass: {e}")));
-                return;
-            }
-        }
-    }
-
-    let _ = tx.send_blocking(Event::Finished);
+    run_cancellable(
+        bin,
+        db,
+        root,
+        content,
+        false,
+        tx,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
 }
 
-fn spawn(bin: &Path, args: &[String]) -> Result<std::process::Child, String> {
-    Command::new(bin)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", bin.display()))
-}
-
-/// Read stderr line by line, handing each line to `parse` and forwarding what it
-/// recognises. `false` means the window is gone and the child was killed.
-///
-/// Shared by both passes because the part that matters is not the parsing — it
-/// is the two rules around it: keep the child alive only as long as somebody is
-/// watching, and never let a line that does not parse be an error. A second copy
-/// of this loop for the content pass would be a second place to forget the
-/// second rule.
-fn pump(
-    child: &mut std::process::Child,
-    tx: &async_channel::Sender<Event>,
-    parse: impl Fn(&str) -> Option<Event>,
-) -> bool {
-    let Some(stderr) = child.stderr.take() else {
-        return true;
-    };
-    use std::io::BufRead;
-    for line in std::io::BufReader::new(stderr).lines() {
-        let Ok(line) = line else { break };
-        if let Some(event) = parse(&line) {
-            if tx.send_blocking(event).is_err() {
-                // The window is gone. Stop the child rather than let it finish
-                // for a process nobody is watching.
-                let _ = child.kill();
-                return false;
+pub fn run_cancellable(
+    bin: &Path,
+    db: &Path,
+    root: &Path,
+    content: bool,
+    resume_content: bool,
+    tx: async_channel::Sender<Event>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    let result = (|| {
+        if !resume_content {
+            let mut cmd = Command::new(bin);
+            cmd.args(argv(db, root));
+            let status = crate::job_process::run(&mut cmd, cancel, |line| {
+                parse_progress(line).is_none_or(|p| tx.send_blocking(Event::Progress(p)).is_ok())
+            })?;
+            if !status.success() {
+                return Err(format!(
+                    "The indexer exited with {status}. Try again or choose another folder."
+                ));
             }
         }
-    }
-    true
+        if content {
+            tx.send_blocking(Event::Phase(Phase::Content))
+                .map_err(|_| crate::job_process::CANCELLED.to_string())?;
+            let mut cmd = Command::new(bin);
+            cmd.args(argv_content(db, root));
+            let result = crate::job_process::run(&mut cmd, cancel, |line| {
+                parse_content_progress(line)
+                    .is_none_or(|p| tx.send_blocking(Event::ContentProgress(p)).is_ok())
+            });
+            match result {
+                Ok(status) if status.success() => {},
+                Ok(status) => return Err(format!("The text pass exited with {status} — file names are searchable, their contents are partly indexed.")),
+                Err(reason) => return Err(format!("{reason} File names are searchable; saved content progress is kept.")),
+            }
+        }
+        Ok(())
+    })();
+    let _ = tx.send_blocking(match result {
+        Ok(()) => Event::Finished,
+        Err(error) => Event::Failed(error),
+    });
 }
 
 /// Open the Full Disk Access pane.
@@ -386,6 +331,8 @@ pub fn open_privacy_settings() {
 
 /// What the panel needs to draw itself.
 pub struct Panel {
+    pub scroll: gpui_kit::ScrollHandle,
+    pub entry_focus: Option<gpui_kit::FocusHandle>,
     pub scope: Scope,
     /// Whether to read the text inside the files as well. Off by default: it is
     /// the slow half, and name search is the thing the product is.
@@ -514,84 +461,83 @@ pub fn render(
         let selected = panel.scope == scope;
         let on_scope = std::rc::Rc::clone(&on_scope);
         scopes = scopes.child(
-            div()
-                .id(("scope", scope as usize))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(if selected {
-                    palette.accent
+            super::control(
+                ("scope", scope as usize),
+                scope.label(),
+                panel.running,
+                palette,
+            )
+            .when(scope == Scope::Home && panel.failed.is_none(), |b| {
+                if let Some(focus) = &panel.entry_focus {
+                    b.track_focus(focus)
                 } else {
-                    palette.border
-                })
-                .bg(if selected {
-                    palette.selected
-                } else {
-                    palette.surface
-                })
-                .cursor_pointer()
-                .hover(|d| d.bg(palette.hover))
-                .on_click(move |_, window, cx| on_scope(scope, window, cx))
-                // The accessible name is the visible one: a test that looks
-                // for "The whole disk" is then looking at what a person sees,
-                // not at an id nobody can read.
-                .aria_label(scope.label())
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(if selected {
-                            palette.text
-                        } else {
-                            palette.muted
-                        })
-                        .child(scope.label()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.subtle)
-                        .child(scope.detail()),
-                ),
+                    b
+                }
+            })
+            .h_auto()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(if selected {
+                palette.accent
+            } else {
+                palette.border
+            })
+            .bg(if selected {
+                palette.selected
+            } else {
+                palette.surface
+            })
+            .cursor_pointer()
+            .on_click(move |_, window, cx| on_scope(scope, window, cx))
+            // The accessible name is the visible one: a test that looks
+            // for "The whole disk" is then looking at what a person sees,
+            // not at an id nobody can read.
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.subtle)
+                    .child(scope.detail()),
+            ),
         );
     }
 
-    let mut start = div()
-        .id("first-run-start")
-        .px_4()
-        .py_2()
-        .rounded_md()
-        .bg(if panel.running {
-            palette.border
-        } else {
-            palette.accent
-        })
-        .text_sm()
-        .text_color(if panel.running {
-            palette.subtle
-        } else {
-            palette.on_accent
-        })
-        .child(if panel.running {
+    let start = super::control(
+        "first-run-start",
+        if panel.running {
             "Indexing…"
         } else if panel.failed.is_some() {
             "Try again"
         } else {
-            "Build the index"
-        })
-        .aria_label(START_LABEL);
-    if !panel.running {
-        start = start
-            .cursor_pointer()
-            .hover(|d| d.bg(palette.accent))
-            .on_click(move |_, window, cx| on_start(window, cx));
-    }
+            START_LABEL
+        },
+        panel.running,
+        palette,
+    )
+    .when(panel.failed.is_some(), |b| {
+        if let Some(focus) = &panel.entry_focus {
+            b.track_focus(focus)
+        } else {
+            b
+        }
+    })
+    .on_click(move |_, window, cx| on_start(window, cx));
 
+    let scroll = panel.scroll.clone();
     let mut body = div()
+        .on_children_prepainted(move |_, window, _| {
+            crate::controls::reveal_requested(&scroll, window)
+        })
+        .id("first-run-page")
+        .track_scroll(&panel.scroll)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_3()
@@ -615,66 +561,22 @@ pub fn render(
     // The second decision, and the only one that costs time rather than
     // permission. A checkbox and not a second screen: see the note at the top
     // about wizards.
-    let checked = panel.content;
-    let mut toggle = div()
-        .id("first-run-content")
+    let toggle = div()
         .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            // A box drawn rather than a widget: this crate has no checkbox, and
-            // the state that matters is the one in `Panel`, not in a control.
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w_4()
-                .h_4()
-                .rounded_sm()
-                .border_1()
-                .border_color(if checked {
-                    palette.accent
-                } else {
-                    palette.border
-                })
-                .bg(if checked {
-                    palette.accent
-                } else {
-                    palette.surface
-                })
-                .text_xs()
-                .text_color(palette.on_accent)
-                .child(if checked { "✓" } else { "" }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(if panel.running {
-                            palette.subtle
-                        } else {
-                            palette.text
-                        })
-                        .child(CONTENT_LABEL),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.subtle)
-                        .child("Search the text in documents, notes and code. This adds a second indexing pass."),
-                ),
-        );
-    if !panel.running {
-        toggle = toggle
-            .cursor_pointer()
-            .hover(|d| d.bg(palette.hover))
-            .on_click(move |_, window, cx| on_content(window, cx));
-    }
+        .flex_col()
+        .gap_1()
+        .child(crate::controls::CheckControl {
+            id: "first-run-content",
+            label: CONTENT_LABEL,
+            checked: panel.content,
+            disabled: panel.running,
+            palette,
+            on_toggle: std::rc::Rc::new(on_content),
+        })
+        .child(div().text_xs().text_color(palette.subtle).child(
+            "Search the text in documents, notes and code. This adds a second indexing pass.",
+        ));
+
     body = body.child(toggle);
 
     // The one permission that changes the outcome, offered only when it
@@ -682,35 +584,24 @@ pub fn render(
     // protected subfolders, and a button that opens System Settings for that is
     // noise on the screen where the user is trying to get started.
     if panel.scope == Scope::WholeDisk {
-        body =
-            body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div().flex_1().text_xs().text_color(palette.warning).child(
-                            "Without Full Disk Access, protected folders are indexed as empty.",
-                        ),
-                    )
-                    .child(
-                        div()
-                            .id("first-run-privacy")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .cursor_pointer()
-                            .hover(|d| d.bg(palette.hover))
-                            .on_click(move |_, window, cx| on_privacy(window, cx))
-                            .aria_label("Open Privacy settings")
-                            .child("Open Privacy settings"),
-                    ),
-            );
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(palette.warning)
+                        .child("Without Full Disk Access, protected folders are indexed as empty."),
+                )
+                .child(
+                    super::control("first-run-privacy", "Open Privacy settings", false, palette)
+                        .on_click(move |_, window, cx| on_privacy(window, cx)),
+                ),
+        );
     }
 
     body = body.child(
@@ -728,6 +619,9 @@ pub fn render(
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_xs()
+                    .id("first-run-status")
+                    .role(gpui_kit::Role::Status)
+                    .aria_label(panel.status_line())
                     .text_color(if panel.failed.is_some() {
                         palette.danger
                     } else {
@@ -880,6 +774,8 @@ mod tests {
     #[test]
     fn the_status_line_says_what_is_happening() {
         let mut p = Panel {
+            scroll: gpui_kit::ScrollHandle::new(),
+            entry_focus: None,
             scope: Scope::Home,
             content: false,
             phase: Phase::Names,
@@ -909,6 +805,8 @@ mod tests {
     #[test]
     fn the_content_phase_reports_a_fraction_not_a_count() {
         let mut p = Panel {
+            scroll: gpui_kit::ScrollHandle::new(),
+            entry_focus: None,
             scope: Scope::Home,
             content: true,
             phase: Phase::Content,

@@ -35,6 +35,7 @@ async-channel = "2"
 # same versions GPUI itself depends on, so cargo unifies them and the trait
 # impls match; adding them is cheaper than hand-rolling five action types.
 serde = { workspace = true }
+serde_json = { workspace = true }
 schemars = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]

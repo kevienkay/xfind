@@ -37,7 +37,6 @@ pub struct Palette {
     pub muted: Hsla,
     pub subtle: Hsla,
     pub accent: Hsla,
-    pub on_accent: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
     pub danger_surface: Hsla,
@@ -45,10 +44,14 @@ pub struct Palette {
 }
 
 pub fn palette(cx: &App) -> Palette {
-    if cx
-        .try_global::<Theme>()
-        .is_some_and(|theme| theme.mode.is_dark())
-    {
+    palette_for(
+        cx.try_global::<Theme>()
+            .is_some_and(|theme| theme.mode.is_dark()),
+    )
+}
+
+fn palette_for(dark: bool) -> Palette {
+    if dark {
         Palette {
             background: rgb(0x11151c).into(),
             surface: rgb(0x191f29).into(),
@@ -59,7 +62,6 @@ pub fn palette(cx: &App) -> Palette {
             muted: rgb(0xa9b7ca).into(),
             subtle: rgb(0x8493a8).into(),
             accent: rgb(0x84b8ff).into(),
-            on_accent: rgb(0x101a28).into(),
             warning: rgb(0xf5c66d).into(),
             danger: rgb(0xffa8a8).into(),
             danger_surface: rgb(0x311f28).into(),
@@ -76,11 +78,47 @@ pub fn palette(cx: &App) -> Palette {
             muted: rgb(0x4a5c73).into(),
             subtle: rgb(0x60718a).into(),
             accent: rgb(0x245db2).into(),
-            on_accent: rgb(0xffffff).into(),
             warning: rgb(0x8a5700).into(),
             danger: rgb(0xb42337).into(),
             danger_surface: rgb(0xffeef0).into(),
             snippet: rgb(0x38634c).into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn luminance(color: Hsla) -> f64 {
+        let rgb = color.to_rgb();
+        let linear = |value: f32| {
+            let v = value as f64;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+    #[test]
+    fn normal_and_selected_text_meet_minimum_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let p = palette_for(dark);
+            for (name, color, background) in [
+                ("text", p.text, p.background),
+                ("muted", p.muted, p.background),
+                ("status", p.subtle, p.background),
+                ("hit", p.accent, p.background),
+                ("selected text", p.text, p.selected),
+                ("selected path", p.muted, p.selected),
+                ("selected hit", p.accent, p.selected),
+            ] {
+                let a = luminance(color);
+                let b = luminance(background);
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{name} dark={dark}: {ratio}");
+            }
         }
     }
 }

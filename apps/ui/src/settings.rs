@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use super::{cli_binary, control, hotkey, FastFind, Hotkey};
@@ -20,12 +24,16 @@ pub struct Root {
 
 pub struct Settings {
     pub roots: Vec<Root>,
+    pub back_focus: gpui_kit::FocusHandle,
+    pub scroll: gpui_kit::ScrollHandle,
     pub excludes: Vec<String>,
     pub hotkey: Entity<InputState>,
     pub following: bool,
     pub busy: bool,
     pub message: Option<String>,
     pub failed: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub retry_job: Option<Job>,
 }
 
 impl Settings {
@@ -40,12 +48,16 @@ impl Settings {
         hotkey.update(cx, |input, cx| input.set_value(shortcut, window, cx));
         Self {
             roots: Vec::new(),
+            back_focus: cx.focus_handle(),
+            scroll: gpui_kit::ScrollHandle::new(),
             excludes: cfg.exclude,
             hotkey,
             following: cfg.content_interval != Some(0),
             busy: false,
             message: Some("Loading index status…".into()),
             failed: false,
+            cancel: None,
+            retry_job: None,
         }
     }
 }
@@ -90,6 +102,7 @@ pub enum Event {
 
 /// Every maintenance job runs with the daemon stopped and exclusive volume locks
 /// released. CLI commands acquire those locks again before modifying an index.
+#[derive(Clone, Debug)]
 pub struct Job {
     pub roots: Vec<PathBuf>,
     pub rebuild: bool,
@@ -102,14 +115,21 @@ impl Job {
         bin: &Path,
         db: &Path,
         tx: &async_channel::Sender<Event>,
+        cancel: &AtomicBool,
     ) -> Result<Vec<Root>, String> {
         let _ = tx.send_blocking(Event::Progress("Preparing the index…".into()));
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::job_process::CANCELLED.into());
+        }
         fastfind_app::ipc::shutdown(db).map_err(|e| e.to_string())?;
         // Shutdown acknowledges the request before writer threads finish. The
         // locks, rather than the socket disappearing, prove the writers stopped.
         let deadline = Instant::now() + Duration::from_secs(30);
         let existing = indexed_volumes(db);
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::job_process::CANCELLED.into());
+            }
             let mut claims = Vec::new();
             for (dir, _) in &existing {
                 match VolumeLock::acquire(&native_dir(dir)) {
@@ -141,39 +161,69 @@ impl Job {
                         .exists());
             if self.rebuild {
                 let _ = tx.send_blocking(Event::Progress(format!("Indexing {}…", root.display())));
-                run(bin, db, "index", &root)?;
+                run(bin, db, "index", &root, tx, cancel)?;
             }
             if rebuild_content {
                 let _ = tx.send_blocking(Event::Progress(format!(
                     "Reading file contents in {}…",
                     root.display()
                 )));
-                run(bin, db, "content", &root)?;
+                run(bin, db, "content", &root, tx, cancel)?;
             }
         }
         Ok(roots(db))
     }
 }
 
-fn run(bin: &Path, db: &Path, command: &str, root: &Path) -> Result<(), String> {
+fn run(
+    bin: &Path,
+    db: &Path,
+    command: &str,
+    root: &Path,
+    tx: &async_channel::Sender<Event>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let mut cmd = Command::new(bin);
-    cmd.arg(command).arg(root).arg("--db").arg(db);
+    cmd.arg(command)
+        .arg(root)
+        .arg("--db")
+        .arg(db)
+        .arg("--progress");
     if command == "content" {
         cmd.arg("--yes");
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Could not start indexing: {e}"))?;
-    if output.status.success() {
+    let mut reason = String::new();
+    let status = crate::job_process::run(&mut cmd, cancel, |line| {
+        let message = if let Some(p) = crate::first_run::parse_progress(line) {
+            Some(format!(
+                "Indexing {} · {} files · {} folders",
+                root.display(),
+                super::num(p.files),
+                super::num(p.dirs)
+            ))
+        } else if let Some(p) = crate::first_run::parse_content_progress(line) {
+            Some(format!(
+                "Reading contents · {} / {} files · {} indexed",
+                super::num(p.considered),
+                super::num(p.total),
+                super::num(p.indexed)
+            ))
+        } else {
+            if !line.trim().is_empty() {
+                reason = super::truncate(line, 300);
+            }
+            None
+        };
+        message.is_none_or(|message| tx.send_blocking(Event::Progress(message)).is_ok())
+    })?;
+    if status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.is_empty())
-            .unwrap_or("Indexing did not finish");
-        Err(reason.to_string())
+        Err(if reason.is_empty() {
+            "Indexing did not finish. Try again.".into()
+        } else {
+            reason
+        })
     }
 }
 
@@ -265,6 +315,7 @@ impl FastFind {
             .or(cfg.hotkey)
             .unwrap_or_else(|| hotkey::default_spec().to_string());
         self.settings = Some(settings::Settings::new(&self.db, &shortcut, window, cx));
+        window.focus(&self.settings.as_ref().unwrap().back_focus, cx);
         let db = self.db.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -305,6 +356,9 @@ impl FastFind {
             }
         };
         settings.busy = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        settings.cancel = Some(cancel.clone());
+        settings.retry_job = Some(job.clone());
         settings.failed = false;
         settings.message = Some("Preparing the index…".into());
         self.connection_revision += 1;
@@ -316,7 +370,7 @@ impl FastFind {
         let db = self.db.clone();
         let (tx, rx) = async_channel::unbounded();
         std::thread::spawn(move || {
-            let result = job.run(&bin, &db, &tx);
+            let result = job.run(&bin, &db, &tx, &cancel);
             let _ = tx.send_blocking(settings::Event::Finished(result));
         });
         cx.spawn(async move |this, cx| {
@@ -329,19 +383,22 @@ impl FastFind {
                     match event {
                         settings::Event::Progress(message) => settings.message = Some(message),
                         settings::Event::Finished(result) => {
+                            this.restore_focus = true;
                             settings.busy = false;
+                            settings.cancel = None;
                             settings.excludes =
                                 fastfind_app::config::Config::load(&this.db).exclude;
                             match result {
                                 Ok(roots) => {
                                     settings.roots = roots;
+                                    settings.retry_job = None;
                                     settings.message =
                                         Some("Changes applied. The index is ready.".into());
                                     settings.failed = false;
                                 }
                                 Err(error) => {
+                                    settings.failed = error != crate::job_process::CANCELLED;
                                     settings.message = Some(error);
-                                    settings.failed = true;
                                 }
                             }
                             this.reconnect(cx);
@@ -606,8 +663,13 @@ impl FastFind {
             );
         }
         let message = settings.message.clone();
+        let panel_scroll = settings.scroll.clone();
         div()
+            .on_children_prepainted(move |_, window, _| {
+                crate::controls::reveal_requested(&panel_scroll, window)
+            })
             .id("settings-page")
+            .track_scroll(&settings.scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -622,13 +684,58 @@ impl FastFind {
                     .justify_between()
                     .child(div().text_lg().child("Settings"))
                     .child(
-                        control("settings-back", "Back to search", busy, palette).on_click(
-                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                        ),
+                        control("settings-back", "Back to search", busy, palette)
+                            .track_focus(&settings.back_focus)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            ),
                     ),
             )
+            .when(busy, |page| {
+                page.child(
+                    control(
+                        "cancel-index-job",
+                        "Stop indexing",
+                        settings
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|v| v.load(Ordering::Relaxed)),
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(settings) = this.settings.as_mut() {
+                            if let Some(cancel) = &settings.cancel {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                            settings.message =
+                                Some("Stopping indexing and reopening saved indexes…".into());
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(!busy && settings.retry_job.is_some(), |page| {
+                page.child(
+                    control("retry-index-job", "Retry task", false, palette).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(job) =
+                                this.settings.as_ref().and_then(|s| s.retry_job.clone())
+                            {
+                                this.start_settings_job(job, cx);
+                            }
+                        },
+                    )),
+                )
+            })
             .children(message.map(|message| {
                 div()
+                    .id("maintenance-status")
+                    .role(if settings.failed {
+                        gpui_kit::Role::Alert
+                    } else {
+                        gpui_kit::Role::Status
+                    })
+                    .aria_label(message.clone())
                     .text_sm()
                     .text_color(if settings.failed {
                         palette.danger

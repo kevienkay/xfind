@@ -4,7 +4,7 @@
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**当前状态**：全链路可用，而且每一项都有实测或测试撑着 —— 文件名引擎、活索引与 `delta.bin`、停机追赶、全文引擎与 CJK bigram、内容索引自动跟随、统一搜索 API、常驻索引服务、GPUI 窗口（热键 / 菜单栏 / 右键菜单 / Tab 切换）、单实例与请求交接、登录启动、`doctor` 自检。
+**当前状态**：全链路可用，而且每一项都有实测或测试撑着 —— 文件名引擎、活索引与 `delta.bin`、停机追赶、全文引擎与 CJK bigram、内容索引自动跟随、统一搜索 API、常驻索引服务、GPUI 窗口（热键 / 菜单栏 / 右键菜单 / Ctrl+Tab 切换）、单实例与请求交接、登录启动、`doctor` 自检。
 
 本机（2026-12-13）跑的是整卷：**3,113,090 节点 / 287.6 MB 快照 / 410 MB 常驻**，冷启动 **0.19 s**（含重放 5 万条变更日志），`chrome` **0.3–6.7 ms**，`a` **32–37 ms**（2,034,041 个匹配，只给计数 + 索引序前 20）。
 
@@ -19,6 +19,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/MEMORY.md`](docs/MEMORY.md) — 内存优化：338 万节点上减少约 51 MB 分配；搜索延迟、快照兼容与复现方法
 - [`docs/MMAP-DEFAULT.md`](docs/MMAP-DEFAULT.md) — 守护进程默认 mmap：私有 backing、安全回退和最新实测
 - [`docs/UI-EXPERIENCE.md`](docs/UI-EXPERIENCE.md) — 新界面、交互改进及三平台适配的进度与验收
+- [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复和 UI 性能/内存验收
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
@@ -64,6 +65,8 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 窗口右上角的 **Settings** 可以添加索引目录、重建索引、建立正文索引、查看正文状态、排除目录和修改全局热键。修改排除目录后会自动重建索引，保存热键后立即生效。重建期间窗口显示当前任务，结束后自动恢复搜索。
 
 **Settings → Appearance** 可选择跟随系统、浅色或深色，立即生效并自动保存。结果列表单击选中，双击或 Enter 打开；连续输入时暂留的旧结果会淡化且不可打开。也可使用 `fastfind config theme system`（或 `light` / `dark`），下次打开窗口时生效。
+
+搜索栏下方可组合类型、大小、修改时间与目录筛选。Tab / Shift+Tab 遍历控件，Ctrl+Tab 切换搜索模式；选中结果后可定位所在目录或复制路径。索引任务显示真实进度，支持停止和失败重试。
 
 设置仍放在索引旁的 `~/.fastfind/config`，命令行也可以修改，注释和手写的行会保留：
 
@@ -115,7 +118,7 @@ cargo build --release
 ./target/release/fastfind watch ~/Documents
 
 # 窗口（GPUI）：自动连上 daemon，连不上就自己起一个
-# 窗口的 Names / Contents 按钮切换文件名和正文搜索，Tab 也能切换
+# 窗口的 Names / Contents 按钮切换文件名和正文搜索，Ctrl+Tab 也能切换
 # 正文索引可在 Settings 中建立，结果显示命中片段
 # 注意：UI 需要 nightly（rust-toolchain.toml 已钉好），引擎本身仍是 stable
 cargo build -p fastfind-ui --release
@@ -167,7 +170,7 @@ a b   a | b   !a   (a|b) c
 | `crates/content` | Tantivy 全文索引、CJK bigram 分词、文本提取与过滤、内容状态表 |
 | `crates/app` | 统一搜索 API：模式（filename/fulltext/combined）、结构化过滤器、RRF 融合、身份→路径解析；单实例锁与请求交接（`single`） |
 | `apps/cli` | `fastfind index\|content\|search\|serve\|catchup\|stats\|bench\|verify\|watch\|volumes\|login\|doctor\|config` |
-| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航、Tab 切换名字/内容、右键菜单、菜单栏、全局热键、登录启动、启动错误常驻条（`gpui-kit` 组件，见 PHASE9/10） |
+| `apps/ui` | GPUI 窗口：搜索框、虚拟列表、键盘导航、Ctrl+Tab 切换名字/内容、右键菜单、菜单栏、全局热键、登录启动、启动错误常驻条（`gpui-kit` 组件，见 PHASE9/10） |
 
 ## 验证
 
@@ -177,7 +180,7 @@ cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 39 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 343 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 51 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 343 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 
