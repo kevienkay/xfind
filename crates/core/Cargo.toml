@@ -6,3 +6,11 @@ license.workspace = true
 description = "FastFind search core: in-memory file table, name index, query engine"
 
 [dependencies]
+memmap2 = { version = "0.9.12", optional = true }
+tempfile = { version = "3.27.0", optional = true }
+
+[features]
+default = ["mmap"]
+mmap = ["dep:memmap2", "dep:tempfile"]
+# Kept for the original benchmarks and downstream build commands.
+mmap-experiment = ["mmap"]

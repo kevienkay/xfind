@@ -1,0 +1,202 @@
+{
+  "stages": [
+    {
+      "phase": "before",
+      "heap_bytes": 361277480,
+      "descriptors": 4,
+      "mapped_bytes": 0,
+      "rss_bytes": 495370240,
+      "snapshot_regions": 0
+    },
+    {
+      "phase": "after_fd_pressure",
+      "heap_bytes": 361285736,
+      "descriptors": 4,
+      "mapped_bytes": 0,
+      "rss_bytes": 878952448,
+      "snapshot_regions": 0
+    },
+    {
+      "phase": "mapped",
+      "heap_bytes": 612181389,
+      "descriptors": 6,
+      "mapped_bytes": 110379550,
+      "rss_bytes": 897024000,
+      "snapshot_regions": 1
+    },
+    {
+      "phase": "first_drop",
+      "heap_bytes": 361285736,
+      "descriptors": 4,
+      "mapped_bytes": 0,
+      "rss_bytes": 876920832,
+      "snapshot_regions": 0
+    },
+    {
+      "phase": "finished",
+      "heap_bytes": 361285736,
+      "descriptors": 4,
+      "mapped_bytes": 0,
+      "rss_bytes": 860110848,
+      "snapshot_regions": 0
+    }
+  ],
+  "cycles": [
+    {
+      "cycle": 0,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 1,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 2,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 3,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 4,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 5,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 6,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 7,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 8,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 9,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 10,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 11,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 12,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 13,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 14,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 15,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 16,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 17,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 18,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 19,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 20,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 21,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 22,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 23,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 24,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 25,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 26,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 27,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 28,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    },
+    {
+      "cycle": 29,
+      "heap_after_drop": 361285736,
+      "descriptors": 4
+    }
+  ],
+  "result": {
+    "cycles": 30,
+    "min_heap_after_drop": 361285736,
+    "max_heap_after_drop": 361285736,
+    "verified_queries": 420
+  }
+}

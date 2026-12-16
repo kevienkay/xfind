@@ -5,6 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "FastFind application layer: unified search across native and content engines"
 
+[features]
+mmap-experiment = ["fastfind-core/mmap-experiment"]
+
+[[example]]
+name = "mmap_search"
+required-features = ["mmap-experiment"]
+
+[[example]]
+name = "mmap_lifecycle"
+required-features = ["mmap-experiment"]
+
 [dependencies]
 fastfind-core = { workspace = true }
 fastfind-content = { workspace = true }

@@ -7,6 +7,55 @@ use fastfind_core::{search, snapshot, IndexBuilder, Query, Snapshot};
 const DIR: u32 = ATTR_DIRECTORY;
 
 #[test]
+fn one_byte_results_count_current_names_once_before_and_after_reload() {
+    use fastfind_core::{live::apply_changes, Change};
+    let mut b = IndexBuilder::new(8, 1, b'/');
+    b.upsert(1, 1, "/", 0, 0, 0, DIR);
+    b.upsert(2, 1, "alpha", 1, 0, 0, 0);
+    b.upsert(3, 1, "zzz", 1, 0, 0, 0);
+    b.upsert(4, 1, "beta", 1, 0, 0, 0);
+    let mut snap = b.finish();
+    let changes: Vec<_> = [(2, "zzz"), (3, "beta"), (44, "beta")]
+        .into_iter()
+        .map(|(frn, name)| Change::Upsert {
+            frn,
+            parent_frn: 1,
+            name: name.into(),
+            size: 1,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+        })
+        .collect();
+    apply_changes(&mut snap, &changes);
+    let check = |snap: &Snapshot| {
+        let (hits, stats) = search(snap, &Query::parse("a", 0), 20);
+        assert!(stats.unranked);
+        assert_eq!(stats.candidates, 3);
+        let mut frns: Vec<_> = hits
+            .iter()
+            .map(|h| snap.table.frn[h.node as usize])
+            .collect();
+        frns.sort_unstable();
+        assert_eq!(frns, [3, 4, 44]);
+    };
+    check(&snap);
+    // Simulate an older v8 writer, which only knew deleted/root bits. The
+    // loader must derive delta membership instead of relying on serialized bit 2.
+    for flags in &mut snap.table.flags {
+        *flags &= fastfind_core::FLAG_DELETED | fastfind_core::FLAG_ROOT;
+    }
+    let mut bytes = Vec::new();
+    snapshot::write_snapshot(&snap, &mut bytes).unwrap();
+    // The membership flag is derived from delta even on older v8 writers.
+    let loaded = snapshot::read_snapshot(&bytes).unwrap();
+    check(&loaded);
+    check(&IndexBuilder::from_snapshot(&loaded).finish());
+    snap.rebuild_index();
+    check(&snap);
+}
+
+#[test]
 fn compact_sizes_match_scalar_predicates_including_large_files_and_unknown() {
     use fastfind_core::{eval_node, ATTR_HIDDEN};
     let mut b = IndexBuilder::new(16, 1, b'/');

@@ -172,6 +172,7 @@ impl<'a> Mutator<'a> {
             }
             // Only a name change can leave the index unable to find this node.
             if renamed || was_deleted {
+                self.snap.table.flags[node as usize] |= FLAG_UNINDEXED;
                 self.snap.delta.push(node);
             }
             self.stats.updated += 1;
@@ -193,6 +194,7 @@ impl<'a> Mutator<'a> {
                 self.pending.push((node, parent_frn));
             }
         }
+        self.snap.table.flags[node as usize] |= FLAG_UNINDEXED;
         self.snap.delta.push(node);
         self.stats.inserted += 1;
         node
@@ -241,6 +243,7 @@ impl<'a> Mutator<'a> {
                 }
             }
         }
+        self.snap.table.flags[node as usize] |= FLAG_UNINDEXED;
         self.snap.delta.push(node);
         self.stats.updated += 1;
         true

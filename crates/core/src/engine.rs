@@ -325,6 +325,9 @@ impl Snapshot {
     /// "a subtree is a contiguous range" exactly once per rebuild.
     pub fn rebuild_index(&mut self) {
         self.reorder_dfs();
+        for flags in &mut self.table.flags {
+            *flags &= !FLAG_UNINDEXED;
+        }
         self.index = NameIndex::build(&self.names, &self.table);
         self.delta.clear();
     }
@@ -497,6 +500,9 @@ impl IndexBuilder {
         let dir_end = crate::table::apply_layout(&mut self.table, &layout);
         self.table.shrink();
         self.names.shrink();
+        for flags in &mut self.table.flags {
+            *flags &= !FLAG_UNINDEXED;
+        }
         let index = NameIndex::build(&self.names, &self.table);
         Snapshot {
             volume_id: self.volume_id,

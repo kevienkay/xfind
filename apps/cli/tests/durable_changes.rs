@@ -363,6 +363,12 @@ fn a_layout_change_is_published_even_with_the_save_gate_shut() {
     // The gate cannot open on its own: no interval, and a change count nothing
     // reaches. Only a rebuild may trigger the save.
     s.serve(&["--save-interval", "3600", "--save-min-changes", "1000000"]);
+    assert!(
+        fastfind_app::ipc::query(&s.db(), &fastfind_app::ipc::Request::new("f7"))
+            .unwrap()
+            .mapped_bytes
+            > 0
+    );
 
     // Eleven nodes, six of them tombstoned: `tombs * 4 > n`, so `finish`
     // compacts. Each removal is its own batch, so the last one is the one that
@@ -389,6 +395,13 @@ fn a_layout_change_is_published_even_with_the_save_gate_shut() {
     }
 
     // And the published baseline is the one that describes the deletions.
+    assert!(
+        fastfind_app::ipc::query(&s.db(), &fastfind_app::ipc::Request::new("f7"))
+            .unwrap()
+            .mapped_bytes
+            > 0,
+        "a rebuild lost the default mmap storage"
+    );
     let out = s.run(&["search", "f7", "--no-daemon"]);
     let body = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -401,6 +414,43 @@ fn a_layout_change_is_published_even_with_the_save_gate_shut() {
         !body.contains("f0.txt"),
         "the baseline kept a tombstone:\n{body}"
     );
+}
+
+#[test]
+fn default_mmap_is_independent_of_the_snapshot_path() {
+    let mut s = Sandbox::new("mmap-default");
+    s.index();
+    s.serve(&[]);
+    let req = fastfind_app::ipc::Request::new("seed");
+    let first = fastfind_app::ipc::query(&s.db(), &req).unwrap();
+    assert!(first.ok);
+    assert!(
+        first.mapped_bytes > 0,
+        "serve did not enable mmap by default"
+    );
+    let stats = s.run(&["stats"]);
+    assert!(stats.status.success());
+    assert!(String::from_utf8_lossy(&stats.stdout).contains("mapped (live)"));
+    // The service maps its private backing, not this publicly writable file.
+    fs::write(s.native_file("snapshot.bin"), b"rewritten in place").unwrap();
+    let after = fastfind_app::ipc::query(&s.db(), &req).unwrap();
+    assert_eq!(after.mapped_bytes, first.mapped_bytes);
+    assert_eq!(
+        after.response.unwrap().results[0].path,
+        first.response.unwrap().results[0].path
+    );
+}
+
+#[test]
+fn serve_heap_override_still_answers_queries() {
+    let mut s = Sandbox::new("heap-override");
+    s.index();
+    s.serve(&["--heap"]);
+    let reply =
+        fastfind_app::ipc::query(&s.db(), &fastfind_app::ipc::Request::new("seed")).unwrap();
+    assert!(reply.ok);
+    assert_eq!(reply.mapped_bytes, 0);
+    assert_eq!(reply.response.unwrap().results.len(), 1);
 }
 
 /// A log that only records creations is a log that grows the index forever.

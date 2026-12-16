@@ -30,6 +30,74 @@ use crate::namepool::NamePool;
 use crate::query::{eq_fold, starts_with_fold};
 use crate::table::FileTable;
 
+/// Mapped posting bytes are immutable. The service uses an owned anonymous
+/// backing file, so replacing or truncating a snapshot cannot invalidate them.
+pub(crate) enum PostingBytes {
+    Owned(Vec<u8>),
+    #[cfg(feature = "mmap")]
+    Mapped {
+        map: memmap2::Mmap,
+        file: std::fs::File,
+        offset: u64,
+    },
+}
+
+impl From<Vec<u8>> for PostingBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+impl std::ops::Deref for PostingBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            #[cfg(feature = "mmap")]
+            Self::Mapped { map, .. } => map,
+        }
+    }
+}
+impl PostingBytes {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            #[cfg(feature = "mmap")]
+            Self::Mapped { .. } => 0,
+        }
+    }
+    fn shrink(&mut self) {
+        match self {
+            Self::Owned(bytes) => bytes.shrink_to_fit(),
+            #[cfg(feature = "mmap")]
+            Self::Mapped { .. } => {}
+        }
+    }
+    fn adapt(&mut self, rows: &mut [TriEntry], names: usize) {
+        match self {
+            Self::Owned(bytes) => adapt_postings(rows, bytes, names),
+            #[cfg(feature = "mmap")]
+            Self::Mapped { .. } => {}
+        }
+    }
+    #[cfg(feature = "mmap")]
+    fn remap(&mut self) -> std::io::Result<()> {
+        if let Self::Mapped { map, file, offset } = self {
+            // SAFETY: the backing remains private to this index, or is covered
+            // by the unsafe loader's immutability contract. &mut self excludes
+            // any outstanding slice borrow.
+            let fresh = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(*offset)
+                    .len(map.len())
+                    .map(&*file)?
+            };
+            *map = fresh;
+        }
+        Ok(())
+    }
+}
+
 /// Trigrams are indexed over the **whole** name, not a prefix.
 ///
 /// An earlier version capped this at 48 bytes to keep the index bounded, which
@@ -173,14 +241,33 @@ fn adapt_postings(rows: &mut [TriEntry], bytes: &mut Vec<u8>, names: usize) {
 
 fn bitmap_from_varints(bytes: &[u8], len: usize, names: usize, count: u32) -> Option<Vec<u8>> {
     let mut bitmap = vec![0u8; len];
+    visit_varints(bytes, names, count, |node| {
+        bitmap[node as usize / 8] |= 1 << (node % 8);
+    })
+    .then_some(bitmap)
+}
+
+/// Validate complete, increasing, in-range u32 postings without allocating a
+/// decoded list. Shared with bitmap conversion; queries can then use the fast
+/// decoder under the snapshot's immutable-backing contract.
+pub(crate) fn valid_varints(bytes: &[u8], names: usize, count: u32) -> bool {
+    visit_varints(bytes, names, count, |_| {})
+}
+
+fn visit_varints(bytes: &[u8], names: usize, count: u32, mut visit: impl FnMut(u32)) -> bool {
     let (mut p, mut prev, mut seen) = (0, 0u32, 0u32);
     while p < bytes.len() {
+        if seen == count {
+            return false;
+        }
         let (mut delta, mut shift) = (0u32, 0u32);
         loop {
-            let b = *bytes.get(p)?;
+            let Some(&b) = bytes.get(p) else {
+                return false;
+            };
             p += 1;
             if shift > 28 || (shift == 28 && b > 15) {
-                return None;
+                return false;
             }
             delta |= ((b & 127) as u32) << shift;
             if b < 128 {
@@ -188,15 +275,17 @@ fn bitmap_from_varints(bytes: &[u8], len: usize, names: usize, count: u32) -> Op
             }
             shift += 7;
         }
-        let node = prev.checked_add(delta)?;
+        let Some(node) = prev.checked_add(delta) else {
+            return false;
+        };
         if node as usize >= names || (seen > 0 && node <= prev) {
-            return None;
+            return false;
         }
-        bitmap[node as usize / 8] |= 1 << (node % 8);
+        visit(node);
         prev = node;
         seen += 1;
     }
-    (seen == count).then_some(bitmap)
+    seen == count
 }
 
 #[derive(Clone, Copy)]
@@ -240,10 +329,9 @@ fn write_varint(out: &mut Vec<u8>, mut v: u32) {
     out.push(v as u8);
 }
 
-/// Decode one LEB128 value. The input is a file this process wrote, so there is
-/// no malformed-data branch: a truncated stream would mean a corrupt snapshot,
-/// which `read_snapshot` has already rejected by checksum-of-structure (every
-/// section is length-prefixed).
+/// Decode one LEB128 value. Builders produce valid streams and snapshot loading
+/// validates every stream before publishing it. Mapped backing must remain
+/// immutable for that guarantee to hold throughout queries.
 #[inline]
 fn read_varint(b: &[u8], mut p: usize) -> (u32, usize) {
     let mut v = 0u32;
@@ -312,7 +400,7 @@ pub struct NameIndex {
     /// trigram -> (count, byte range), sorted by key.
     tri: Vec<TriEntry>,
     /// Delta-encoded name ids for every trigram, back to back.
-    tri_bytes: Vec<u8>,
+    tri_bytes: PostingBytes,
     /// Total trigram postings. `tri_bytes.len()` cannot answer this any more.
     postings: u32,
     /// bigram -> (count, byte range), sorted by key.
@@ -324,7 +412,7 @@ pub struct NameIndex {
     /// without it those fall back to reading every name in the corpus.
     bi: Vec<TriEntry>,
     /// Delta-encoded name ids for every bigram, back to back.
-    bi_bytes: Vec<u8>,
+    bi_bytes: PostingBytes,
     /// Total bigram postings.
     bi_postings: u32,
 }
@@ -357,10 +445,10 @@ impl NameIndex {
             by_name_ids,
             sorted,
             tri,
-            tri_bytes,
+            tri_bytes: tri_bytes.into(),
             postings,
             bi,
-            bi_bytes,
+            bi_bytes: bi_bytes.into(),
             bi_postings,
         };
         me.shrink();
@@ -375,15 +463,15 @@ impl NameIndex {
         table: &FileTable,
         sorted: Vec<NameId>,
         mut tri: Vec<TriEntry>,
-        mut tri_bytes: Vec<u8>,
+        mut tri_bytes: PostingBytes,
         postings: u32,
         mut bi: Vec<TriEntry>,
-        mut bi_bytes: Vec<u8>,
+        mut bi_bytes: PostingBytes,
         bi_postings: u32,
     ) -> Self {
         let (by_name_offsets, by_name_ids) = build_by_name(table, names.len());
-        adapt_postings(&mut tri, &mut tri_bytes, sorted.len());
-        adapt_postings(&mut bi, &mut bi_bytes, sorted.len());
+        tri_bytes.adapt(&mut tri, sorted.len());
+        bi_bytes.adapt(&mut bi, sorted.len());
         Self {
             by_name_offsets,
             by_name_ids,
@@ -451,16 +539,91 @@ impl NameIndex {
         self.by_name_ids.shrink_to_fit();
         self.sorted.shrink_to_fit();
         self.tri.shrink_to_fit();
-        self.tri_bytes.shrink_to_fit();
+        self.tri_bytes.shrink();
         self.bi.shrink_to_fit();
-        self.bi_bytes.shrink_to_fit();
+        self.bi_bytes.shrink();
     }
 
     pub fn heap_bytes(&self) -> usize {
         (self.by_name_offsets.capacity() + self.by_name_ids.capacity() + self.sorted.capacity()) * 4
             + (self.tri.capacity() + self.bi.capacity()) * std::mem::size_of::<TriEntry>()
-            + self.tri_bytes.capacity()
-            + self.bi_bytes.capacity()
+            + self.tri_bytes.heap_bytes()
+            + self.bi_bytes.heap_bytes()
+    }
+
+    /// Move posting arenas into an OS-cleaned, immutable backing file. No path
+    /// or writable handle is exposed. Prepare both maps before replacing either
+    /// arena, so any I/O failure leaves the existing index usable.
+    #[cfg(feature = "mmap")]
+    pub fn map_postings_in(&mut self, directory: &std::path::Path) -> std::io::Result<usize> {
+        use std::io::Write;
+        let already_mapped =
+            |bytes: &PostingBytes| bytes.is_empty() || matches!(bytes, PostingBytes::Mapped { .. });
+        if already_mapped(&self.tri_bytes) && already_mapped(&self.bi_bytes) {
+            return Ok(self.mapped_postings_bytes());
+        }
+        // Placed on the index filesystem, not an arbitrary /tmp tmpfs. The OS
+        // removes the file when its last handle closes, including after a crash.
+        let mut file = tempfile::tempfile_in(directory)?;
+        file.write_all(&self.tri_bytes)?;
+        file.write_all(&self.bi_bytes)?;
+        file.flush()?;
+        let map = |bytes: &[u8], offset: u64| -> std::io::Result<PostingBytes> {
+            if bytes.is_empty() {
+                return Ok(Vec::new().into());
+            }
+            let handle = file.try_clone()?;
+            // SAFETY: these completed bytes belong only to this index. All
+            // subsequent access is read-only, and the file has no public path
+            // or handle through which a caller could truncate or modify it.
+            let view = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(offset)
+                    .len(bytes.len())
+                    .map(&handle)?
+            };
+            Ok(PostingBytes::Mapped {
+                map: view,
+                file: handle,
+                offset,
+            })
+        };
+        let tri = map(&self.tri_bytes, 0)?;
+        let bi = map(&self.bi_bytes, self.tri_bytes.len() as u64)?;
+        self.tri_bytes = tri;
+        self.bi_bytes = bi;
+        Ok(self.mapped_postings_bytes())
+    }
+
+    /// Mapped byte capacity is distinct from private heap allocation and RSS.
+    pub fn mapped_postings_bytes(&self) -> usize {
+        #[cfg(feature = "mmap")]
+        {
+            self.mapped_postings().map(|v| v.len()).sum()
+        }
+        #[cfg(not(feature = "mmap"))]
+        {
+            0
+        }
+    }
+
+    /// File-backed bytes, reported separately from heap allocations.
+    #[cfg(feature = "mmap")]
+    pub fn mapped_postings(&self) -> impl Iterator<Item = &[u8]> {
+        [&self.tri_bytes, &self.bi_bytes]
+            .into_iter()
+            .filter_map(|bytes| match bytes {
+                PostingBytes::Mapped { map, .. } => Some(&map[..]),
+                _ => None,
+            })
+    }
+
+    /// Recreate only the posting mappings to measure first-touch page faults.
+    /// This does not evict the operating system's file cache.
+    #[cfg(feature = "mmap")]
+    pub fn remap_postings(&mut self) -> std::io::Result<()> {
+        self.tri_bytes.remap()?;
+        self.bi_bytes.remap()
     }
 
     // ---- raw access (snapshot.rs) ----

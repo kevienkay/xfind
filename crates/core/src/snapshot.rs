@@ -28,7 +28,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::engine::Snapshot;
-use crate::index::{NameIndex, TriEntry};
+use crate::index::{NameIndex, PostingBytes, TriEntry};
 use crate::namepool::NamePool;
 use crate::table::FileTable;
 use crate::Error;
@@ -65,6 +65,28 @@ pub fn load(path: &Path) -> Result<Snapshot, Error> {
     // straight into the `Vec` that will hold them instead, so the peak is the
     // structures plus a 64 KiB chunk.
     read_snapshot_from(io::BufReader::with_capacity(1 << 20, f))
+}
+
+/// Experimental v8 loader: map posting arenas, copy the mutable columns.
+/// The normal application never calls this loader.
+///
+/// # Safety
+/// The opened file must not be modified or truncated while the snapshot lives.
+/// Atomic path replacement is allowed: existing mappings keep the old inode.
+/// The caller must arrange exclusive ownership or an equivalent writer protocol.
+#[cfg(feature = "mmap")]
+pub unsafe fn load_mapped(path: &Path) -> Result<Snapshot, Error> {
+    let file = File::open(path)?;
+    let mut r = R {
+        source: Source::Mapped(io::BufReader::with_capacity(1 << 20, file)),
+        position: 0,
+    };
+    let mut snap = parse(&mut r)?;
+    // Complete stream validation touches every posting page. Release those
+    // process mappings after validation, retaining the same immutable inode.
+    // This drops validation's page-table residency without evicting file cache.
+    snap.index.remap_postings()?;
+    Ok(snap)
 }
 
 /// Parse a snapshot from any reader, one section at a time.
@@ -225,6 +247,10 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
         return Err(Error::Corrupt("bad magic"));
     }
     let version = r.u32()?;
+    #[cfg(feature = "mmap")]
+    if matches!(r.source, Source::Mapped(_)) && version != SNAPSHOT_VERSION {
+        return Err(Error::Corrupt("experimental mmap requires a v8 snapshot"));
+    }
     if !matches!(version, 6 | 7 | SNAPSHOT_VERSION) {
         return Err(Error::Corrupt("snapshot version mismatch"));
     }
@@ -342,6 +368,19 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
 
     let delta_count = r.u32()? as usize;
     let delta = read_u32s(r, delta_count)?;
+    // v6/v7/v8 snapshots predate the derived flag. Never trust a saved bit:
+    // delta is authoritative, including when a name now uses an existing id
+    // and the CSR rebuilt below would otherwise count that node twice.
+    for flags in &mut table.flags {
+        *flags &= !crate::model::FLAG_UNINDEXED;
+    }
+    for &node in &delta {
+        let flags = table
+            .flags
+            .get_mut(node as usize)
+            .ok_or(Error::Corrupt("delta node out of range"))?;
+        *flags |= crate::model::FLAG_UNINDEXED;
+    }
 
     let range_count = r.u32()? as usize;
     let mut dir_end = Vec::with_capacity(range_count);
@@ -361,11 +400,11 @@ fn parse(r: &mut R) -> Result<Snapshot, Error> {
 
     let (tri, postings) = read_rows(r)?;
     let bytes_len = r.u32()? as usize;
-    let tri_bytes = r.take(bytes_len)?.to_vec();
+    let tri_bytes = r.posting_bytes(bytes_len)?;
 
     let (bi, bi_postings) = read_rows(r)?;
     let bytes_len = r.u32()? as usize;
-    let bi_bytes = r.take(bytes_len)?.to_vec();
+    let bi_bytes = r.posting_bytes(bytes_len)?;
     validate_postings(&tri, &tri_bytes, sorted_count, version)?;
     validate_postings(&bi, &bi_bytes, sorted_count, version)?;
 
@@ -425,6 +464,7 @@ fn validate_postings(
         let end = rows.get(i + 1).map_or(bytes.len(), |r| r.at as usize);
         if end > bytes.len()
             || row.at as usize > end
+            || row.count == 0
             || row.count as usize > names
             || row.gram() > 0x00ff_ffff
             || (version < 8 && row.is_bitmap())
@@ -440,6 +480,8 @@ fn validate_postings(
             {
                 return Err(Error::Corrupt("invalid posting bitmap"));
             }
+        } else if !crate::index::valid_varints(&bytes[row.at as usize..end], names, row.count) {
+            return Err(Error::Corrupt("invalid posting varints"));
         }
     }
     Ok(())
@@ -450,7 +492,12 @@ fn validate_postings(
 /// Read one n-gram table's rows and the number of postings they describe.
 fn read_rows(r: &mut R) -> Result<(Vec<TriEntry>, u32), Error> {
     let count = r.u32()? as usize;
-    let flat = read_u32s(r, count * 3)?;
+    let flat = read_u32s(
+        r,
+        count
+            .checked_mul(3)
+            .ok_or(Error::Corrupt("posting row count overflow"))?,
+    )?;
     let mut rows = Vec::with_capacity(count);
     let mut postings = 0u32;
     for i in 0..count {
@@ -459,7 +506,9 @@ fn read_rows(r: &mut R) -> Result<(Vec<TriEntry>, u32), Error> {
             count: flat[i * 3 + 1],
             at: flat[i * 3 + 2],
         };
-        postings += e.count;
+        postings = postings
+            .checked_add(e.count)
+            .ok_or(Error::Corrupt("posting count overflow"))?;
         rows.push(e);
     }
     Ok((rows, postings))
@@ -477,23 +526,38 @@ fn put_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
 /// peak was 710 MB. Reading each section straight into the `Vec` that will hold
 /// it drops the file copy entirely — the sections are flat columns of
 /// little-endian scalars, so there is nothing to seek back to.
+enum Source<'a> {
+    Reader(Box<dyn Read + 'a>),
+    #[cfg(feature = "mmap")]
+    Mapped(io::BufReader<File>),
+}
 struct R<'a> {
-    r: Box<dyn Read + 'a>,
+    source: Source<'a>,
+    position: u64,
 }
 
 impl<'a> R<'a> {
     fn new(bytes: &'a [u8]) -> R<'a> {
         R {
-            r: Box::new(io::Cursor::new(bytes)),
+            source: Source::Reader(Box::new(io::Cursor::new(bytes))),
+            position: 0,
         }
     }
 
     fn from_reader(r: impl Read + 'a) -> R<'a> {
-        R { r: Box::new(r) }
+        R {
+            source: Source::Reader(Box::new(r)),
+            position: 0,
+        }
     }
 
     fn fill(&mut self, dst: &mut [u8]) -> Result<(), Error> {
-        self.r.read_exact(dst).map_err(|e| {
+        let result = match &mut self.source {
+            Source::Reader(r) => r.read_exact(dst),
+            #[cfg(feature = "mmap")]
+            Source::Mapped(r) => r.read_exact(dst),
+        };
+        result.map_err(|e| {
             // A file that ends mid-section was the wrong file, not a disk
             // problem — `unexpected end of file` sends the reader looking in
             // the wrong place.
@@ -502,7 +566,39 @@ impl<'a> R<'a> {
             } else {
                 Error::from(e)
             }
-        })
+        })?;
+        self.position += dst.len() as u64;
+        Ok(())
+    }
+
+    fn posting_bytes(&mut self, n: usize) -> Result<PostingBytes, Error> {
+        #[cfg(feature = "mmap")]
+        if let Source::Mapped(reader) = &mut self.source {
+            use std::io::{Seek, SeekFrom};
+            if n == 0 {
+                return Ok(Vec::new().into());
+            }
+            let end = self
+                .position
+                .checked_add(n as u64)
+                .ok_or(Error::Corrupt("posting size overflow"))?;
+            if end > reader.get_ref().metadata()?.len() {
+                return Err(Error::Corrupt("truncated postings"));
+            }
+            // SAFETY: load_mapped's caller guarantees immutable backing bytes.
+            let map = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(self.position)
+                    .len(n)
+                    .map(reader.get_ref())?
+            };
+            let file = reader.get_ref().try_clone()?;
+            let offset = self.position;
+            reader.seek(SeekFrom::Current(n as i64))?;
+            self.position = end;
+            return Ok(PostingBytes::Mapped { map, file, offset });
+        }
+        Ok(self.take(n)?.into())
     }
 
     fn take(&mut self, n: usize) -> Result<Vec<u8>, Error> {
@@ -715,5 +811,37 @@ mod compatibility_tests {
         assert!(validate_postings(&[row], &[0, 2], 9, 8).is_err());
         assert!(validate_postings(&[row], &[0, 1], 9, 8).is_ok());
         assert!(validate_postings(&[row], &[0, 1], 9, 7).is_err());
+    }
+
+    #[test]
+    fn malformed_varint_lists_are_rejected_before_search() {
+        let row = TriEntry {
+            key: 1,
+            count: 1,
+            at: 0,
+        };
+        for data in [
+            vec![0x80],
+            vec![0x80, 0x80, 0x80, 0x80, 0x10],
+            vec![9],
+            vec![],
+        ] {
+            assert!(validate_postings(&[row], &data, 9, 8).is_err(), "{data:?}");
+        }
+        let two = TriEntry { count: 2, ..row };
+        assert!(validate_postings(&[two], &[1, 0], 9, 8).is_err());
+        assert!(validate_postings(&[row], &[0], 9, 8).is_ok());
+    }
+
+    #[test]
+    fn posting_count_overflow_returns_corruption_instead_of_panicking() {
+        let mut bytes = Vec::new();
+        for v in [2u32, 1, u32::MAX, 0, 2, 1, 1] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(matches!(
+            read_rows(&mut R::new(&bytes)),
+            Err(Error::Corrupt(_))
+        ));
     }
 }

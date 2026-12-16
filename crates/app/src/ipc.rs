@@ -186,6 +186,9 @@ pub struct Reply {
     /// of what this field is for.
     #[serde(default)]
     pub build: Option<Build>,
+    /// Immutable posting bytes currently mapped across the served volumes.
+    #[serde(default)]
+    pub mapped_bytes: usize,
 }
 
 /// The running binary, resolved once: `Reply` is built per request, and a
@@ -203,6 +206,7 @@ impl Reply {
             nodes,
             response: Some(response),
             build: self_build(),
+            mapped_bytes: 0,
         }
     }
 
@@ -213,6 +217,7 @@ impl Reply {
             nodes: 0,
             response: None,
             build: self_build(),
+            mapped_bytes: 0,
         }
     }
 }
@@ -361,6 +366,7 @@ impl Ctx {
         let mut merged: Vec<SearchResult> = Vec::new();
         let mut nodes = 0usize;
         let mut candidates = 0usize;
+        let mut mapped_bytes = 0usize;
         // Every volume has to agree before the merged page can be called
         // unranked: one volume that ranked its rows and one that did not is a
         // merge, and the merge orders by native score.
@@ -386,6 +392,7 @@ impl Ctx {
             // resolving ids outside it can name a different file. See
             // `LiveIndex::search_rows`.
             let mut r = vol.live.read(|s| {
+                mapped_bytes += s.index.mapped_postings_bytes();
                 self.engine
                     .search_with(s, vol.content.as_ref(), &per_volume)
             });
@@ -436,7 +443,9 @@ impl Ctx {
             took_ms: started.elapsed().as_secs_f64() * 1000.0,
             warnings,
         };
-        Reply::ok(response, nodes)
+        let mut reply = Reply::ok(response, nodes);
+        reply.mapped_bytes = mapped_bytes;
+        reply
     }
 }
 
@@ -1263,6 +1272,7 @@ mod tests {
         let r: Reply = serde_json::from_str(json).expect("an older reply must parse");
         assert_eq!(r.nodes, 7);
         assert_eq!(r.build, None);
+        assert_eq!(r.mapped_bytes, 0);
         assert_eq!(
             compare_builds(r.build.as_ref(), None),
             BuildState::Unreported

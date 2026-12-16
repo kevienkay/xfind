@@ -1026,10 +1026,9 @@ fn index_order_page(
     let want = limit.saturating_add(offset);
     let (mut matches, mut hits) = one_byte_scan(snap, needle, want);
 
-    // Nodes inserted since the index was built have no postings, so the scan
-    // above cannot see them. `delta` is exactly those nodes, and `rebuild_index`
-    // is what clears it — which is what makes the two sets disjoint, and why
-    // nothing here can be counted twice.
+    // Inserted/renamed nodes are handled here exclusively. The baseline scan
+    // skips FLAG_UNINDEXED even when its stale CSR still contains the node or
+    // a reload has rebuilt the CSR from its current name.
     if !snap.delta.is_empty() {
         let mut ctx = Ctx {
             snap,
@@ -1095,7 +1094,7 @@ fn one_byte_scan_with(
                 continue;
             }
             for &node in snap.index.nodes_with_name(nid) {
-                if snap.table.is_deleted(node) {
+                if snap.table.flags[node as usize] & (FLAG_DELETED | FLAG_UNINDEXED) != 0 {
                     continue;
                 }
                 matches += 1;
@@ -1119,7 +1118,7 @@ fn one_byte_scan_with(
                         continue;
                     }
                     for &node in snap.index.nodes_with_name(nid) {
-                        if snap.table.is_deleted(node) {
+                        if snap.table.flags[node as usize] & (FLAG_DELETED | FLAG_UNINDEXED) != 0 {
                             continue;
                         }
                         count += 1;
@@ -1217,16 +1216,31 @@ mod tests {
             };
             b.upsert(i as u64 + 2, 1, &format!("{stem}{i}.txt"), 0, 0, 0, 0);
         }
-        let snap = b.finish();
-
-        for want in [1usize, 17, 3_000] {
-            let (serial_count, serial_hits) = one_byte_scan_with(&snap, b"a", want, 1);
-            for threads in [2usize, 4, 8] {
-                let (count, hits) = one_byte_scan_with(&snap, b"a", want, threads);
-                assert_eq!(count, serial_count, "want {want}, threads {threads}");
-                let serial: Vec<NodeId> = serial_hits.iter().map(|h| h.node).collect();
-                let got: Vec<NodeId> = hits.iter().map(|h| h.node).collect();
-                assert_eq!(got, serial, "want {want}, threads {threads}");
+        let mut snap = b.finish();
+        for dirty in [false, true] {
+            if dirty {
+                let mut m = crate::live::Mutator::new(&mut snap);
+                m.rename(2, 1, "xyz-renamed");
+                m.rename(3, 1, "alpha-renamed");
+                m.upsert(10_000, 1, "alpha0.txt", 0, 0, 0, 0);
+                m.finish();
+            }
+            let expected = (0..snap.table.len())
+                .filter(|&node| {
+                    snap.table.flags[node] & (FLAG_DELETED | FLAG_UNINDEXED) == 0
+                        && contains_fold(snap.names.get(snap.table.name[node]), b"a")
+                })
+                .count();
+            for want in [1usize, 17, 3_000] {
+                let (serial_count, serial_hits) = one_byte_scan_with(&snap, b"a", want, 1);
+                assert_eq!(serial_count, expected);
+                for threads in [2usize, 4, 8] {
+                    let (count, hits) = one_byte_scan_with(&snap, b"a", want, threads);
+                    assert_eq!(count, serial_count, "want {want}, threads {threads}");
+                    let serial: Vec<NodeId> = serial_hits.iter().map(|h| h.node).collect();
+                    let got: Vec<NodeId> = hits.iter().map(|h| h.node).collect();
+                    assert_eq!(got, serial, "want {want}, threads {threads}");
+                }
             }
         }
     }

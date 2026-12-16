@@ -62,6 +62,9 @@ pub const ATTR_REPARSE_POINT: u32 = 0x0000_0400;
 pub const FLAG_DELETED: u8 = 1 << 0;
 /// Node is a volume root or a scan root; its `parent` is `NODE_NONE`.
 pub const FLAG_ROOT: u8 = 1 << 1;
+/// This node is answered through Snapshot::delta, never through the one-byte
+/// scan's baseline CSR. Derived again from delta when loading old snapshots.
+pub(crate) const FLAG_UNINDEXED: u8 = 1 << 2;
 
 pub fn is_dir(attrs: u32) -> bool {
     attrs & ATTR_DIRECTORY != 0

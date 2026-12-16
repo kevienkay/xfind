@@ -1893,6 +1893,10 @@ dependencies = [
 [[package]]
 name = "fastfind-core"
 version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "tempfile",
+]
 
 [[package]]
 name = "fastfind-platform"

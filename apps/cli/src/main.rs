@@ -174,6 +174,7 @@ OPTIONS
   --json            machine-readable output
 
 serve options:
+  --heap            use heap postings instead of the default memory mapping
   --idle-exit <s>   shut down after s seconds without a query (default: stay up)
   --save-interval <s>  shortest time between snapshot rewrites (default {save_interval})
   --save-min-changes <n>
@@ -1494,6 +1495,13 @@ fn render(resp: &SearchResponse, load_us: Option<u128>, args: &Args) {
     );
 }
 
+fn map_serving_postings(live: &LiveIndex, directory: &Path) {
+    match live.write(|s| s.index.map_postings_in(directory)) {
+        Ok(bytes) => eprintln!("postings: {} mapped", human_bytes(bytes as u64)),
+        Err(e) => eprintln!("note: cannot map postings ({e}); continuing with heap storage"),
+    }
+}
+
 /// Keep the index warm and answer queries over a socket.
 ///
 /// This is `watch` minus the REPL: the same reconciliation loop feeds a
@@ -1504,6 +1512,7 @@ fn render(resp: &SearchResponse, load_us: Option<u128>, args: &Args) {
 /// With no path it serves **every** volume indexed under the database. That is
 /// the shape the product needs: one daemon, one socket, one query that does not
 /// know which disk the answer is on.
+
 fn cmd_serve(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let db = args.db_dir();
@@ -1527,6 +1536,7 @@ fn cmd_serve(argv: &[String]) -> i32 {
         .filter(|n| *n > 0)
         .map(std::time::Duration::from_secs);
     let deep = args.has("deep");
+    let use_mmap = !args.has("heap");
     // How often a batch of new text files may be handed to `content`. Zero turns
     // it off; the tests use 1 s, which is why it is a flag and not a constant.
     let content_interval: u64 = args
@@ -1616,6 +1626,9 @@ fn cmd_serve(argv: &[String]) -> i32 {
             println!("{}", resumed.timings());
         }
         let live = resumed.live;
+        if use_mmap {
+            map_serving_postings(&live, &native_dir(&dir));
+        }
         let nodes = live.node_count();
         total_nodes += nodes;
 
@@ -1641,10 +1654,11 @@ fn cmd_serve(argv: &[String]) -> i32 {
         };
 
         println!(
-            "serving {}  ({} nodes{})",
+            "serving {}  ({} nodes{}, {} mapped)",
             root.display(),
             num(nodes as u64),
-            if content.is_some() { ", fulltext" } else { "" }
+            if content.is_some() { ", fulltext" } else { "" },
+            human_bytes(live.read(|s| s.index.mapped_postings_bytes()) as u64)
         );
 
         if let Some(w) = spawn_writer(
@@ -1665,6 +1679,7 @@ fn cmd_serve(argv: &[String]) -> i32 {
             // What the catch-up found: the content index has no journal, so
             // this list is the only way it learns about the downtime.
             resumed.touched,
+            use_mmap,
         ) {
             writers.push(w);
         }
@@ -1799,6 +1814,7 @@ fn spawn_writer(
     content_interval: u64,
     publish_first: bool,
     touched: Vec<PathBuf>,
+    use_mmap: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
@@ -1862,6 +1878,9 @@ fn spawn_writer(
                         // it to.
                         if stats.rebuilt {
                             publish_now = true;
+                            if use_mmap {
+                                map_serving_postings(&live, snap_path.parent().expect("snapshot directory"));
+                            }
                         }
                         // After `apply`, not before: a record that reached the
                         // log but not the table would be replayed by the next
@@ -2949,6 +2968,14 @@ fn cmd_stats(argv: &[String]) -> i32 {
     );
     println!("total RAM   {}", human_bytes(s.total_bytes() as u64));
     println!("snapshot    {}", human_bytes(bytes));
+    if let Ok(reply) = ipc::query(&db, &ipc::Request::new("name:=__fastfind_memory_status__")) {
+        if reply.ok {
+            println!(
+                "daemon      {} mapped (live)",
+                human_bytes(reply.mapped_bytes as u64)
+            );
+        }
+    }
     println!(
         "per node    {:.1} bytes (excluding name arena)",
         s.table_bytes as f64 / s.nodes.max(1) as f64
@@ -5181,6 +5208,8 @@ impl Args {
             if let Some(rest) = a.strip_prefix("--") {
                 if let Some((k, v)) = rest.split_once('=') {
                     flags.push((k.to_string(), v.to_string()));
+                } else if rest == "heap" {
+                    flags.push((rest.to_string(), "true".to_string()));
                 } else if i + 1 < argv.len() && !argv[i + 1].starts_with('-') {
                     flags.push((rest.to_string(), argv[i + 1].clone()));
                     i += 1;
@@ -5218,6 +5247,14 @@ impl Args {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn heap_switch_does_not_consume_the_following_root() {
+        let args =
+            super::Args::parse(&["--heap", "/tmp/root", "--db", "/tmp/db"].map(str::to_string));
+        assert!(args.has("heap"));
+        assert_eq!(args.pos, ["/tmp/root"]);
+        assert_eq!(args.flag("db"), Some("/tmp/db"));
+    }
     use super::*;
 
     /// A burst is what broke the cap. `cargo build` writes thousands of files
