@@ -2,14 +2,14 @@
 
 本轮对应规划中第 3 项「完整产品交互」和第 4 项「兼容性与性能验收」。功能实现与本机自动验证已完成；真实输入法候选窗、完整屏幕阅读器和三平台硬件验收单独保留，不以模拟测试代替。
 
-## 2026-12-17 重测（P0，当前版本 `21568e0`）
+## 2026-12-17 重测（P0，当前版本 `21568e0` / UI 侧 `735e53c`）
 
 按「重测当前版本并更新状态文档」执行，覆盖文件名、宽查询、正文和连续输入，并分开记录 UI 与 daemon 内存。
 
-**状态：daemon / 引擎侧已完成；UI 窗口侧待解锁屏幕后补测。** 测量时这台 Mac 处于锁屏状态
-（`CGSSessionScreenIsLocked=Yes`），GPUI 窗口在锁屏时不绘制帧：基准 UI 的探针能连上服务、收到回复
-（`searching=false`、`results_revision=Some(2)`），但等不到 `paint` 采样，90 秒后按超时退出。
-因此下面只有无窗口可测的数据，**不把引擎 / IPC 延迟当作 UI 的 input→paint 延迟**。
+**状态：daemon / 引擎侧与 UI 窗口侧均已完成。** daemon 侧于 2026-12-17 22:45 测完；当时这台 Mac
+处于锁屏（`CGSSessionScreenIsLocked=Yes`），GPUI 窗口锁屏不出帧，UI 侧推迟到 2026-12-18 00:58 解锁后补测。
+UI 二进制由当前 HEAD `735e53c` 构建：相对 `21568e0` 的改动只在 Windows/Linux 平台分支与快捷键模块重构，
+macOS 的渲染与搜索路径未变。
 
 ### 测量条件
 
@@ -39,7 +39,7 @@
 
 在引擎 / IPC 口径下，全部 9 个用例的 P95 都不超过 18.84 ms：最慢的是两字符 `co`（18.84 ms）和正文
 `chrome`（18.18 ms），宽查询 `a` 为 12.37 ms。按「普通查询 ≤50 ms、宽查询 ≤100 ms」的目标，daemon 侧
-已有余量；**UI 的 input→paint P95 仍待补测**，不能用这张表代替。
+已有余量；UI 的 input→paint 数字见下面「连续输入与 UI 端到端」一节。
 
 ### 内存（UI 与 daemon 分开）
 
@@ -65,38 +65,82 @@ RSS 含映射的 postings 页与正文索引 reader 的驻留页；footprint 小
 正文 `chrome` 15.588 ms / `report` 13.220 ms）。本轮**没有**做新的内存压缩：现有索引上的分配器存活
 字节是 365.2 MiB（核心）+ 5.45 MiB（正文只读）；是否继续压缩等 UI / daemon 完整重测后再决定。
 
-**UI 内存**：待补测（见下节）。2026-12-16 的 UI 数字（预热后 87.72 MiB RSS / 89.20 MiB footprint）
-对应旧版列表布局，不能当作当前 `21568e0` 的结果。
+**UI 内存**（与 daemon 分开）：21 轮延迟运行预热后 UI RSS **83.84 MiB** / footprint **88.80 MiB**
+（峰值 footprint 90.60 MiB），空闲 2 秒后 83.92 / 88.90 MiB；100 轮连续输入运行的 5 次检查点见下节，
+200 → 1,000 次查询 RSS 只多 0.17 MiB、footprint 从第 400 次起不再变化。2026-12-16 的 UI 数字
+（87.72 MiB RSS / 89.20 MiB footprint）对应旧版列表布局，不与本轮合并比较。
 
-### 连续输入与 UI 端到端：待补测
+### 连续输入与 UI 端到端（2026-12-18 00:58 解锁后补测）
 
-基准已扩展到 10 个用例，与 `apps/ui/src/probe.rs` 的 `CASES` 一一对应：7 个文件名 / 过滤用例、
-2 个正文用例（FullText + 片段）、1 个逐字符输入用例（`chrome` 每 25 ms 一键，共 7 键，测量最后一键到
-绘制完成的延迟，中间请求会像真实输入一样被更新查询取代）。`bench-ui.py` 会分别记录 UI 与 daemon 的
-RSS / footprint 以及每类的 `input_to_paint`、`input_to_frame`、`engine` P95；`--memory-checkpoints`
-每 20 轮采样一次，本轮 100 轮 = 1,000 次查询。解锁屏幕后运行（窗口会自行激活并占用焦点约 2–3 分钟）：
+**口径**：`bench-ui.py` 启动私有服务与真实 `fastfind-ui` 窗口（独立 db，不影响用户的 `fastfind-ui`），
+探针逐用例写入查询并等待绘制完成，记 `input_to_paint`（按键 → 结果帧绘制完成）、`input_to_frame`、
+`input_to_reply` 与 `engine`。10 个用例与 `apps/ui/src/probe.rs` 的 `CASES` 一一对应：7 个文件名 / 过滤、
+2 个正文（FullText + 片段）、1 个逐字符输入（`chrome` 每 25 ms 一键，共 7 键，测最后一键到绘制完成，
+中间请求像真实输入一样被最新查询取代）。页大小 200，`rows_min = 200` 表示每次结果都满页。
+
+**延迟（21 轮，第 0 轮预热不计，每类 20 个样本）**：
+
+| 用例 | 模式 | engine P95 | IPC P95 | input_to_reply P95 | input_to_frame P95 | input_to_paint P50 | input_to_paint P95 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `chrome` | filename | 2.19 ms | 2.57 ms | 2.57 ms | 31.81 ms | 12.37 ms | **15.84 ms** |
+| `a`（宽查询） | filename | 23.12 ms | 23.37 ms | 23.39 ms | 48.84 ms | 32.99 ms | **35.02 ms** |
+| `ab` | filename | 13.53 ms | 13.79 ms | 13.81 ms | 45.55 ms | 29.07 ms | 30.56 ms |
+| `co` | filename | 29.67 ms | 29.87 ms | 29.89 ms | 49.19 ms | 31.42 ms | 33.92 ms |
+| `report` | filename | 1.95 ms | 2.19 ms | 2.21 ms | 32.61 ms | 14.42 ms | 16.83 ms |
+| `path:project` | filename | 7.28 ms | 7.46 ms | 7.47 ms | 32.48 ms | 14.66 ms | 16.84 ms |
+| `size:>1MB` | filename | 2.41 ms | 2.64 ms | 2.66 ms | 32.45 ms | 14.36 ms | 17.67 ms |
+| `chrome` | fulltext + 片段 | 32.43 ms | 32.77 ms | 32.79 ms | 63.33 ms | 46.22 ms | **48.63 ms** |
+| `report` | fulltext + 片段 | 31.85 ms | 32.14 ms | 32.15 ms | 63.31 ms | 46.87 ms | **48.09 ms** |
+| `chrome`（连续输入） | filename | 1.84 ms | 2.11 ms | 2.13 ms | 32.57 ms | 16.81 ms | 17.24 ms |
+
+**验收线**：普通查询 `input_to_paint` P95 ≤ 50 ms —— 文件名 / 过滤与连续输入为 15.84–17.67 ms（连续输入
+17.24 ms），**正文两例 48.63 / 48.09 ms，通过但只剩约 1.4 ms 余量**，是当前最紧的一档；宽查询 `a` P95
+35.02 ms ≤ 100 ms。拆开看，`chrome` 的回复 2.57 ms 到绘制 15.84 ms 之间约 13 ms 是提交与帧呈现；
+正文用例回复 32.79 ms、绘制 48.63 ms，查询本身占了大头，帧呈现仍约 16 ms。
+
+**连续输入与内存（100 轮 × 10 用例 = 1,000 次查询，每 20 轮采一次内存）**：
+
+| 检查点 | UI RSS | UI footprint | UI 峰值 footprint |
+|---|---:|---:|---:|
+| 200 次查询 | 88.78 MiB | 89.70 MiB | 91.20 MiB |
+| 400 次查询 | 88.91 MiB | 89.80 MiB | 91.20 MiB |
+| 600 次查询 | 88.94 MiB | 89.80 MiB | 91.20 MiB |
+| 800 次查询 | 88.94 MiB | 89.80 MiB | 91.20 MiB |
+| 1,000 次查询 | 88.95 MiB | 89.80 MiB | 91.20 MiB |
+| 空闲 2 秒后 | 88.97 MiB | 89.80 MiB | 91.20 MiB |
+
+200 → 1,000 次查询 RSS 只增加 0.17 MiB，footprint 从第 400 次起完全持平，没有持续增长。同一轮 soak 里
+daemon RSS 406.09 MiB / footprint 288.20 MiB（峰值 470.60 MiB）。注意 soak 是另一个进程：它的 200 次
+检查点（88.78 MiB）比 21 轮运行的预热值（83.84 MiB）高约 5 MiB，两者查询量级相同，差异来自两次进程
+运行的基线（字形 / 图集等一次性分配），所以增长要看同一进程内的检查点序列。
+
+同一 soak 的 1,000 次查询里各用例 `input_to_paint` P95（99 样本）：`chrome` 16.30、`a` 34.83、`ab` 30.46、
+`co` 33.81、`report` 16.80、`path:project` 17.19、`size:>1MB` 17.29、正文 `chrome` 48.95、正文 `report`
+47.91、连续输入 19.34 ms —— 与 21 轮运行一致。
+
+复现（窗口会自行激活并占用焦点约 1 分钟；out 必须是新目录）：
 
 ```sh
 cargo build --release -p fastfind-ui
 cargo build --release -p fastfind-app --example ui_baseline_service
-cp ~/.fastfind/root/native-index/snapshot.bin /tmp/fastfind-ui-p0-snapshot.bin
 
 # 延迟（21 轮 × 10 用例 = 210 次查询，第 0 轮预热不计）
-python3 scripts/bench-ui.py --snapshot /tmp/fastfind-ui-p0-snapshot.bin \
+python3 scripts/bench-ui.py --snapshot /tmp/ff-p0-2026-12-17/snapshot.bin \
   --content-dir ~/.fastfind/root/content-index --rounds 21 --out /tmp/ui-check
 # 连续输入与内存（100 轮 × 10 用例 = 1,000 次查询，每 200 次采一次内存）
-python3 scripts/bench-ui.py --snapshot /tmp/fastfind-ui-p0-snapshot.bin \
+python3 scripts/bench-ui.py --snapshot /tmp/ff-p0-2026-12-17/snapshot.bin \
   --content-dir ~/.fastfind/root/content-index --rounds 100 --memory-checkpoints --out /tmp/ui-memory-check
 ```
-
-验收线：普通查询 `input_to_paint` P95 ≤ 50 ms、宽查询（`a`）≤ 100 ms；结果写入
-`docs/benchmarks/ui-product-2026-12-17-*.{csv,json}` 后本节的「待补测」再改为实测数字。
 
 ### 附件
 
 - [daemon 查询统计](benchmarks/daemon-2026-12-17-queries.csv)
 - [daemon 结果与内存](benchmarks/daemon-2026-12-17-results.json)
 - [引擎分配器与延迟](benchmarks/engine-2026-12-17-memory-search.txt)
+- [UI 查询统计（21 轮）](benchmarks/ui-product-2026-12-17-queries.csv)
+- [UI 结果与内存（21 轮）](benchmarks/ui-product-2026-12-17-results.json)
+- [UI 连续输入与内存检查点（100 轮）](benchmarks/ui-product-2026-12-17-soak.json)
+- [UI 连续输入查询统计（100 轮）](benchmarks/ui-product-2026-12-17-soak-queries.csv)
 
 ## 已实现的产品流程
 
