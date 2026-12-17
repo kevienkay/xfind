@@ -19,7 +19,8 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/MEMORY.md`](docs/MEMORY.md) — 内存优化：338 万节点上减少约 51 MB 分配；搜索延迟、快照兼容与复现方法
 - [`docs/MMAP-DEFAULT.md`](docs/MMAP-DEFAULT.md) — 守护进程默认 mmap：私有 backing、安全回退和最新实测
 - [`docs/UI-EXPERIENCE.md`](docs/UI-EXPERIENCE.md) — 新界面、交互改进及三平台适配的进度与验收
-- [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复和 UI 性能/内存验收
+- [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复、UI 性能/内存验收与 2026-12-18 macOS 真实交互/输入法记录
+- [`docs/RELEASE-PACKAGING.md`](docs/RELEASE-PACKAGING.md) — 预发布包：macOS 安装、首次索引、升级保留配置与索引、卸载的验证脚本与记录；Windows/Linux 待办清单
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
@@ -51,6 +52,21 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 ```
 
 签名是 ad-hoc（`codesign --sign -`），够本机运行，Gatekeeper 会如实说"未识别开发者"。
+
+预发布包的四步验证（新安装、首次索引、升级保留配置与索引、卸载）在临时 HOME/Applications 里自动跑，不碰真实安装：
+
+```bash
+./scripts/verify-macos-bundle.sh
+```
+
+卸载时先删登录项再删 app 和数据：
+
+```bash
+/Applications/FastFind.app/Contents/MacOS/fastfind login off
+rm -rf /Applications/FastFind.app ~/.fastfind
+```
+
+详见 [docs/RELEASE-PACKAGING.md](docs/RELEASE-PACKAGING.md)。Windows/Linux 目前只有 CI 构建的两个裸二进制，没有安装包和签名。
 
 第一次打开时窗口里没有索引，它会问你要索引多少：**我的文件**（主目录，不需要任何权限）或者**整块磁盘**。选完点"建立索引"，进度就地显示 —— 不需要终端，也不需要先读 README。整块磁盘需要"隐私与安全性 → 完全磁盘访问权限"，面板上有按钮直接打开那一页；不给的话受保护目录会被索引成空的，`doctor` 之后会报 `N path(s) unreadable … (M denied)`。
 
@@ -184,7 +200,7 @@ cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 60 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 60 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建：截至 `735e53c`，`ubuntu-24.04` 与 `windows-latest` 通过，`macos-latest` 因 runner 排队未完成（本机 macOS 通过）；实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

@@ -1,6 +1,6 @@
 # 产品交互与 UI 验收（2026-12-16，2026-12-17 重测见下）
 
-本轮对应规划中第 3 项「完整产品交互」和第 4 项「兼容性与性能验收」。功能实现与本机自动验证已完成；真实输入法候选窗、完整屏幕阅读器和三平台硬件验收单独保留，不以模拟测试代替。
+本轮对应规划中第 3 项「完整产品交互」和第 4 项「兼容性与性能验收」。功能实现与本机自动验证已完成；真实输入法候选窗、屏幕阅读器、多屏/缩放和三平台实机验收单独记录，不以模拟测试代替。2026-12-18 在本机 macOS 上补做了真实窗口、真实拼音输入法和无障碍树验收（见「真实环境验收记录」），仍未完成的项目列在其后。
 
 ## 2026-12-17 重测（P0，当前版本 `21568e0` / UI 侧 `735e53c`）
 
@@ -167,7 +167,7 @@ python3 scripts/bench-ui.py --snapshot /tmp/ff-p0-2026-12-17/snapshot.bin \
 
 ## 自动验证
 
-本机 UI **51 项**、后端 **343 项**测试通过，后端 Windows 全目标类型检查通过。UI 的 Windows/Linux 原生构建、真实运行仍需三平台 CI 与实机验证。
+本机 UI **60 项**、后端 **345 项**测试通过，后端 Windows 全目标类型检查通过。Desktop UI CI 在 macOS、Windows、Ubuntu 上构建 UI 并运行无头测试：截至 `735e53c` 的 run，`ubuntu-24.04` 与 `windows-latest` 通过，`macos-latest` 因 runner 排队未完成（本机 macOS 构建与 60 项测试另行通过）。UI 的 Windows/Linux 真实运行仍需实机验证；macOS 真实窗口验收见下一节。
 
 新增覆盖包括：
 
@@ -231,20 +231,49 @@ Apple M4、16 GiB、macOS，冻结 v8 索引 **3,381,712 节点**。原生 GPUI 
 
 从第 140 次到第 700 次，UI footprint 增长约 **0.10 MiB**，第 280 次起保持稳定，未观察到 UI 持续增长。此轮 daemon 最终 RSS 为 **314.55 MiB**、footprint 为 **312.00 MiB**；mmap 页驻留会随查询变化。这是短时连续查询验证，不能代替长期运行和内存压力测试。
 
+## 真实环境验收记录（2026-12-18，macOS）
+
+**环境**：macOS 26.6.2（25G83）、Apple M4、16 GiB、单屏 Redmi 27 NQ 2560×1440 @60 Hz、界面缩放 1.0（非 Retina）。系统启用的输入源为 `ABC` 与「拼音 – 简体」（SCIM `com.apple.inputmethod.SCIM.ITABC`）。
+
+**被测对象**：`e0b5ca5` 的 `target/release/fastfind-ui` 与 `fastfind`（macOS 代码路径与 `735e53c` 相同），独立 HOME `/tmp/ff-accept/home`（46 个夹具文件：长中文名、日/韩/阿/带重音/emoji 文件名、`report-01..30` 等）和独立数据库 `/tmp/ff-accept/db`。用户自己的 `fastfind-ui`/`fastfind serve` 与 `~/.fastfind` 全程未被修改。
+
+**方法**：真实窗口。用 macOS Accessibility API（`AXUIElement`）读取无障碍树并执行 `AXPress`（VoiceOver 使用的同一接口），用 `CGEvent` 经 WindowServer 发送真实键盘/鼠标事件，用 `TIS` 与系统 `Ctrl+Space` 切换输入源，用 `screencapture -l` 抓取窗口核对渲染。
+
+| 项目 | 结果 | 观察 |
+|---|---|---|
+| 首次启动面板 | 通过 | 无障碍树包含 `My files`、`The whole disk`、`Also search inside files`（复选框 value=0）、`Build the index`、状态 `Nothing indexed yet.`；`AXPress` `Build the index` 后索引落盘、守护进程启动，面板被搜索界面替换，焦点在搜索框 |
+| 键盘输入与结果 | 通过 | `CGEvent` 键入 `report` → 搜索框 value=`report`，可见 10 行结果，每行有可访问名称与完整路径 help；`↓`×2 选中 `report-01.txt`；`⌘Shift+C` 复制选中路径，`pbpaste` 得到 `/private/tmp/ff-accept/home/Documents/reports/report-01.txt` |
+| 焦点遍历与控件 | 通过 | `Tab` 依次聚焦 `File names` → `File contents` → `Settings`；`Space` 打开设置（焦点落在 `Back to search`）；`Escape` 返回搜索并恢复输入框焦点，查询保留；`Ctrl+Tab` 切到文件内容模式显示 `Set up file contents…`，再切回恢复 10 行 |
+| 设置页与主题 | 通过 | 无障碍树列出 `System` / `Light` / `Dark`、语言下拉、索引目录、热键输入框、`Save preferences` 等；真实鼠标点击 `Dark` 后窗口立即深色并写入 `theme = "dark"`；结束进程重启后仍为深色 |
+| 语言切换与阿拉伯语 | 通过 | 点击语言下拉列出 10 种语言与系统项（`AXMenuItem`）；选 `العربية` 后设置页全部标签与托盘菜单（`إظهار FastFind` / `إنهاء FastFind`）即时变为阿拉伯语，写入 `language = "ar"`；布局仍按 LTR（GPUI 无文本方向属性），文本无裁切或重叠 |
+| 中文拼音输入法（真实候选窗） | 通过 | 拼音输入源下输入 `nihao`：搜索框显示带下划线的组合文本 `ni hao`，SCIM 候选窗（`AXDialog` / `InputMethodCandidateList`）列出 `你好`、`👋`、`你好吗`、`你号`、`你`…；`↓` 展开候选列表并把高亮移到下一候选 `你哈`，应用结果选择未动；`Escape` 取消组合、候选窗关闭、窗口**不隐藏**且保持焦点、输入清空；输入 `zhongwen` + `Space` 提交 `中文`，查询返回长中文文件名；输入 `zhongwen` + `Enter` 提交原始字母 `zhongwen`，**未打开**已选文件（窗口仍在前台）；组合结束后 `Escape` 才隐藏窗口。运行中用系统 `Ctrl+Space` 切到拼音后同样能组合 |
+| 多语言、长文本与字体 | 通过 | 粘贴搜索 `日本語` / `한국어` / `مستند` / `café` / `🚀` 均命中对应文件；超过 60 字的中文文件名在结果行、路径列和底部详情都按省略号截断，命中 `中文` 高亮，无溢出或重叠；阿拉伯语文件名按 bidi 规则显示；emoji 彩色渲染；拉丁、中日韩、阿拉伯字形均无豆腐块 |
+| 托盘 / 菜单栏 | 通过 | 无障碍树包含 `AXMenuBar` → 状态菜单 `FastFind`，菜单项 `Show FastFind` / `Quit FastFind`（切换语言后随之本地化）；点击窗口关闭按钮后窗口 `onscreen=false`，执行 `Show FastFind` 后恢复显示；应用不出现在 Dock |
+| 全局快捷键 | 通过 | 以 `--hotkey ctrl+alt+shift+k` 启动（避开已安装实例占用的 `cmd+shift+space`），真实按键第一次隐藏窗口、第二次恢复并聚焦；默认快捷键被占用时状态栏显示 `Cannot register cmd+shift+space: Hotkey already registered …` |
+| 单实例交接 | 通过 | 运行 `fastfind-ui --db … --query handoff`，第二个进程立即以 0 退出，原窗口输入框变为 `handoff` 并保持前台 |
+| 窗口与缩放 | 部分 | 真实窗口 760×552（含标题栏）在 2560×1440 @1x 单屏上渲染正常；本机没有 Retina/多屏，真实 HiDPI、跨屏拖动与热插拔未验证，560×320 与 1/1.25/1.5/2 倍缩放仍只有自动测试覆盖 |
+| 屏幕阅读器 | 部分 | 已核对 VoiceOver 所依赖的无障碍树（角色、名称、值、help、焦点、`AXPress` 动作）和托盘菜单；未实际启动 VoiceOver 听读，语音顺序与打断行为未验证 |
+| 日文输入法 | 未验证 | 本机只启用 ABC 与简体拼音输入源；组合协议由自动测试覆盖，需在装有日文输入法的机器上补测 |
+
+**阿拉伯语 RTL 边界**：界面文案（含托盘菜单、设置、首次启动面板）已翻译并在真实窗口正确渲染，但 GPUI 目前没有文本方向属性，界面布局仍按 LTR 排布（标签左对齐、按钮文字靠左、省略号位置按 LTR 计算）；结果里的阿拉伯语文件名本身由文本排版按 bidi 规则显示为从右到左。这一点与 README、[UI-EXPERIENCE.md](UI-EXPERIENCE.md) 的说明一致，不在本轮改动范围。
+
+**验收过程中的一个测试方法记录**：用 `TISSelectInputSource` 从外部进程把输入源从 ABC 切回拼音时，已运行的窗口没有立刻按拼音组合（重新启动或以系统 `Ctrl+Space` 切换后正常），所以输入法验收以系统快捷键切换或带拼音输入源启动为准。
+
 ## 仍需真实环境验收的项目
 
-本机检测到一块 Redmi 27 NQ 显示器（2560×1440、60 Hz）。缩放测试是 GPUI 的模拟事件，未完成真实跨屏移动或热插拔。
+本机检测到一块 Redmi 27 NQ 显示器（2560×1440、60 Hz、缩放 1.0）。缩放测试是 GPUI 的模拟事件，未完成真实跨屏移动、热插拔或 Retina 缩放。
 
 | 环境 | 待验收操作 | 通过条件 |
 |---|---|---|
-| macOS 中文拼音 / 日文输入法 | 输入候选，方向键、Enter、Escape、切换模式 | 确认/取消不打开文件、不隐藏窗口、不打断候选；提交后查询正确 |
-| VoiceOver | 遍历筛选、选择结果、定位和复制；读取进度和错误 | 名称、状态、焦点和动作目标一致，进度提示不反复打断输入 |
-| Windows 100/125/150/200% | 打开、缩放、跨屏拖动、中文输入、Narrator | 无裁切、模糊或焦点丢失，系统操作针对正确文件 |
-| Linux X11 / Wayland | 系统字体、中文输入、键盘操作、Orca | 渲染与输入正确，权限/桌面能力不足时可恢复 |
-| 双屏及拔屏 | 不同缩放显示器间移动，拔掉窗口所在屏幕后唤出 | 窗口可见、坐标正确、输入焦点恢复 |
-| 长期压力 | 大索引持续搜索、索引任务、内存压力并发 | 与基准分别记录 UI 和 daemon 的占用与尾延迟，不能用 700 次查询代替全天运行 |
+| 日文输入法 | 输入假名候选，方向键、Enter、Escape、切换模式 | 确认/取消不打开文件、不隐藏窗口、不打断候选；提交后查询正确（本机无日文输入源，未测） |
+| VoiceOver 实际听读 | 遍历筛选、选择结果、定位和复制；读取进度和错误 | 名称、状态、焦点和动作目标一致，进度提示不反复打断输入（无障碍树已核对，语音未听） |
+| Windows 100/125/150/200% | 打开、缩放、跨屏拖动、中文输入、Narrator、托盘/热键/关闭/系统打开 | 无裁切、模糊或焦点丢失，系统操作针对正确文件 |
+| Linux X11 / Wayland | 系统字体、中文输入、键盘操作、Orca、X11 隐藏状态、Portal 快捷键确认/取消 | 渲染与输入正确，权限/桌面能力不足时可恢复 |
+| 双屏及拔屏 / HiDPI | 不同缩放显示器间移动，拔掉窗口所在屏幕后唤出，Retina 屏 | 窗口可见、坐标正确、输入焦点恢复 |
+| 长期压力 | 大索引持续搜索、索引任务、内存压力并发 | 与基准分别记录 UI 和 daemon 的占用与尾延迟，不能用 1,000 次查询代替全天运行 |
+| Windows / Linux 预发布包 | 按 [RELEASE-PACKAGING.md](RELEASE-PACKAGING.md) 的清单在实机走全新安装、首次索引、升级保留、卸载 | 每步有实机记录；目前只有 CI 裸二进制，没有安装包 |
 
-Windows/Linux 托盘、原生窗口唤醒和 Wayland Portal 快捷键属于规划第 2 项，尚未在本轮完成。安装、签名、升级和卸载属于第 5 项。
+Windows/Linux 托盘、隐藏/恢复、全局快捷键和系统打开（规划第 2 项 P1）代码已落地，由 Desktop UI CI 编译，待实机走通。macOS 安装包、首次索引、升级保留配置与索引、卸载已验证并脚本化，见 [RELEASE-PACKAGING.md](RELEASE-PACKAGING.md)；Windows/Linux 安装包仍待补。
 
 ## 复现
 

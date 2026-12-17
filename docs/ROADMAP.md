@@ -1335,8 +1335,8 @@ daemon 物理占用 381.9 MB + UI 32.9 MB = **414.8 MB**；`a --no-daemon` 13.4 
 | P0 | ~~补测 UI 端到端与 UI 内存~~ 已完成（见上，`docs/benchmarks/ui-product-2026-12-17-*`） | 普通查询 `input_to_paint` P95 ≤ 50 ms（实测最大 48.63 ms，正文）、宽查询 `a` 35.02 ms ≤ 100 ms；UI/daemon 内存分开记录；1,000 次连续输入无持续增长 |
 | P1 | 补齐 Windows 桌面流程：托盘、隐藏/恢复、全局热键、关闭行为、系统打开及失败提示 | **代码已落地**（见下），CI 验证编译与无头测试；待 Windows 实机走通 |
 | P1 | 补齐 Linux 桌面流程：X11 / Wayland 激活与快捷键分别验证，接入 Portal；无托盘环境仍有可靠入口 | **代码已落地**（见下），CI 验证编译与无头测试；待 X11/Wayland 实机验证 |
-| P1 | 完成真实交互与多语言验收：中日文输入法、长文案、字体、DPI、多屏、屏幕阅读器 | 实机通过；阿拉伯语 RTL 边界在文档中写明（GPUI 无文本方向属性，当前按 LTR 排布） |
-| P2 | 准备三平台预发布包：新安装、首次索引、升级保留配置和索引、卸载 | 每项有可重复验证流程与记录 |
+| P1 | 完成真实交互与多语言验收：中日文输入法、长文案、字体、DPI、多屏、屏幕阅读器 | **macOS 本机部分已完成**（见下）：真实拼音候选窗、方向键/Enter/Escape/提交、长文本与多语言渲染、无障碍树与托盘/热键/单实例交接通过；阿拉伯语按 LTR 排布的边界已写明。日文输入法、VoiceOver 实际听读、Windows/Linux 实机与双屏/缩放待补 |
+| P2 | 准备三平台预发布包：新安装、首次索引、升级保留配置和索引、卸载 | **macOS 已完成并脚本化**（见下与 [RELEASE-PACKAGING.md](RELEASE-PACKAGING.md)）：`scripts/verify-macos-bundle.sh` 四步通过；Windows/Linux 目前只有 CI 裸二进制，待实机与安装包 |
 
 ## P1：Windows 桌面流程（代码已落地，待实机走通）
 
@@ -1359,3 +1359,19 @@ Windows 专用代码单独成文件（`tray_windows.rs`、`summon_windows.rs`）
 - **边界**：Wayland 的 `xdg_activation` 在没有输入 serial 时由合成器决定是否授予焦点（GPUI 的 `activate()` 只能用 surface 发 token，门户 `Activated` 带的 `activation_token` 没有公开 API 能传进去）。所以 Wayland 下用门户快捷键唤出，KWin / Mutter 可能只标记「请求注意」而不抢焦点；最小化的窗口仍可从任务栏 / 停靠栏点回。要做到必抢焦点，需要 GPUI 暴露带 token 的激活接口。
 
 **待实机验证**：X11 会话与 Wayland 会话各跑一遍——热键唤出 / 隐藏、任务栏最小化后热键恢复、设置页改快捷键的提示、无托盘启动与关闭退出、Portal 对话框确认与取消两条路径。
+
+## P1：真实交互与多语言验收（2026-12-18，macOS 本机部分完成）
+
+在隔离 HOME/数据库上用真实窗口跑了一遍（详细观察与复现方式见 `docs/UI-PRODUCT-VALIDATION.md` 的「真实环境验收记录」），没有修改用户的 `~/.fastfind` 和正在运行的实例。
+
+- **真实输入法**：系统拼音输入源下出现 SCIM 候选窗；`↓` 在候选间移动、`Escape` 取消组合（不隐藏窗口、保持焦点）、`Space` 提交「中文」并搜到长中文文件名、`Enter` 提交原始字母且不打开已选文件；组合结束后 `Escape` 才隐藏窗口。运行中用 `Ctrl+Space` 切换输入源同样生效。日文输入法本机没有输入源，未测。
+- **无障碍树（VoiceOver 接口）**：`AXUIElement` 能看到搜索框、按钮、结果行（名称 + 完整路径 help）、设置页控件、语言下拉的 10 个 `AXMenuItem`、托盘状态菜单（`Show FastFind` / `Quit FastFind`，随语言本地化）；`AXPress` 能触发首次索引和设置按钮。实际启动 VoiceOver 听读未做。
+- **键盘、鼠标与桌面流程**：`Tab`/`Space`/`Escape`/`Ctrl+Tab`、`↓` 选行、`⌘Shift+C` 复制路径；真实鼠标点击 `Dark` 立即切换主题并持久化；点击关闭按钮隐藏、托盘 `Show FastFind` 恢复；自定义全局快捷键（`ctrl+alt+shift+k`）隐藏/恢复窗口；默认快捷键被占用时状态栏显示注册失败原因；第二实例 `--query handoff` 退出并把查询交给已有窗口。
+- **多语言与长文本**：`日本語` / `한국어` / `مستند` / `café` / `🚀` 查询与渲染正常；超长中文文件名在结果行、路径列、底部详情都省略截断且命中高亮；emoji 彩色、无豆腐块。阿拉伯语界面文案与托盘菜单完整渲染，但布局仍按 LTR（GPUI 无文本方向属性）——边界与 README 一致。
+- **未覆盖**：日文输入法、VoiceOver 实际听读、Windows/Linux 实机、双屏/热插拔、Retina/HiDPI 真实缩放（本机单屏 2560×1440 @1x）；560×320 与 1–2 倍缩放仍只有模拟测试。
+
+## P2：预发布包（macOS 已完成并脚本化，Windows/Linux 待实机）
+
+- **macOS**：`./scripts/bundle.sh` 产出 `FastFind.app` 与 `FastFind-0.1.0.zip`（arm64、ad-hoc 签名、`ditto` 打包）；新增 `./scripts/verify-macos-bundle.sh`，在一次性 HOME/Applications 中验证 zip 往返签名与 plist、全新安装与首次索引、bundle 内 UI 拉起守护进程、替换 app 后配置与快照哈希不变、卸载无残留。2026-12-18 四步全部通过，产物与记录见 [RELEASE-PACKAGING.md](RELEASE-PACKAGING.md)。
+- **首次索引与配置保留走真实 UI**：无障碍 `AXPress` 首次启动面板的 `Build the index` 建出索引并进入搜索界面；鼠标点击 `Dark` 写入 `theme = "dark"`，重启进程后仍生效。
+- **Windows / Linux**：Desktop UI CI 目前只上传两个裸二进制（无安装器、无签名），尚未在实机走安装/升级/卸载；清单见 [RELEASE-PACKAGING.md](RELEASE-PACKAGING.md)。签名仍只有 macOS ad-hoc，未公证；Intel macOS 未构建。

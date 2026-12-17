@@ -1,0 +1,107 @@
+# 预发布包与安装验证
+
+规划第 5 项（P2）的交付：三平台预发布包的新安装、首次索引、升级保留配置与索引、卸载，每项有可重复流程和记录。**macOS 已在本机走通并脚本化；Windows / Linux 目前只有 CI 构建的裸二进制，安装包和实机验证仍待完成。**
+
+## 现状
+
+| 平台 | 产物 | 构建方式 | 已验证范围 |
+|---|---|---|---|
+| macOS | `FastFind-<version>.zip`（内含 `FastFind.app`） | `scripts/bundle.sh` 本机构建，ad-hoc 签名，`ditto` 打包 | 本机 arm64（Apple M4）实跑，四步验证脚本全部通过 |
+| Windows | `fastfind.exe`、`fastfind-ui.exe`（CI artifact，不是安装包） | Desktop UI CI `windows-latest` | 仅编译与无头测试；未在 Windows 实机安装/升级/卸载 |
+| Linux | `fastfind`、`fastfind-ui`（CI artifact，不是安装包） | Desktop UI CI `ubuntu-24.04` | 仅编译与无头测试；未在 Linux 实机安装/升级/卸载 |
+
+签名现状：macOS 只有 ad-hoc 签名（`codesign --sign -`），够本机运行，Gatekeeper 会报告“未识别开发者”；没有 Developer ID、公证和 notarization。Windows/Linux 没有签名和安装器。macOS 产物是 `arm64` 单架构，不含 Intel；`Info.plist` 最低系统版本 11.0。
+
+## macOS 包
+
+```sh
+./scripts/bundle.sh                 # → target/FastFind.app 和 target/FastFind-0.1.0.zip
+./scripts/verify-macos-bundle.sh    # 在一次性 HOME/Applications 中验证 zip，不碰真实安装
+```
+
+`FastFind.app/Contents/MacOS/` 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`LSUIElement` 使其不出现在 Dock）和 `fastfind`（CLI）。UI 通过“与自己同级的 `fastfind`”启动守护进程、运行首次索引和 `login`，所以两者必须待在同一个 bundle 里；`Info.plist` 的 `CFBundleIdentifier` 是 `dev.fastfind.app`，`CFBundleShortVersionString` 取自 `Cargo.toml`。
+
+用户数据都在 `~/.fastfind`（配置 `config`、各卷索引 `<slug>/native-index/`、`log/`、`service.log`），不在 app bundle 内。登录项是 `~/Library/LaunchAgents/dev.fastfind.agent.plist`，指向 bundle 内的 `fastfind-ui`。
+
+### 可重复验证脚本
+
+`scripts/verify-macos-bundle.sh [zip]` 用 `mktemp -d` 建一个临时 HOME 和临时 Applications 目录，**不写真实 HOME、`~/.fastfind`、`/Applications` 或 launchd**，退出时清理自己启动的 UI 和守护进程。四步：
+
+1. **package**：`ditto -x -k` 解压 zip，检查两个二进制、`plutil -lint`、`CFBundleShortVersionString` 等于 `Cargo.toml` 版本、`CFBundleExecutable = fastfind-ui`、`LSUIElement = true`、`codesign --verify --deep --strict` 通过（证明签名经过 zip 往返仍有效）。
+2. **fresh install / first index / UI launch**：把 app 复制到临时 Applications；用 bundle 内 CLI 对临时 HOME 里的三个夹具文件建索引并搜索到 `report-alpha.txt`；启动 bundle 内 UI（带 `--db` 和空闲的 `--hotkey ctrl+alt+shift+f12`，避免与已安装实例的 `cmd+shift+space` 冲突），等待 UI 从 `Contents/MacOS` 拉起守护进程并让 `fastfind search report --json` 经由守护进程返回结果，然后结束 UI 和守护进程。
+3. **upgrade**：通过 bundle 内 CLI 写入 `theme = dark`、`language = en`、`exclude …/Documents/ignored`；记录 `config` 与 `snapshot.bin` 的 SHA-256；删除已安装 app，重新从 zip 解压复制（模拟替换 app），再次比对两个哈希不变、配置仍在，重新启动 UI 后同一索引仍能搜索。
+4. **uninstall**：确认临时 HOME 没有登录项（`login status` 报告未安装、plist 不存在）；删除 app 与 `~/.fastfind` 后确认两者都不存在。
+
+脚本需要解锁的图形会话（要真正启动 UI）。它**不**执行 `login on`：登录项的 launchd label `dev.fastfind.agent` 与已安装实例共享，在临时 HOME 里 bootstrap 会先 `bootout` 真实用户可能正在运行的登录项。登录项文件本身的写入/删除由 `login` 模块测试和 `fastfind login on|off` 覆盖；卸载步骤检查的是“不留下登录项”。
+
+### 本机实跑记录（2026-12-18）
+
+环境：macOS 26.6.2（25G83）、Apple M4、单屏 Redmi 27 NQ 2560×1440、未锁定图形会话。
+
+```text
+$ ./scripts/bundle.sh
+building 0.1.0
+   Compiling fastfind v0.1.0 (/Users/ycy/Documents/project/xfind/apps/cli)
+    Finished `release` profile [optimized] target(s) in 11.50s
+assembling /Users/ycy/Documents/project/xfind/target/FastFind.app
+signing
+  /Users/ycy/Documents/project/xfind/target/FastFind.app: replacing existing signature
+zipping /Users/ycy/Documents/project/xfind/target/FastFind-0.1.0.zip
+
+$ codesign --verify --deep --strict --verbose=2 target/FastFind.app
+--validated:.../Contents/MacOS/fastfind
+target/FastFind.app: valid on disk
+target/FastFind.app: satisfies its Designated Requirement
+
+$ ./scripts/verify-macos-bundle.sh
+== 1. package ==
+ok   zip extracts, plist matches 0.1.0, ad-hoc signature verifies
+== 2. fresh install, first index, UI launch ==
+ok   bundled CLI built the first index and finds report-alpha.txt
+ok   bundled UI started the daemon from Contents/MacOS and search answers through it
+== 3. upgrade keeps config and index ==
+ok   fresh extraction kept config and snapshot hashes; search works with saved settings
+== 4. uninstall ==
+ok   removing the app and ~/.fastfind leaves no app files or login item
+
+all checks passed for /Users/ycy/Documents/project/xfind/target/FastFind-0.1.0.zip (FastFind 0.1.0)
+```
+
+产物：`FastFind.app` 约 24 MB（`fastfind-ui` 19,173,456 B、`fastfind` 6,183,312 B），zip 9,398,012 B，两个二进制均为 `arm64`。`Info.plist` 检查通过（版本 0.1.0、`LSUIElement = true`、`CFBundleExecutable = fastfind-ui`）。
+
+同一天还做了两项**通过真实界面**的补充验证（记录见 [UI-PRODUCT-VALIDATION.md](UI-PRODUCT-VALIDATION.md) 的「真实环境验收记录」）：
+
+- **首次索引走真实 UI**：隔离 HOME/数据库启动 UI，无障碍树里出现首次启动面板（`My files`、`The whole disk`、`Also search inside files` 复选框、`Build the index` 按钮、状态 `Nothing indexed yet.`）；对 `Build the index` 执行无障碍 `AXPress` 后，bundle 外构建的同版本二进制在隔离数据库里生成了索引与守护进程，面板消失，焦点落在搜索框，搜索 `report` 返回夹具文件。
+- **配置跨重启保留**：在设置页用真实鼠标点击 `Dark`，窗口立即切到深色，`~/.fastfind/config` 写入 `theme = "dark"`；结束进程重新启动后仍是深色主题。
+
+### 升级说明
+
+同一版本替换 app 已验证（第 3 步）。跨版本升级没有在本机模拟：仓库当前只有一个版本号 `0.1.0`，需要先有第二个版本的构建才能做真实的旧→新升级测试。可以确定的是 app 替换不触碰 `~/.fastfind`（哈希验证），索引与配置都在用户目录；旧索引能否被新版本打开取决于快照格式兼容性，这需要下一个版本发布时补测。
+
+### 卸载
+
+推荐顺序：
+
+```sh
+/Applications/FastFind.app/Contents/MacOS/fastfind login off   # 先删登录项，否则 plist 会指向不存在的 app
+# 退出菜单栏里的 FastFind（托盘菜单 Quit，或退出进程）
+rm -rf /Applications/FastFind.app
+rm -rf ~/.fastfind                                              # 索引、配置、日志
+```
+
+- `login off` 删除 `~/Library/LaunchAgents/dev.fastfind.agent.plist` 并 `launchctl bootout` 该 job；没有安装时输出 `off · there was nothing to remove` 并返回 0（隔离 HOME 实测）。
+- 只把 app 拖进废纸篓而跳过前两步，会留下登录项 plist（下次登录 launchd 找不到程序）和 `~/.fastfind`（索引、配置、`log/agent.log`、`service.log`）。
+- 正在运行的守护进程会在退出 UI 后继续驻留（设计如此）；卸载前应退出 UI 并结束 `fastfind serve` 进程，或注销后删除。
+
+## Windows / Linux（待实机）
+
+当前 CI 的 `desktop-windows` / `desktop-ubuntu` artifact 只有两个可执行文件，不是安装包，也没有签名。包内路径、首次索引、升级、卸载需要在各自实机上按下面的清单走一遍并记录：
+
+| 步骤 | 操作 | 通过条件 |
+|---|---|---|
+| 全新安装 | 解压 artifact 到固定目录（例如 `%LOCALAPPDATA%\FastFind\` 或 `~/.local/bin/`），确认两个二进制可执行 | 能启动 `fastfind-ui`，同目录 `fastfind` 被找到 |
+| 首次索引 | 首次启动面板选 `My files` 或 `The whole disk`，点 `Build the index` | 生成 `~/.fastfind` 下的索引并启动守护进程，搜索可用 |
+| 升级保留 | 用新 artifact 覆盖二进制（保留 `~/.fastfind`），启动 UI 和搜索 | `config`（主题、语言、排除目录）与索引保留，旧索引可搜索 |
+| 卸载 | `fastfind login off`（Windows 删除 `AppData/Roaming/fastfind/login.txt`，Linux 删除 `~/.config/autostart/fastfind.desktop`），退出 UI/守护进程，删除二进制与 `~/.fastfind` | 无残留进程、登录项或数据 |
+
+Windows 托盘/热键/隐藏恢复、Linux X11/Wayland 与 Portal 快捷键的实机清单见 [ROADMAP.md](ROADMAP.md) 的两节 P1；这些与安装包验证应在同一批实机轮次完成。
