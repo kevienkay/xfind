@@ -344,6 +344,36 @@ fn main() {
             // awaits a channel the listener thread feeds, so it costs nothing
             // while the window is hidden.
             probe::start(&view, handle, cx);
+
+            // Tray clicks on Windows arrive on the tray thread; this task is
+            // where they become window actions. macOS runs its menu items on
+            // the main thread and sends nothing here.
+            if let Some(tray_events) = tray::events() {
+                let view = view.clone();
+                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+                    while let Ok(event) = tray_events.recv().await {
+                        match event {
+                            tray::TrayEvent::Show => {
+                                let reached = handle
+                                    .update(cx, |_, window, cx| {
+                                        view.update(cx, |view, cx| view.reveal(window, cx))
+                                    })
+                                    .is_ok();
+                                if !reached {
+                                    break;
+                                }
+                            }
+                            tray::TrayEvent::Quit => {
+                                tray::shutdown();
+                                let _ = handle.update(cx, |_, _, cx| cx.quit());
+                                break;
+                            }
+                        }
+                    }
+                })
+                .detach();
+            }
+
             if let Some(hotkey) = hotkey {
                 let presses = hotkey.presses();
                 view.update(cx, |view, _| view.hotkey_handle = Some(hotkey));
@@ -762,7 +792,7 @@ impl FastFind {
     /// search. The text is selected so the first keystroke replaces it, which
     /// is the behaviour of every other launcher.
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if summon::is_hidden() {
+        if summon::is_hidden(window) {
             self.reveal(window, cx);
         } else {
             summon::hide(window);
@@ -2072,24 +2102,60 @@ fn num(n: u64) -> String {
 
 #[cfg(not(test))]
 fn open_path(path: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let result = Command::new("open").arg(path).output();
     #[cfg(target_os = "windows")]
-    let result = Command::new("explorer").arg(path).output();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = Command::new("xdg-open").arg(path).output();
-    let output = result.map_err(|e| tf(Key::OpenFileFailed, &[&e.to_string()]))?;
-    // Explorer may report a nonzero status after handing off successfully.
-    // Windows needs ShellExecuteEx-based reporting in the platform follow-up.
-    if output.status.success() || cfg!(target_os = "windows") {
-        return Ok(());
+    {
+        return open_path_windows(path);
     }
-    let message = String::from_utf8_lossy(&output.stderr);
-    Err(if message.trim().is_empty() {
-        t(Key::OpenFileDefaultFailed).into()
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let result = Command::new("open").arg(path).output();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = Command::new("xdg-open").arg(path).output();
+        let output = result.map_err(|e| tf(Key::OpenFileFailed, &[&e.to_string()]))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr);
+        Err(if message.trim().is_empty() {
+            t(Key::OpenFileDefaultFailed).into()
+        } else {
+            tf(Key::OpenFileFailed, &[&truncate(message.trim(), 180)])
+        })
+    }
+}
+
+/// Hand a file to its default program, and report whether the shell took it.
+///
+/// `explorer <path>` was the old route and it cannot report failure: Explorer
+/// exits nonzero for reasons that have nothing to do with the file, so the
+/// caller had to treat every exit code as success and a missing file opened
+/// nothing while saying nothing. `ShellExecuteExW` returns the actual result,
+/// and `SEE_MASK_FLAG_NO_UI` keeps the shell from drawing its own error dialog
+/// on top of the one the window already shows.
+#[cfg(all(not(test), target_os = "windows"))]
+fn open_path_windows(path: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let file: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    if unsafe { ShellExecuteExW(&mut info) } != 0 {
+        Ok(())
     } else {
-        tf(Key::OpenFileFailed, &[&truncate(message.trim(), 180)])
-    })
+        let error = std::io::Error::last_os_error();
+        Err(tf(Key::OpenFileFailed, &[&error.to_string()]))
+    }
 }
 
 /// Show the file in the file manager, selected.

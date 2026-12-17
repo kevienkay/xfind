@@ -25,8 +25,12 @@
 pub const TITLE: &str = "FastFind";
 
 /// Whether the window is currently off screen.
-pub fn is_hidden() -> bool {
-    imp::is_hidden()
+///
+/// Takes the window because Windows has no global "is the app hidden" answer:
+/// the state lives on the window (`IsWindowVisible` / `IsIconic`), not in the
+/// process. macOS and Linux ignore the argument.
+pub fn is_hidden(window: &gpui_kit::Window) -> bool {
+    imp::is_hidden(window)
 }
 
 /// Take the window off screen. The process, the daemon connection, the query
@@ -44,7 +48,9 @@ pub fn show(window: &mut gpui_kit::Window) {
 ///
 /// The menu bar item is an AppKit callback, so it has no `&mut Window` to hand
 /// over. It does not need one: the window is found by title, and [`show`]
-/// ignores its argument anyway.
+/// ignores its argument anyway. Other platforms reach this through the UI task
+/// (tray clicks arrive as events there), so it only exists on macOS.
+#[cfg(target_os = "macos")]
 pub fn show_front() {
     imp::show_front()
 }
@@ -75,7 +81,7 @@ mod imp {
         None
     }
 
-    pub fn is_hidden() -> bool {
+    pub fn is_hidden(_window: &gpui_kit::Window) -> bool {
         // A missing window counts as hidden: the hotkey's job is then to bring
         // it back, which is the only useful thing it could do.
         !with_window(|w| w.isVisible()).unwrap_or(false)
@@ -98,19 +104,23 @@ mod imp {
     }
 }
 
-/// Windows and X11 fallback.
+#[cfg(target_os = "windows")]
+#[path = "summon_windows.rs"]
+mod imp;
+
+/// Linux fallback.
 ///
-/// GPUI exposes no way to hide a window on these platforms, and `activate`
+/// GPUI exposes no way to hide a window on this platform, and `activate`
 /// does not undo a minimize, so the toggle degrades to minimize-and-activate.
 /// The state is kept locally because there is nothing to ask. `docs/ROADMAP.md`
 /// tracks the real implementation.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static HIDDEN: AtomicBool = AtomicBool::new(false);
 
-    pub fn is_hidden() -> bool {
+    pub fn is_hidden(_window: &gpui_kit::Window) -> bool {
         HIDDEN.load(Ordering::Relaxed)
     }
 
@@ -122,10 +132,5 @@ mod imp {
     pub fn show(window: &mut gpui_kit::Window) {
         HIDDEN.store(false, Ordering::Relaxed);
         window.activate_window();
-    }
-
-    pub fn show_front() {
-        // Nothing to reach for: there is no window handle here. The menu bar
-        // item does not exist on these platforms yet either.
     }
 }

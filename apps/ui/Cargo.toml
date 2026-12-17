@@ -50,6 +50,24 @@ gpui-kit = { version = "0.12", default-features = false, features = ["x11"] }
 # snapshot explicitly so native Wayland sessions can open the same UI.
 gpui-platform-wayland = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["wayland"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# The tray icon and the "open with the default program" hand-off are Win32
+# calls GPUI does not wrap. `windows-sys` 0.59 is the version `global-hotkey`
+# already compiles for this target, so this adds features rather than a second
+# copy of the bindings.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The window's HWND, for hiding and restoring it without going through GPUI
+# (which exposes minimize but no hide on this platform).
+raw-window-handle = "0.6"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # GPUI exposes no `Window::hide`, so the toggle goes through AppKit directly.
 # Same versions GPUI itself already links, so this adds no new build units.

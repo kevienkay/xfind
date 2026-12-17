@@ -24,7 +24,22 @@
 //! request for it yet. Adding a menu item that cannot do its job would be worse
 //! than the empty space.
 
-/// Put an item in the menu bar, and take the Dock icon away.
+/// What a tray interaction asks the window to do.
+///
+/// macOS runs its menu items inside AppKit callbacks on the UI thread and acts
+/// on them directly. Windows delivers them on the tray's own message-loop
+/// thread, which has no GPUI handle, so they arrive as events on the UI task
+/// instead — the same shape the hotkey uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Only the Windows tray constructs these; the macOS tray acts inside its
+// AppKit callbacks, and the other platforms have no tray yet.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum TrayEvent {
+    Show,
+    Quit,
+}
+
+/// Put an item in the menu bar / notification area, and take the Dock icon away.
 ///
 /// Returns whether there is now something to click. On platforms without a menu
 /// bar item this is `false`, and the caller keeps whatever activation policy it
@@ -40,6 +55,21 @@ pub fn install() -> bool {
 /// installed again — a second status item would sit next to the first one.
 pub fn refresh() {
     imp::refresh()
+}
+
+/// The stream of tray clicks, when the tray needs the UI task to act on them.
+///
+/// `None` on macOS, where the callbacks already run on the main thread.
+pub fn events() -> Option<async_channel::Receiver<TrayEvent>> {
+    imp::events()
+}
+
+/// Remove the tray icon before the process exits.
+///
+/// Windows leaves a ghost icon behind until the pointer passes over it unless
+/// `NIM_DELETE` is called; macOS removes the item when the process exits.
+pub fn shutdown() {
+    imp::shutdown()
 }
 
 #[cfg(target_os = "macos")]
@@ -198,14 +228,33 @@ mod imp {
             }
         });
     }
+
+    /// AppKit callbacks already run on the main thread; nothing is queued.
+    pub fn events() -> Option<async_channel::Receiver<super::TrayEvent>> {
+        None
+    }
+
+    pub fn shutdown() {}
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+#[path = "tray_windows.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod imp {
-    /// No menu bar item yet, so no activation policy change either.
+    use super::TrayEvent;
+
+    /// No tray on Linux yet, so no activation policy change either.
     pub fn install() -> bool {
         false
     }
 
     pub fn refresh() {}
+
+    pub fn events() -> Option<async_channel::Receiver<TrayEvent>> {
+        None
+    }
+
+    pub fn shutdown() {}
 }
