@@ -108,29 +108,6 @@ mod imp {
 #[path = "summon_windows.rs"]
 mod imp;
 
-/// Linux fallback.
-///
-/// GPUI exposes no way to hide a window on this platform, and `activate`
-/// does not undo a minimize, so the toggle degrades to minimize-and-activate.
-/// The state is kept locally because there is nothing to ask. `docs/ROADMAP.md`
-/// tracks the real implementation.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-mod imp {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static HIDDEN: AtomicBool = AtomicBool::new(false);
-
-    pub fn is_hidden(_window: &gpui_kit::Window) -> bool {
-        HIDDEN.load(Ordering::Relaxed)
-    }
-
-    pub fn hide(window: &mut gpui_kit::Window) {
-        HIDDEN.store(true, Ordering::Relaxed);
-        window.minimize_window();
-    }
-
-    pub fn show(window: &mut gpui_kit::Window) {
-        HIDDEN.store(false, Ordering::Relaxed);
-        window.activate_window();
-    }
-}
+#[cfg(target_os = "linux")]
+#[path = "summon_linux.rs"]
+mod imp;

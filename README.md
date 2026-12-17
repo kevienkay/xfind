@@ -127,7 +127,8 @@ cargo build --release
 cargo build -p fastfind-ui --release
 ./target/release/fastfind-ui --db ~/.fastfind --query 报告
 
-# 全局热键：⌘⇧Space 唤出/隐藏（macOS；Windows/Linux 用 Ctrl+Shift+Space）
+# 全局热键：⌘⇧Space 唤出/隐藏（macOS；Windows/Linux 用 Ctrl+Shift+Space，
+# Wayland 经桌面门户 GlobalShortcuts 注册，首次启动会弹确认框）
 ./target/release/fastfind-ui --db ~/.fastfind --hotkey cmd+shift+space
 > chrome
 > :quit
@@ -183,7 +184,7 @@ cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
                                               # Windows FFI 类型检查（可在 macOS 上跑）
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 59 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
+UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 60 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建，首次远程运行及实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
 
 ## 已知限制
 

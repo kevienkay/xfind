@@ -376,7 +376,31 @@ fn main() {
 
             if let Some(hotkey) = hotkey {
                 let presses = hotkey.presses();
+                let problems = hotkey.problems();
                 view.update(cx, |view, _| view.hotkey_handle = Some(hotkey));
+                let late_view = view.clone();
+                // Failures that arrive after startup: on Wayland the portal
+                // asks the user to confirm the key in a dialog, and a refusal
+                // lands here. The key is dead from then on, so the status bar
+                // has to say why, exactly like a startup failure.
+                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+                    while let Ok(message) = problems.recv().await {
+                        let reached = handle
+                            .update(cx, |_, _, cx| {
+                                late_view.update(cx, |view, cx| {
+                                    view.hotkey = None;
+                                    view.hotkey_handle = None;
+                                    view.startup = Some(message);
+                                    cx.notify();
+                                })
+                            })
+                            .is_ok();
+                        if !reached {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
                     while presses.recv().await.is_ok() {
                         // A closed window ends the loop; `Err` means the app is

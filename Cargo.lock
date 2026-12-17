@@ -1952,10 +1952,13 @@ dependencies = [
 name = "fastfind-ui"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "async-channel",
+ "async-io",
  "fastfind-app",
  "fastfind-content",
  "fastfind-core",
+ "futures-lite",
  "global-hotkey",
  "gpui-kit",
  "gpui-pre-platform",
@@ -1968,6 +1971,7 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "windows-sys 0.59.0",
+ "x11rb",
 ]
 
 [[package]]

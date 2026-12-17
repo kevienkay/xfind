@@ -1326,12 +1326,34 @@ daemon 物理占用 381.9 MB + UI 32.9 MB = **414.8 MB**；`a --no-daemon` 13.4 
 
 **决定**：现有搜索架构保持不动；是否继续做内存压缩，等 UI / daemon 完整重测与真实运行数据再定（当前分配器口径 365.2 MiB 核心 + 5.45 MiB 正文只读，daemon RSS 415.77 MiB 里包含映射页）。
 
-### 下一步（P1 / P2，尚未开始）
+### 下一步（P1 / P2）
 
 | 优先级 | 下一步动作 | 验收标准 |
 |---|---|---|
 | P0 | 解锁屏幕后补测 UI 端到端与 UI 内存，回填 `ui-product-2026-12-17-*` | 普通查询 `input_to_paint` P95 ≤ 50 ms、宽查询 `a` ≤ 100 ms；UI/daemon 内存分开记录；1,000 次连续输入无持续增长 |
-| P1 | 补齐 Windows 桌面流程：托盘、隐藏/恢复、全局热键、关闭行为、系统打开及失败提示 | 完整闭环，Windows CI + 实机走通 |
-| P1 | 补齐 Linux 桌面流程：X11 / Wayland 激活与快捷键分别验证，接入 Portal；无托盘环境仍有可靠入口 | 两种会话各自可唤出、可退出，能力不足时有可恢复提示 |
+| P1 | 补齐 Windows 桌面流程：托盘、隐藏/恢复、全局热键、关闭行为、系统打开及失败提示 | **代码已落地**（见下），CI 验证编译与无头测试；待 Windows 实机走通 |
+| P1 | 补齐 Linux 桌面流程：X11 / Wayland 激活与快捷键分别验证，接入 Portal；无托盘环境仍有可靠入口 | **代码已落地**（见下），CI 验证编译与无头测试；待 X11/Wayland 实机验证 |
 | P1 | 完成真实交互与多语言验收：中日文输入法、长文案、字体、DPI、多屏、屏幕阅读器 | 实机通过；阿拉伯语 RTL 边界在文档中写明（GPUI 无文本方向属性，当前按 LTR 排布） |
 | P2 | 准备三平台预发布包：新安装、首次索引、升级保留配置和索引、卸载 | 每项有可重复验证流程与记录 |
+
+## P1：Windows 桌面流程（代码已落地，待实机走通）
+
+Windows 专用代码单独成文件（`tray_windows.rs`、`summon_windows.rs`），本机是 macOS，跑不了 GPUI 的 Windows 后端；本地验证办法是一个只依赖 `windows-sys` 的临时 crate，把两份源文件按 `x86_64-pc-windows-msvc` 编译（能抓到签名和 feature 错误），真正的编译与单测由 `windows-latest` 的 Desktop UI job 跑。
+
+- **托盘**：`Shell_NotifyIconW` 图标 + 右键菜单（显示 / 退出，`TrackPopupMenuEx` + `TPM_RETURNCMD`）。托盘跑在自己的消息循环线程上（UI 线程在 GPUI 的事件循环里，不能阻塞在 `GetMessageW`）；窗口用隐藏的顶层窗口而不是 message-only 窗口——`TaskbarCreated` 是广播，message-only 窗口收不到，Explorer 重启后会留下一个死图标。左键直接显示，右键弹菜单；菜单每次打开时现读文案，语言切换（`tray::refresh`）不需要跨线程消息；退出时 `NIM_DELETE` 不留幽灵图标。
+- **事件通道**：`tray::events()` 在 Windows 返回异步通道，主循环用一个前台任务接：`Show` → `FastFind::reveal`，`Quit` → `tray::shutdown()` 再 `cx.quit()`。macOS 仍走 AppKit 回调，返回 `None`。
+- **隐藏 / 恢复**：GPUI 的 Windows 后端只有 minimize 没有 hide，所以用窗口自己的 `HWND`（`HasWindowHandle`）直接 `ShowWindow(SW_HIDE / SW_SHOW / SW_RESTORE)`；`is_hidden` 读 `IsWindowVisible` 与 `IsIconic`，从任务栏最小化的窗口也算隐藏（热键先恢复，而不是再隐藏一次）。显示后调 `window.activate_window()` 复用 GPUI 已实现的置前处理。`summon::is_hidden` 因此多了 `&Window` 参数。
+- **关闭行为**：托盘可用时关闭按钮走 `summon::hide`（原逻辑不变，现在 Windows 上 `tray_available` 为真）；`--hidden` 启动在托盘可用时保持窗口不可见。
+- **系统打开与失败提示**：`open_path` 的 Windows 分支从 `explorer <path>` 换成 `ShellExecuteExW`（`SEE_MASK_FLAG_NO_UI`，失败由窗口自己的提示条显示）。旧实现报不了失败——Explorer 的退出码与文件能否打开无关，所以以前一律当成功。
+
+**待实机验证**：CI 只能证明编译与无头单测，证明不了托盘图标真的出现、热键真的唤出、`ShellExecuteExW` 真的打开文件。需要一台 Windows 机器走一遍：启动 → 托盘右键显示 / 退出 → 热键切换隐藏与恢复 → 点关闭窗口仍在托盘 → 打开不存在的文件看到提示。
+
+## P1：Linux 桌面流程（X11 状态查询 + Wayland Portal，待 X11/Wayland 实机验证）
+
+- **X11 隐藏状态**：原来只有一个本地 `AtomicBool`，用户从任务栏最小化后热键会再最小化一次。现在 X11 上用 `x11rb` 读窗口自己的状态：`map_state != VIEWABLE` 或 `WM_STATE.state == IconicState(3)` 都算隐藏；读不到（Wayland 或连接失败）退回本地标志。隐藏仍是 `minimize_window()`，显示仍是 `activate_window()`（GPUI 的 X11 实现发 `WM_CHANGE_STATE` / `_NET_ACTIVE_WINDOW`）。
+- **Wayland 全局快捷键**：走 `org.freedesktop.portal.GlobalShortcuts`（`ashpd`，复用树里已有的 zbus / async-io，不引入第二个运行时）。启动时同步等的只有 `CreateSession`（本地 D-Bus 调用，5 秒超时）；`BindShortcuts` 会弹门户确认框、由用户回答，所以放在独立线程，确认后才监听 `Activated`。门户缺失或无响应 → `install()` 直接返回错误，状态栏显示「需要桌面门户」；用户取消或拒绝 → 通过新增的 `Hotkey::problems()` 通道在启动后送到状态栏并清掉快捷键标签。配置里的 `hotkey` 会转成 XDG shortcuts 规范的 `preferred_trigger`（`ctrl+shift+space` → `CTRL+SHIFT+space`，纯函数有单测；未知键不发 trigger，让门户对话框自己问）。
+- **在 Wayland 上改快捷键**：门户规定一个会话只能 `BindShortcuts` 一次、快捷键归桌面管理，所以设置页保存时 `set_spec` 返回明确提示（`PortalShortcutManaged`，10 种语言），不再假装成功。
+- **无托盘入口**：Linux 上 `tray_available` 为假 → 窗口启动时总是显示（`--hidden` 也不例外）、关闭按钮直接退出、Esc 最小化；再次启动走单实例 handoff 唤起已有窗口。
+- **边界**：Wayland 的 `xdg_activation` 在没有输入 serial 时由合成器决定是否授予焦点（GPUI 的 `activate()` 只能用 surface 发 token，门户 `Activated` 带的 `activation_token` 没有公开 API 能传进去）。所以 Wayland 下用门户快捷键唤出，KWin / Mutter 可能只标记「请求注意」而不抢焦点；最小化的窗口仍可从任务栏 / 停靠栏点回。要做到必抢焦点，需要 GPUI 暴露带 token 的激活接口。
+
+**待实机验证**：X11 会话与 Wayland 会话各跑一遍——热键唤出 / 隐藏、任务栏最小化后热键恢复、设置页改快捷键的提示、无托盘启动与关闭退出、Portal 对话框确认与取消两条路径。
