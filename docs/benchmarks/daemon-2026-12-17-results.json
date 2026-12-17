@@ -1,0 +1,175 @@
+{
+  "rounds": 101,
+  "cases": [
+    {
+      "query": "chrome",
+      "mode": "filename"
+    },
+    {
+      "query": "a",
+      "mode": "filename"
+    },
+    {
+      "query": "ab",
+      "mode": "filename"
+    },
+    {
+      "query": "co",
+      "mode": "filename"
+    },
+    {
+      "query": "report",
+      "mode": "filename"
+    },
+    {
+      "query": "path:project",
+      "mode": "filename"
+    },
+    {
+      "query": "size:>1MB",
+      "mode": "filename"
+    },
+    {
+      "query": "chrome",
+      "mode": "fulltext"
+    },
+    {
+      "query": "report",
+      "mode": "fulltext"
+    }
+  ],
+  "snapshot_bytes": 313465621,
+  "limit": 200,
+  "memory": {
+    "daemon_warm": {
+      "rss_bytes": 435961856,
+      "footprint_bytes": 282905804,
+      "peak_footprint_bytes": 516528537
+    },
+    "daemon_after_idle": {
+      "rss_bytes": 435961856,
+      "footprint_bytes": 282905804,
+      "peak_footprint_bytes": 516528537
+    }
+  },
+  "nodes": 3318397,
+  "summary": [
+    {
+      "case": 0,
+      "query": "chrome",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 87188,
+      "unranked": false,
+      "ipc_ms_p50": 1.095042040105909,
+      "ipc_ms_p95": 1.1292500421404839,
+      "engine_ms_p50": 1.0045625,
+      "engine_ms_p95": 1.0375409999999998
+    },
+    {
+      "case": 1,
+      "query": "a",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 2146866,
+      "unranked": true,
+      "ipc_ms_p50": 11.498582956846803,
+      "ipc_ms_p95": 12.365165981464088,
+      "engine_ms_p50": 11.392499999999998,
+      "engine_ms_p95": 12.252209
+    },
+    {
+      "case": 2,
+      "query": "ab",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 214139,
+      "unranked": false,
+      "ipc_ms_p50": 7.588895969092846,
+      "ipc_ms_p95": 7.807041052728891,
+      "engine_ms_p50": 7.486021,
+      "engine_ms_p95": 7.700832999999999
+    },
+    {
+      "case": 3,
+      "query": "co",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 856022,
+      "unranked": false,
+      "ipc_ms_p50": 18.604271055664867,
+      "ipc_ms_p95": 18.835291964933276,
+      "engine_ms_p50": 18.507146,
+      "engine_ms_p95": 18.734959
+    },
+    {
+      "case": 4,
+      "query": "report",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 89367,
+      "unranked": false,
+      "ipc_ms_p50": 1.234312483575195,
+      "ipc_ms_p95": 1.2908329954370856,
+      "engine_ms_p50": 1.1404375,
+      "engine_ms_p95": 1.1845409999999998
+    },
+    {
+      "case": 5,
+      "query": "path:project",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 443067,
+      "unranked": false,
+      "ipc_ms_p50": 4.334938013926148,
+      "ipc_ms_p95": 4.419959033839405,
+      "engine_ms_p50": 4.2645415,
+      "engine_ms_p95": 4.339917000000001
+    },
+    {
+      "case": 6,
+      "query": "size:>1MB",
+      "mode": "filename",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 23595,
+      "unranked": false,
+      "ipc_ms_p50": 1.1369374697096646,
+      "ipc_ms_p95": 1.242708065547049,
+      "engine_ms_p50": 1.0601245000000001,
+      "engine_ms_p95": 1.158083
+    },
+    {
+      "case": 7,
+      "query": "chrome",
+      "mode": "fulltext",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 0,
+      "unranked": false,
+      "ipc_ms_p50": 17.602083506062627,
+      "ipc_ms_p95": 18.176040961407125,
+      "engine_ms_p50": 17.4337085,
+      "engine_ms_p95": 18.009833999999998
+    },
+    {
+      "case": 8,
+      "query": "report",
+      "mode": "fulltext",
+      "samples": 100,
+      "rows_min": 200,
+      "candidates_min": 0,
+      "unranked": false,
+      "ipc_ms_p50": 13.425437966361642,
+      "ipc_ms_p95": 13.913457980379462,
+      "engine_ms_p50": 13.258917,
+      "engine_ms_p95": 13.731833
+    }
+  ]
+}

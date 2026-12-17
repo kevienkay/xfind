@@ -1,6 +1,102 @@
-# 产品交互与 UI 验收（2026-12-16）
+# 产品交互与 UI 验收（2026-12-16，2026-12-17 重测见下）
 
 本轮对应规划中第 3 项「完整产品交互」和第 4 项「兼容性与性能验收」。功能实现与本机自动验证已完成；真实输入法候选窗、完整屏幕阅读器和三平台硬件验收单独保留，不以模拟测试代替。
+
+## 2026-12-17 重测（P0，当前版本 `21568e0`）
+
+按「重测当前版本并更新状态文档」执行，覆盖文件名、宽查询、正文和连续输入，并分开记录 UI 与 daemon 内存。
+
+**状态：daemon / 引擎侧已完成；UI 窗口侧待解锁屏幕后补测。** 测量时这台 Mac 处于锁屏状态
+（`CGSSessionScreenIsLocked=Yes`），GPUI 窗口在锁屏时不绘制帧：基准 UI 的探针能连上服务、收到回复
+（`searching=false`、`results_revision=Some(2)`），但等不到 `paint` 采样，90 秒后按超时退出。
+因此下面只有无窗口可测的数据，**不把引擎 / IPC 延迟当作 UI 的 input→paint 延迟**。
+
+### 测量条件
+
+- Apple M4、16 GiB、macOS，主显示器 2560×1440；测量使用独立的私有数据库与独立服务进程，用户自己的 `fastfind-ui` 与 `fastfind serve` 仍在运行。
+- 冻结快照副本：**3,318,397 节点**（2,883,350 文件 / 436,569 目录），313,465,621 字节，复制自
+  `~/.fastfind/root/native-index/snapshot.bin`（2026-12-17 22:45）。
+- 正文索引：`~/.fastfind/root/content-index`，由冻结服务以 `ContentEngine::open_read_only` 只读挂载
+  （不加锁、不创建文件，不修改用户索引）；它是用户正在使用的索引，不是冻结副本，测量期间守护进程仍可能写入。
+- 被测服务：`target/release/examples/ui_baseline_service`（无窗口、无文件系统追赶），经与窗口相同的
+  Unix socket 换行 JSON 协议查询。
+- 口径：`engine_ms` 为服务端 `SearchResponse.took_ms`；`ipc_ms` 为客户端从发出请求到读到回复的墙钟时间
+  （含引擎、序列化与 IPC）。每类 101 轮，去掉预热第 0 轮，保留 100 个样本；页大小 200。
+
+### 结果（daemon / IPC）
+
+| 用例 | 模式 | 候选数 | 行数 | engine P50 | engine P95 | IPC P50 | IPC P95 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `chrome` | filename | 87,188 | 200 | 1.00 ms | 1.04 ms | 1.10 ms | 1.13 ms |
+| `a`（宽查询） | filename | 2,146,866 · unranked | 200 | 11.39 ms | 12.25 ms | 11.50 ms | 12.37 ms |
+| `ab` | filename | 214,139 | 200 | 7.49 ms | 7.70 ms | 7.59 ms | 7.81 ms |
+| `co` | filename | 856,022 | 200 | 18.51 ms | 18.73 ms | 18.60 ms | 18.84 ms |
+| `report` | filename | 89,367 | 200 | 1.14 ms | 1.18 ms | 1.23 ms | 1.29 ms |
+| `path:project` | filename | 443,067 | 200 | 4.26 ms | 4.34 ms | 4.33 ms | 4.42 ms |
+| `size:>1MB` | filename | 23,595 | 200 | 1.06 ms | 1.16 ms | 1.14 ms | 1.24 ms |
+| `chrome` | fulltext + 片段 | 0 | 200 | 17.43 ms | 18.01 ms | 17.60 ms | 18.18 ms |
+| `report` | fulltext + 片段 | 0 | 200 | 13.26 ms | 13.73 ms | 13.43 ms | 13.91 ms |
+
+在引擎 / IPC 口径下，全部 9 个用例的 P95 都不超过 18.84 ms：最慢的是两字符 `co`（18.84 ms）和正文
+`chrome`（18.18 ms），宽查询 `a` 为 12.37 ms。按「普通查询 ≤50 ms、宽查询 ≤100 ms」的目标，daemon 侧
+已有余量；**UI 的 input→paint P95 仍待补测**，不能用这张表代替。
+
+### 内存（UI 与 daemon 分开）
+
+daemon（冻结服务，挂只读正文索引，预热 101 轮后）：
+
+| 进程 / 状态 | RSS | macOS footprint | 峰值 footprint |
+|---|---:|---:|---:|
+| 冻结服务 daemon，预热后 | 415.77 MiB | 269.80 MiB | 492.60 MiB |
+| 空闲 2 秒后 | 415.77 MiB | 269.80 MiB | 492.60 MiB |
+
+RSS 含映射的 postings 页与正文索引 reader 的驻留页；footprint 小于 RSS，两者都列出。与 2026-12-16
+的 211.14 MiB RSS / 310.30 MiB footprint 不可直接比较：索引规模不同，这次还只读挂载了正文索引。
+
+引擎分配器（`memory_search` example，同一冻结快照 + 只读正文索引，100 次/组，见
+[engine-2026-12-17-memory-search.txt](benchmarks/engine-2026-12-17-memory-search.txt)）：
+
+| 项目 | 分配器记录的存活字节 |
+|---|---:|
+| 核心结构（v8 快照） | 382,952,822 B ≈ 365.20 MiB |
+| 打开正文只读引擎后的额外分配 | 5,718,950 B ≈ 5.45 MiB |
+
+`memory_search` 的引擎延迟与 daemon 表一致（`chrome` P95 0.759 ms、`a` 11.765 ms、`co` 18.058 ms、
+正文 `chrome` 15.588 ms / `report` 13.220 ms）。本轮**没有**做新的内存压缩：现有索引上的分配器存活
+字节是 365.2 MiB（核心）+ 5.45 MiB（正文只读）；是否继续压缩等 UI / daemon 完整重测后再决定。
+
+**UI 内存**：待补测（见下节）。2026-12-16 的 UI 数字（预热后 87.72 MiB RSS / 89.20 MiB footprint）
+对应旧版列表布局，不能当作当前 `21568e0` 的结果。
+
+### 连续输入与 UI 端到端：待补测
+
+基准已扩展到 10 个用例，与 `apps/ui/src/probe.rs` 的 `CASES` 一一对应：7 个文件名 / 过滤用例、
+2 个正文用例（FullText + 片段）、1 个逐字符输入用例（`chrome` 每 25 ms 一键，共 7 键，测量最后一键到
+绘制完成的延迟，中间请求会像真实输入一样被更新查询取代）。`bench-ui.py` 会分别记录 UI 与 daemon 的
+RSS / footprint 以及每类的 `input_to_paint`、`input_to_frame`、`engine` P95；`--memory-checkpoints`
+每 20 轮采样一次，本轮 100 轮 = 1,000 次查询。解锁屏幕后运行（窗口会自行激活并占用焦点约 2–3 分钟）：
+
+```sh
+cargo build --release -p fastfind-ui
+cargo build --release -p fastfind-app --example ui_baseline_service
+cp ~/.fastfind/root/native-index/snapshot.bin /tmp/fastfind-ui-p0-snapshot.bin
+
+# 延迟（21 轮 × 10 用例 = 210 次查询，第 0 轮预热不计）
+python3 scripts/bench-ui.py --snapshot /tmp/fastfind-ui-p0-snapshot.bin \
+  --content-dir ~/.fastfind/root/content-index --rounds 21 --out /tmp/ui-check
+# 连续输入与内存（100 轮 × 10 用例 = 1,000 次查询，每 200 次采一次内存）
+python3 scripts/bench-ui.py --snapshot /tmp/fastfind-ui-p0-snapshot.bin \
+  --content-dir ~/.fastfind/root/content-index --rounds 100 --memory-checkpoints --out /tmp/ui-memory-check
+```
+
+验收线：普通查询 `input_to_paint` P95 ≤ 50 ms、宽查询（`a`）≤ 100 ms；结果写入
+`docs/benchmarks/ui-product-2026-12-17-*.{csv,json}` 后本节的「待补测」再改为实测数字。
+
+### 附件
+
+- [daemon 查询统计](benchmarks/daemon-2026-12-17-queries.csv)
+- [daemon 结果与内存](benchmarks/daemon-2026-12-17-results.json)
+- [引擎分配器与延迟](benchmarks/engine-2026-12-17-memory-search.txt)
 
 ## 已实现的产品流程
 
@@ -114,13 +210,19 @@ cargo +stable test --workspace --exclude fastfind-ui --all-targets --offline
 cargo +stable build --release -p fastfind-app --example ui_baseline_service --offline
 cargo build --release -p fastfind-ui --offline
 
-# 需要真实图形会话。out 必须是新目录；基线可选。
+# 无窗口的 daemon / IPC 基准：不需要图形会话，解锁与否都能跑。
+python3 scripts/bench-daemon.py --snapshot /path/to/private-snapshot.bin \
+  --content-dir ~/.fastfind/root/content-index --rounds 101 --out /tmp/daemon-check
+
+# 需要真实图形会话且屏幕未锁定。out 必须是新目录；基线可选。
 python3 scripts/bench-ui.py --snapshot /path/to/private-snapshot.bin \
+  --content-dir ~/.fastfind/root/content-index \
   --baseline-ui /path/to/9ff45df-fastfind-ui --rounds 21 --control --out /tmp/ui-check
 # --control 暂停时确认基线窗口已激活且显示结果，再在终端回车。
 
 # 单独的内存持续查询测试；vmmap 采样可能干扰个别查询，不拿它做延迟验收。
 python3 scripts/bench-ui.py --snapshot /path/to/private-snapshot.bin \
+  --content-dir ~/.fastfind/root/content-index \
   --rounds 100 --memory-checkpoints --out /tmp/ui-memory-check
 ```
 

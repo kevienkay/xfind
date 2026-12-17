@@ -1290,3 +1290,48 @@ daemon 物理占用 381.9 MB + UI 32.9 MB = **414.8 MB**；`a --no-daemon` 13.4 
 - 测试：UI 56 → 59。`scrolling_the_settings_page_is_not_dragged_back_to_the_focused_control`（还原修复即失败：
   `offset -15.5px`）、`keyboard_opens_language_menu_and_applies_the_pick`（Tab 到下拉框 → Space → 选 English →
   配置写入 `language = en`）、`a_language_row_names_its_language_and_an_unknown_index_is_ignored`。
+
+## 当前版本重测（P0）与后续优先级
+
+外部评审给出的推进顺序：**P0** 重测当前版本并更新状态文档；**P1** 补齐 Windows 桌面流程、Linux 桌面流程、真实交互与多语言验收；**P2** 三平台预发布包。近期保持现有搜索架构，是否进一步压缩内存按新测量决定。
+
+### P0：重测当前版本（`21568e0`）—— daemon 侧已测，UI 侧待解锁屏幕
+
+**基准工具先补齐了覆盖面**（否则「正文」和「连续输入」没有数字）：
+
+- `crates/app/examples/ui_baseline_service.rs` 增加可选第三参数 `CONTENT_INDEX_DIR`，用 `ContentEngine::open_read_only` 只读挂载正文索引（不加锁、不创建文件，不修改用户索引）。`ipc::serve` 本来就接受 `Option<ContentEngine>`，示例此前一直传 `None`，所以正文查询在 UI 基准里从未被测过。
+- `apps/ui/src/probe.rs` 用例从 7 个扩到 10 个：7 个文件名/过滤、2 个 FullText + 片段、1 个逐字符输入的连续输入（`chrome` 每 25 ms 一键，测最后一键到绘制完成，中间查询像真实输入一样被最新查询取代）。与 `scripts/bench-ui.py` 的 `CASES` 顺序一一对应。
+- `scripts/bench-ui.py`：`--content-dir`、记录 `mode`/`typed`/`rows_min`、100 轮 soak 的超时放宽到 600 s；RSS 改由 libproc（`proc_pidinfo`）读取，`ps` 在沙箱里被禁时仍可用（`vmmap` 不变）。
+- 新增 `scripts/bench-daemon.py`：同一冻结服务、同一 Unix socket 换行 JSON 协议的无窗口基准，记录引擎/IPC 延迟与 daemon 内存，不需要图形会话。
+
+**已测（无窗口）**：冻结快照副本 3,318,397 节点（313,465,621 字节，取自 2026-12-17 22:45 的 `~/.fastfind/root/native-index/snapshot.bin`）；正文索引以只读方式挂载用户的 `~/.fastfind/root/content-index`（非冻结副本）。101 轮 × 9 用例、去掉预热、每类 100 样本、页大小 200：
+
+| 用例 | 模式 | engine P95 | IPC P95 |
+|---|---|---:|---:|
+| `chrome` | filename | 1.04 ms | 1.13 ms |
+| `a`（宽查询，2,146,866 候选，unranked） | filename | 12.25 ms | 12.37 ms |
+| `ab` | filename | 7.70 ms | 7.81 ms |
+| `co`（856,022 候选） | filename | 18.73 ms | 18.84 ms |
+| `report` | filename | 1.18 ms | 1.29 ms |
+| `path:project` | filename | 4.34 ms | 4.42 ms |
+| `size:>1MB` | filename | 1.16 ms | 1.24 ms |
+| `chrome` | fulltext + 片段 | 18.01 ms | 18.18 ms |
+| `report` | fulltext + 片段 | 13.73 ms | 13.91 ms |
+
+在引擎 / IPC 口径下全部 P95 ≤ 18.84 ms，宽查询 `a` 为 12.37 ms —— 距「普通 ≤50 ms、宽查询 ≤100 ms」有余量。**这不是 UI 的 input→paint 数字。**
+
+**内存（分开记录）**：引擎分配器（`memory_search`，同一冻结快照）核心结构 382,952,822 B ≈ 365.20 MiB，打开正文只读引擎额外 5,718,950 B ≈ 5.45 MiB；冻结服务 daemon 预热后 RSS 415.77 MiB / footprint 269.80 MiB（峰值 footprint 492.60 MiB），空闲 2 秒后不变。RSS 含映射 postings 与正文 reader 的驻留页；与 2026-12-16 的 211 / 310 MiB 不可直接比较（索引规模不同，且这次挂了正文索引）。
+
+**未测（环境阻塞）**：UI 端到端 `input_to_paint` P95、UI RSS/footprint、100 轮 × 10 用例 = 1,000 次查询的连续输入 soak。测量时这台 Mac 处于锁屏（`CGSSessionScreenIsLocked=Yes`），GPUI 窗口在锁屏时不出帧：基准 UI 能连上服务、拿到回复（`searching=false`、`results_revision=Some(2)`），但等不到 `paint` 采样，90 秒后按超时退出。解锁屏幕后的两条命令与验收线写在 `docs/UI-PRODUCT-VALIDATION.md` 的「2026-12-17 重测」一节；跑完把结果放进 `docs/benchmarks/ui-product-2026-12-17-*` 并把该节的「待补测」替换为实测数字。
+
+**决定**：现有搜索架构保持不动；是否继续做内存压缩，等 UI / daemon 完整重测与真实运行数据再定（当前分配器口径 365.2 MiB 核心 + 5.45 MiB 正文只读，daemon RSS 415.77 MiB 里包含映射页）。
+
+### 下一步（P1 / P2，尚未开始）
+
+| 优先级 | 下一步动作 | 验收标准 |
+|---|---|---|
+| P0 | 解锁屏幕后补测 UI 端到端与 UI 内存，回填 `ui-product-2026-12-17-*` | 普通查询 `input_to_paint` P95 ≤ 50 ms、宽查询 `a` ≤ 100 ms；UI/daemon 内存分开记录；1,000 次连续输入无持续增长 |
+| P1 | 补齐 Windows 桌面流程：托盘、隐藏/恢复、全局热键、关闭行为、系统打开及失败提示 | 完整闭环，Windows CI + 实机走通 |
+| P1 | 补齐 Linux 桌面流程：X11 / Wayland 激活与快捷键分别验证，接入 Portal；无托盘环境仍有可靠入口 | 两种会话各自可唤出、可退出，能力不足时有可恢复提示 |
+| P1 | 完成真实交互与多语言验收：中日文输入法、长文案、字体、DPI、多屏、屏幕阅读器 | 实机通过；阿拉伯语 RTL 边界在文档中写明（GPUI 无文本方向属性，当前按 LTR 排布） |
+| P2 | 准备三平台预发布包：新安装、首次索引、升级保留配置和索引、卸载 | 每项有可重复验证流程与记录 |

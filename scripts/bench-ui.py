@@ -4,12 +4,55 @@
 Requires a graphical session. Uses the UI's public single-instance handoff to
 warm an optional old binary; no system keystrokes or user database are touched.
 """
-import argparse, csv, json, math, os, pathlib, plistlib, re, shutil, statistics, subprocess, sys, time
-QUERIES = ['chrome', 'a', 'ab', 'co', 'report', 'path:project', 'size:>1MB']
+import argparse, csv, ctypes, ctypes.util, json, math, os, pathlib, plistlib, re, shutil, statistics, subprocess, sys, time
+# Kept in sync with CASES in apps/ui/src/probe.rs: (query, mode, typed).
+CASES = [
+    ('chrome', 'filename', False),
+    ('a', 'filename', False),
+    ('ab', 'filename', False),
+    ('co', 'filename', False),
+    ('report', 'filename', False),
+    ('path:project', 'filename', False),
+    ('size:>1MB', 'filename', False),
+    ('chrome', 'fulltext', False),
+    ('report', 'fulltext', False),
+    ('chrome', 'filename', True),
+]
+# Filename queries the baseline warm-up can send through `--query`; the old
+# binary knows neither fulltext nor the typed case.
+QUERIES = [query for query, mode, typed in CASES if mode == 'filename' and not typed]
+
+class _ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ('virtual_size', ctypes.c_uint64), ('resident_size', ctypes.c_uint64),
+        ('total_user', ctypes.c_uint64), ('total_system', ctypes.c_uint64),
+        ('threads_user', ctypes.c_uint64), ('threads_system', ctypes.c_uint64),
+        ('policy', ctypes.c_int32), ('faults', ctypes.c_int32),
+        ('pageins', ctypes.c_int32), ('cow_faults', ctypes.c_int32),
+        ('messages_sent', ctypes.c_int32), ('messages_received', ctypes.c_int32),
+        ('syscalls_mach', ctypes.c_int32), ('syscalls_unix', ctypes.c_int32),
+        ('csw', ctypes.c_int32), ('threadnum', ctypes.c_int32),
+        ('numrunning', ctypes.c_int32), ('priority', ctypes.c_int32),
+    ]
+
+def resident_bytes(pid):
+    # `ps` is not always reachable from a sandboxed shell; libproc answers the
+    # same resident_size for a process this user owns.
+    if sys.platform == 'darwin':
+        try:
+            lib = ctypes.CDLL(ctypes.util.find_library('proc'))
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            info = _ProcTaskInfo()
+            size = ctypes.sizeof(info)
+            if lib.proc_pidinfo(pid, 4, 0, ctypes.byref(info), size) == size:  # PROC_PIDTASKINFO
+                return info.resident_size
+        except OSError:
+            pass
+    return int(subprocess.check_output(['ps', '-o', 'rss=', '-p', str(pid)], text=True).strip()) * 1024
 
 def memory(pid):
-    rss = int(subprocess.check_output(['ps', '-o', 'rss=', '-p', str(pid)], text=True).strip()) * 1024
-    result = {'rss_bytes': rss}
+    result = {'rss_bytes': resident_bytes(pid)}
     if sys.platform == 'darwin':
         output = subprocess.check_output(['vmmap', '-summary', str(pid)], text=True, stderr=subprocess.STDOUT)
         for label, key in [('Physical footprint', 'footprint_bytes'), ('Physical footprint \\(peak\\)', 'peak_footprint_bytes')]:
@@ -40,6 +83,7 @@ def main():
     parser.add_argument('--ui', default='target/release/fastfind-ui', type=pathlib.Path)
     parser.add_argument('--baseline-ui', type=pathlib.Path)
     parser.add_argument('--service', default='target/release/examples/ui_baseline_service', type=pathlib.Path)
+    parser.add_argument('--content-dir', type=pathlib.Path, help='content-index directory opened read-only by the service, enabling the fulltext cases')
     parser.add_argument('--rounds', type=int, default=21)
     parser.add_argument('--memory-checkpoints', action='store_true', help='sample memory every 20 rounds; do not use those timings as a latency benchmark')
     parser.add_argument('--control', action='store_true', help='pause before baseline memory sampling for native activation/inspection')
@@ -52,7 +96,7 @@ def main():
     base_env = os.environ.copy()
     base_env.pop('FASTFIND_UI_BENCH_ROUNDS', None); base_env.pop('FASTFIND_UI_METRICS', None)
     service = ui = None
-    result = {'rounds': args.rounds, 'queries': QUERIES, 'snapshot_bytes': args.snapshot.stat().st_size, 'memory': {}}
+    result = {'rounds': args.rounds, 'cases': [{'query': q, 'mode': m, 'typed': t} for q, m, t in CASES], 'snapshot_bytes': args.snapshot.stat().st_size, 'memory': {}}
     def launch(binary, env, label):
         if sys.platform == 'darwin':
             contents = args.out.resolve() / (label + '.app') / 'Contents'
@@ -62,7 +106,9 @@ def main():
             binary = contents / 'MacOS' / 'fastfind-ui'
         return subprocess.Popen([str(binary.resolve()), '--db', str(db), '--query', 'chrome', '--hotkey', 'ctrl+alt+shift+f11'], env=env, stdout=(args.out / (label + '.log')).open('w'), stderr=subprocess.STDOUT)
     try:
-        service = subprocess.Popen([str(args.service.resolve()), str(args.snapshot.resolve()), str(db)], stdout=(args.out / 'service.log').open('w'), stderr=subprocess.STDOUT)
+        service_cmd = [str(args.service.resolve()), str(args.snapshot.resolve()), str(db)]
+        if args.content_dir: service_cmd.append(str(args.content_dir.resolve()))
+        service = subprocess.Popen(service_cmd, stdout=(args.out / 'service.log').open('w'), stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 60
         while 'UI baseline ready' not in (args.out / 'service.log').read_text():
             if service.poll() is not None: raise RuntimeError('service failed; inspect service.log')
@@ -90,14 +136,14 @@ def main():
         env = base_env | {'FASTFIND_UI_BENCH_ROUNDS': str(args.rounds), 'FASTFIND_UI_METRICS': str(log.resolve())}
         ui = launch(args.ui, env, 'ui')
         print('UI_RUNNING: native window can be inspected; warm-up round 0 is excluded', flush=True)
-        deadline = time.monotonic() + 180
-        expected = args.rounds * len(QUERIES)
+        deadline = time.monotonic() + (600 if args.memory_checkpoints else 180)
+        expected = args.rounds * len(CASES)
         checkpoints = [20, 40, 60, 80, 100] if args.memory_checkpoints else []
         while True:
             records = [s for s in samples(log) if s.get('probe_case') is not None]
-            if checkpoints and len(records) >= checkpoints[0] * len(QUERIES):
+            if checkpoints and len(records) >= checkpoints[0] * len(CASES):
                 milestone = checkpoints.pop(0)
-                result['memory'][f'after_{milestone * len(QUERIES)}_queries'] = memory(ui.pid)
+                result['memory'][f'after_{milestone * len(CASES)}_queries'] = memory(ui.pid)
             if len(records) >= expected: break
             if ui.poll() is not None: raise RuntimeError('UI exited; inspect ui.log')
             if time.monotonic() > deadline: raise TimeoutError(f'only {len(records)}/{expected} post-render samples')
@@ -108,9 +154,9 @@ def main():
         result['memory']['ui_after_idle'] = memory(ui.pid)
         warm = [s for s in records if s['probe_round'] > 0]
         summary = []
-        for case, query in enumerate(QUERIES):
+        for case, (query, mode, typed) in enumerate(CASES):
             rows = [s for s in warm if s['probe_case'] == case]
-            entry = {'case': case, 'query': query, 'samples': len(rows)}
+            entry = {'case': case, 'query': query, 'mode': mode, 'typed': typed, 'samples': len(rows), 'rows_min': min(s['rows'] for s in rows)}
             for key in ['queue_ms', 'ipc_ms', 'engine_ms', 'input_to_reply_ms', 'reply_to_frame_ms', 'input_to_frame_ms', 'reply_to_paint_ms', 'input_to_paint_ms']:
                 values = [s[key] for s in rows]
                 entry[key + '_p50'] = statistics.median(values)
