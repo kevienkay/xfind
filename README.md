@@ -22,6 +22,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复、UI 性能/内存验收与 2026-12-18 macOS 真实交互/输入法记录
 - [`docs/RELEASE-PACKAGING.md`](docs/RELEASE-PACKAGING.md) — 预发布包：macOS 安装、首次索引、升级保留配置与索引、卸载的验证脚本与记录；Windows/Linux 待办清单
 - [`docs/DESKTOP-CI.md`](docs/DESKTOP-CI.md) — Windows/Linux 便携包、daemon 生命周期与 Linux X11 原生绘制 CI；远程 Windows 复用方式
+- [`docs/COMMERCIALIZATION.md`](docs/COMMERCIALIZATION.md) — 个人订阅规划，含免费与付费功能划分、文档检索方案、离线授权和试销验收标准（尚未上线）
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
@@ -156,6 +157,29 @@ Windows（管理员 PowerShell）：
 ```powershell
 .\target\release\fastfind.exe index C:\
 .\target\release\fastfind.exe search chrome
+```
+
+## PDF 和 Word 正文
+
+「搜索内容」会同时检索普通文本、代码及已索引的 PDF、Word 正文，使用同一套目录、类型、大小和时间筛选。选中结果后，底部显示内容片段与 PDF 页码或 Word 段落。结果保持单行，双击打开原件。
+
+在 Settings 的「PDF 和 Word 正文」中选择文档目录。macOS 支持带文本层的 PDF 和 DOCX，Windows/Linux 提供 DOCX 搜索。应用运行时每 30 秒检查所选目录，仅重新提取有变化的文件，也可手动刷新。文档正文仍存储在独立的本地索引中。「清除索引并暂停」会移除正文缓存，保留所选目录和已保存查询。「刷新」重新启用。
+
+在「搜索内容」中点「保存搜索」可保留关键词与筛选，在设置中重新打开。文档索引的命令行管理和变化跟踪仍可使用。
+
+```sh
+fastfind documents add ~/Documents/contracts
+fastfind documents refresh
+fastfind search '验收' --mode fulltext --filter ext:docx --snippets --json
+fastfind documents rules
+fastfind documents changes 1
+```
+
+验证普通文本、PDF、DOCX 的混合结果、分页、筛选和预览。
+
+```sh
+cargo build --locked --release -p fastfind
+python3 scripts/verify-documents.py --quality
 ```
 
 ## 查询语法

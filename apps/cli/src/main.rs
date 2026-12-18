@@ -44,6 +44,7 @@ use fastfind_core::{
 /// Its own module because `doctor` is the reader and `content`/`serve` are the
 /// writers, and a status file that three call sites touch is easier to keep
 /// honest when the format is in one place.
+mod documents;
 mod status;
 
 fn main() {
@@ -58,6 +59,8 @@ fn main() {
         "volumes" => cmd_volumes(&argv[1..]),
         "search" => cmd_search(&argv[1..]),
         "content" => cmd_content(&argv[1..]),
+        "documents" => documents::run(&argv[1..]),
+        "document-extract" => documents::extract(&argv[1..]),
         "stats" => cmd_stats(&argv[1..]),
         "bench" => cmd_bench(&argv[1..]),
         "verify" => cmd_verify(&argv[1..]),
@@ -137,6 +140,7 @@ USAGE
   fastfind index  --all             build one index per mounted disk
   fastfind volumes                  list the disks and whether they are indexed
   fastfind content [path]           extract text and build the content index
+  fastfind documents --help        search PDF and Word documents
   fastfind serve  [path]            keep the index warm; answer queries locally
                                     (no path: every indexed disk, one endpoint)
   fastfind search <query>           query the index (via the daemon when one is up)
@@ -1404,7 +1408,17 @@ fn cmd_search(argv: &[String]) -> i32 {
         Engine::new(snap)
     };
 
-    let mut resp = engine.search(&req);
+    let mut prefix = req.clone();
+    prefix.offset = 0;
+    prefix.limit = req.offset.saturating_add(req.limit);
+    let mut resp = engine.search(&prefix);
+    fastfind_app::content_search::merge(&db, &req, &mut resp);
+    resp.results = resp
+        .results
+        .into_iter()
+        .skip(req.offset)
+        .take(req.limit)
+        .collect();
     // The daemon sets this per volume; a one-shot load answers for exactly one,
     // so the same one `stat` does it here. Without this the flag would be true
     // only when a daemon was up, which is the difference between "works" and

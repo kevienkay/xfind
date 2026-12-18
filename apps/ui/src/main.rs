@@ -7,6 +7,7 @@
 
 mod appearance;
 mod controls;
+mod documents;
 mod filters;
 mod first_run;
 mod hotkey;
@@ -519,6 +520,10 @@ struct FastFind {
     unranked: bool,
     took_ms: f64,
     mode: SearchMode,
+    documents: Option<Entity<documents::Documents>>,
+    excerpt: Option<String>,
+    excerpt_target: Option<(u64, usize)>,
+    excerpt_busy: bool,
     filters: filters::Filters,
     metrics: metrics::Metrics,
     #[cfg(test)]
@@ -641,6 +646,10 @@ impl FastFind {
             unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
+            documents: None,
+            excerpt: None,
+            excerpt_target: None,
+            excerpt_busy: false,
             filters: filters::Filters::default(),
             metrics: metrics::Metrics::default(),
             #[cfg(test)]
@@ -660,6 +669,10 @@ impl FastFind {
             exhausted: false,
             visible_end: Rc::new(Cell::new(0)),
         };
+
+        if documents::Documents::configured(&this.db) {
+            this.ensure_documents(window, cx);
+        }
 
         // Typing is the only input event that matters, and it is the one event
         // the component does emit — no per-frame string comparison.
@@ -864,6 +877,8 @@ impl FastFind {
     fn clear_results(&mut self) {
         self.results = Rc::new(Vec::new());
         self.results_revision = None;
+        self.excerpt = None;
+        self.excerpt_target = None;
         self.selected = 0;
         self.scroll_to = None;
         self.matches = 0;
@@ -941,7 +956,7 @@ impl FastFind {
         self.run_query(0, cx);
     }
 
-    /// Content snippets read files, so queries run off the UI thread. One
+    /// Queries and preview reads run off the UI thread. One
     /// connection has one request in flight. A changed query invalidates that
     /// reply and runs the latest input as soon as the connection returns.
     fn run_query(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -954,7 +969,7 @@ impl FastFind {
             limit: PAGE,
             offset,
             filters: self.filters.wire(),
-            snippets: self.mode == SearchMode::FullText,
+            snippets: false,
         };
         let empty_query = req.query.trim().is_empty() && req.filters.is_empty();
         let revision = self.query_revision;
@@ -1011,6 +1026,7 @@ impl FastFind {
                                 this.selected = 0;
                                 this.scroll_to = Some(0);
                                 this.visible_end.set(0);
+                                this.request_excerpt(cx);
                             } else {
                                 Rc::make_mut(&mut this.results).extend(resp.results);
                             }
@@ -1037,6 +1053,90 @@ impl FastFind {
         })
         .detach();
         cx.notify();
+    }
+
+    fn request_excerpt(&mut self, cx: &mut Context<Self>) {
+        let target = (self.query_revision, self.selected);
+        if self.excerpt_target != Some(target) {
+            self.excerpt_target = None;
+            self.excerpt = None;
+        }
+        if self.excerpt_busy
+            || self.excerpt_target == Some(target)
+            || self.mode != SearchMode::FullText
+            || !self.results_current()
+        {
+            return;
+        }
+        let Some(result) = self
+            .results
+            .get(self.selected)
+            .filter(|row| !row.volume_missing)
+        else {
+            return;
+        };
+        let db = self.db.clone();
+        let path = PathBuf::from(&result.path);
+        let query = self.input.read(cx).value().to_string();
+        self.excerpt_target = Some(target);
+        self.excerpt_busy = true;
+        let job = cx.background_executor().spawn(async move {
+            let is_document = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("pdf") || ext.eq_ignore_ascii_case("docx")
+                });
+            if is_document {
+                fastfind_app::content_search::library(&db)
+                    .preview_path(&path, &query)
+                    .ok()
+                    .flatten()
+                    .map(|preview| {
+                        let unit = if path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                        {
+                            documents::text("Page", "页码")
+                        } else {
+                            documents::text("Paragraph", "段落")
+                        };
+                        format!("{unit} {} · {}", preview.position, preview.excerpt)
+                    })
+            } else {
+                fastfind_app::content_excerpt(&path, &query)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let excerpt = job.await;
+            let _ = this.update(cx, |view, cx| {
+                view.excerpt_busy = false;
+                if view.results_current() && target == (view.query_revision, view.selected) {
+                    view.excerpt_target = Some(target);
+                    view.excerpt = excerpt;
+                } else if view.excerpt_target == Some(target) {
+                    view.excerpt_target = None;
+                }
+                view.request_excerpt(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.documents.is_none() {
+            let db = self.db.clone();
+            let panel = cx.new(|cx| documents::Documents::new(db, window, cx));
+            cx.subscribe(&panel, |view, _, _: &documents::Changed, cx| {
+                if view.mode == SearchMode::FullText && view.settings.is_none() {
+                    view.search(cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            self.documents = Some(panel);
+        }
     }
 
     fn attach(&mut self, conn: Conn, cx: &mut Context<Self>) {
@@ -1067,6 +1167,7 @@ impl FastFind {
         }
         self.selected = next;
         self.scroll_to = Some(next);
+        self.request_excerpt(cx);
         cx.notify();
         // Walking down with the arrow keys reaches the end of the page the
         // same way scrolling does, and it reaches it one row at a time — so
@@ -1103,6 +1204,7 @@ impl FastFind {
             return;
         }
         self.selected = action.index;
+        self.request_excerpt(cx);
         self.focus_input(window, cx);
         if action.open {
             self.open_selected(cx);
@@ -1232,6 +1334,25 @@ impl Render for FastFind {
             .size_full()
             .child(screen)
             .children(paint_marker)
+            .on_action(
+                cx.listener(|this, action: &documents::ApplySavedSearch, window, cx| {
+                    this.settings = None;
+                    this.mode = SearchMode::FullText;
+                    let mut wire = action.filters.clone();
+                    if let Some(format) = &action.format {
+                        wire.push(format!("ext:{format}"));
+                    }
+                    this.filters = filters::Filters::from_wire(
+                        &wire,
+                        action.folder.as_ref().map(PathBuf::from),
+                    );
+                    this.input.update(cx, |input, cx| {
+                        input.set_value(action.query.clone(), window, cx)
+                    });
+                    this.focus_input(window, cx);
+                    this.search(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.preserve_composition(cx) {
                     return;
@@ -1626,7 +1747,38 @@ impl FastFind {
                             ),
                     ),
             )
-            .child(self.render_filters(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(self.render_filters(cx)))
+                    .when(self.mode == SearchMode::FullText, |row| {
+                        row.child(
+                            control(
+                                "save-content-search",
+                                documents::text("Save search", "保存搜索"),
+                                self.input.read(cx).value().trim().is_empty(),
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.ensure_documents(window, cx);
+                                    let criteria = fastfind_content::documents::Criteria {
+                                        filters: this.filters.wire(),
+                                        query: this.input.read(cx).value().to_string(),
+                                        folder: this.filters.folder.clone(),
+                                        format: None,
+                                    };
+                                    this.documents
+                                        .as_ref()
+                                        .unwrap()
+                                        .update(cx, |panel, cx| panel.save(criteria, cx));
+                                },
+                            )),
+                        )
+                    }),
+            )
             .child(body);
 
         if let Some(result) = self.results.get(self.selected).filter(|_| current) {
@@ -1683,10 +1835,16 @@ impl FastFind {
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .child(
-                                    result
-                                        .snippet
+                                    self.excerpt
                                         .as_deref()
-                                        .unwrap_or(t(Key::ContentMatchUnavailable))
+                                        .or(result.snippet.as_deref())
+                                        .unwrap_or_else(|| {
+                                            if self.excerpt_busy {
+                                                documents::text("Loading preview…", "正在加载预览…")
+                                            } else {
+                                                t(Key::ContentMatchUnavailable)
+                                            }
+                                        })
                                         .replace(['\n', '\r'], " "),
                                 ),
                         )
@@ -2675,6 +2833,10 @@ mod scroll_pages {
             unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
+            documents: None,
+            excerpt: None,
+            excerpt_target: None,
+            excerpt_busy: false,
             filters: filters::Filters::default(),
             metrics: metrics::Metrics::default(),
             #[cfg(test)]
@@ -2793,6 +2955,10 @@ mod first_run_flow {
             unranked: false,
             took_ms: 0.0,
             mode: SearchMode::Filename,
+            documents: None,
+            excerpt: None,
+            excerpt_target: None,
+            excerpt_busy: false,
             filters: filters::Filters::default(),
             metrics: metrics::Metrics::default(),
             #[cfg(test)]
@@ -3715,12 +3881,18 @@ mod keyboard_panels {
             vx.update(|window, _| window.find_by_label("System language ▾").focused()),
             Some(true)
         );
+        let trigger = vx.update(|window, _| window.find_by_label("System language ▾").bounds());
+        assert_eq!(trigger.size.width, px(184.));
+        assert!(trigger.origin.x >= px(100.));
         release_key(vx, "space");
         vx.update(|window, cx| window.render_frame(cx));
         assert!(
             vx.update(|window, _| window.try_find_by_label("日本語").is_some()),
             "the language menu did not list the languages"
         );
+        let menu = vx.update(|window, _| window.find_by_label("Language").bounds());
+        assert_eq!(menu.size.width, trigger.size.width);
+        assert!((menu.origin.x - trigger.origin.x).abs() <= px(1.));
         // First row is "System language", second is English.
         vx.simulate_keystrokes("down down enter");
         vx.run_until_parked();

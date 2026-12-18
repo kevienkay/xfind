@@ -32,6 +32,7 @@
 //! ```
 
 pub mod config;
+pub mod content_search;
 pub mod ipc;
 pub mod lock;
 pub mod login;
@@ -677,11 +678,18 @@ impl Engine {
     }
 
     fn make_snippet(&self, path: &str, needles: &[String]) -> Option<String> {
-        let cfg = ExtractConfig::default();
-        let text = extract_text(std::path::Path::new(path), &cfg).ok()?;
-        let refs: Vec<&str> = needles.iter().map(|s| s.as_str()).collect();
-        Some(snippet(&text.text, &refs, 160))
+        read_snippet(path.as_ref(), needles)
     }
+}
+
+pub fn content_excerpt(path: &std::path::Path, query: &str) -> Option<String> {
+    read_snippet(path, &tokenize_needles(query))
+}
+
+fn read_snippet(path: &std::path::Path, needles: &[String]) -> Option<String> {
+    let text = extract_text(path, &ExtractConfig::default()).ok()?;
+    let refs: Vec<&str> = needles.iter().map(String::as_str).collect();
+    Some(snippet(&text.text, &refs, 160))
 }
 
 /// Split a free-text query into words for snippet centring. Uses the same

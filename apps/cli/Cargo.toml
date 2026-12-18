@@ -14,6 +14,8 @@ fastfind-core = { workspace = true }
 fastfind-platform = { workspace = true }
 fastfind-content = { workspace = true }
 fastfind-app = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

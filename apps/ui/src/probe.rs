@@ -52,7 +52,7 @@ pub(super) const CASES: &[Case] = &[
         mode: SearchMode::Filename,
         typed: false,
     },
-    // Full-text hits with snippets, which read the matched files.
+    // Full-text results. The selected preview is loaded independently.
     Case {
         query: "chrome",
         mode: SearchMode::FullText,

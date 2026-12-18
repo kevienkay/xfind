@@ -316,6 +316,7 @@ pub struct Volume {
 
 /// Everything a request handler needs. One per daemon, shared by connections.
 struct Ctx {
+    db: PathBuf,
     /// `Mutex` because `ContentEngine` owns a Tantivy `IndexWriter`, which is
     /// `Send` but not `Sync`. Contention is a non-issue: a content search holds
     /// it for ~300 µs and this is a single-user desktop tool.
@@ -377,6 +378,7 @@ impl Ctx {
         // A volume's tenth row can outrank another's first, so asking each for
         // `limit` would drop rows that belong on screen.
         let per_volume = SearchRequest {
+            offset: 0,
             limit: sreq.offset.saturating_add(sreq.limit),
             ..sreq.clone()
         };
@@ -425,24 +427,33 @@ impl Ctx {
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.file_id.cmp(&b.file_id))
+                .then_with(|| {
+                    if sreq.mode == SearchMode::FullText {
+                        // Stable sort preserves each content engine's DocAddress
+                        // tie order. Sorting a truncated prefix by path changes
+                        // ranks when a later page requests a longer prefix.
+                        std::cmp::Ordering::Equal
+                    } else {
+                        a.path.cmp(&b.path).then_with(|| a.file_id.cmp(&b.file_id))
+                    }
+                })
         });
 
-        let results: Vec<SearchResult> = merged
-            .into_iter()
-            .skip(sreq.offset)
-            .take(sreq.limit)
-            .collect();
-
-        let response = SearchResponse {
-            results,
+        let mut response = SearchResponse {
+            results: merged,
             mode: sreq.mode,
             candidates,
             unranked: all_unranked && !self.volumes.is_empty(),
             took_ms: started.elapsed().as_secs_f64() * 1000.0,
             warnings,
         };
+        crate::content_search::merge(&self.db, &sreq, &mut response);
+        response.results = response
+            .results
+            .into_iter()
+            .skip(sreq.offset)
+            .take(sreq.limit)
+            .collect();
         let mut reply = Reply::ok(response, nodes);
         reply.mapped_bytes = mapped_bytes;
         reply
@@ -552,6 +563,7 @@ pub fn serve_volumes(volumes: Vec<Volume>, db: &Path, opts: ServeOptions) -> std
     }
 
     let ctx = Arc::new(Ctx {
+        db: db.to_owned(),
         volumes: volumes.into_iter().map(Mutex::new).collect(),
         engine: Engine::detached(),
         started: Instant::now(),

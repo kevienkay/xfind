@@ -18,6 +18,8 @@ impl Control {
             button: Button::new(id.clone())
                 .label(label.to_string())
                 .small()
+                .self_start()
+                .flex_shrink_0()
                 .outline()
                 .disabled(disabled)
                 .border_color(palette.border)

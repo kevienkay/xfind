@@ -262,18 +262,38 @@ pub fn snippet(text: &str, needles: &[&str], width: usize) -> String {
             });
         }
     }
-    let start_byte = at.unwrap_or(0);
-    // Work in chars so the window never splits a character.
-    let before = text[..start_byte].chars().count();
-    let chars: Vec<char> = text.chars().collect();
+    // Case conversion can change byte lengths (for example İ becomes
+    // i plus a combining dot). Locate the match in the original string
+    // without using offsets from its lowercase form to slice it.
+    let mut lower_offset = 0;
+    let before = text
+        .chars()
+        .take_while(|ch| {
+            if lower_offset >= at.unwrap_or(0) {
+                return false;
+            }
+            lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            true
+        })
+        .count();
     let from = before.saturating_sub(width / 4);
-    let to = (from + width).min(chars.len());
-    let mut s: String = chars[from..to].iter().collect();
-    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = text.char_indices();
+    let start = chars.nth(from).map_or(text.len(), |(offset, _)| offset);
+    let end = if width == 0 {
+        start
+    } else {
+        chars
+            .nth(width - 1)
+            .map_or(text.len(), |(offset, _)| offset)
+    };
+    let mut s = text[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if from > 0 {
         s.insert_str(0, "…");
     }
-    if to < chars.len() {
+    if end < text.len() {
         s.push('…');
     }
     s
@@ -290,6 +310,12 @@ mod tests {
         let p = dir.join(name);
         fs::write(&p, body).unwrap();
         p
+    }
+
+    #[test]
+    fn snippet_maps_lowercase_offsets_back_to_unicode_text() {
+        let value = "İ".repeat(100) + " target";
+        assert!(snippet(&value, &["target"], 20).contains("target"));
     }
 
     #[test]

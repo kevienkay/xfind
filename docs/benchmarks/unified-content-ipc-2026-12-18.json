@@ -1,0 +1,189 @@
+{
+  "text_only": [
+    {
+      "request": {
+        "query": "note",
+        "mode": "filename",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": []
+      },
+      "rows": 200,
+      "p50_ms": 0.2921665,
+      "p95_ms": 0.461208
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": []
+      },
+      "rows": 200,
+      "p50_ms": 0.367583,
+      "p95_ms": 0.582708
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "ext:txt"
+        ]
+      },
+      "rows": 200,
+      "p50_ms": 0.3787705,
+      "p95_ms": 0.574708
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "ext:docx"
+        ]
+      },
+      "rows": 0,
+      "p50_ms": 0.1896665,
+      "p95_ms": 0.277292
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "ext:pdf"
+        ]
+      },
+      "rows": 0,
+      "p50_ms": 0.1695415,
+      "p95_ms": 0.243542
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "size:>1GB"
+        ]
+      },
+      "rows": 0,
+      "p50_ms": 0.165771,
+      "p95_ms": 0.2365
+    }
+  ],
+  "with_documents": [
+    {
+      "request": {
+        "query": "note",
+        "mode": "filename",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": []
+      },
+      "rows": 200,
+      "p50_ms": 0.31027150000000003,
+      "p95_ms": 0.386584
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": []
+      },
+      "rows": 200,
+      "p50_ms": 3.49675,
+      "p95_ms": 4.576875
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "ext:txt"
+        ]
+      },
+      "rows": 200,
+      "p50_ms": 0.401229,
+      "p95_ms": 0.528458
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "ext:docx"
+        ]
+      },
+      "rows": 200,
+      "p50_ms": 3.6925415,
+      "p95_ms": 4.720917
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "ext:pdf"
+        ]
+      },
+      "rows": 40,
+      "p50_ms": 1.269625,
+      "p95_ms": 1.681333
+    },
+    {
+      "request": {
+        "query": "income",
+        "mode": "fulltext",
+        "limit": 200,
+        "offset": 0,
+        "snippets": false,
+        "filters": [
+          "size:>1GB"
+        ]
+      },
+      "rows": 0,
+      "p50_ms": 1.0810835,
+      "p95_ms": 1.51575
+    }
+  ],
+  "paging": {
+    "unique_files": 640,
+    "page_size": 100,
+    "matches_full_query": true
+  },
+  "document_coverage": {
+    "outcomes": {
+      "Indexed": 340
+    },
+    "unavailable_folders": 0
+  }
+}

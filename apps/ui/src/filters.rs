@@ -19,13 +19,15 @@ fn choices(group: usize) -> Vec<(&'static str, &'static str)> {
             (t(Key::FilterAudio), "type:audio"),
             (t(Key::FilterCode), "type:code"),
             (t(Key::FilterFolders), "is:dir"),
+            ("PDF", "ext:pdf"),
+            ("Word", "ext:docx"),
         ],
         1 => vec![
             (t(Key::FilterAnySize), ""),
+            (t(Key::FilterUnder1MB), "size:<1MB"),
             (t(Key::FilterOver1MB), "size:>1MB"),
             (t(Key::FilterOver100MB), "size:>100MB"),
             (t(Key::FilterOver1GB), "size:>1GB"),
-            (t(Key::FilterUnder1MB), "size:<1MB"),
         ],
         _ => vec![
             (t(Key::FilterAnyTime), ""),
@@ -40,10 +42,35 @@ fn choices(group: usize) -> Vec<(&'static str, &'static str)> {
 pub struct Filters {
     pub values: [usize; 3],
     pub folder: Option<PathBuf>,
+    pub extra: Vec<String>,
 }
 impl Filters {
+    pub fn from_wire(wire: &[String], folder: Option<PathBuf>) -> Self {
+        let mut value = Self {
+            folder,
+            ..Self::default()
+        };
+        for filter in wire {
+            let mut found = false;
+            for group in 0..3 {
+                if let Some(index) = choices(group)
+                    .iter()
+                    .position(|(_, candidate)| candidate == filter)
+                {
+                    value.values[group] = index;
+                    found = true;
+                    break;
+                }
+            }
+            if !found && !(filter.starts_with("path:") && value.folder.is_some()) {
+                value.extra.push(filter.clone());
+            }
+        }
+        value
+    }
+
     pub fn active(&self) -> bool {
-        self.values.iter().any(|v| *v != 0) || self.folder.is_some()
+        self.values.iter().any(|v| *v != 0) || self.folder.is_some() || !self.extra.is_empty()
     }
     pub fn wire(&self) -> Vec<String> {
         let mut filters = self
@@ -61,6 +88,7 @@ impl Filters {
             }
             filters.push(format!("path:{prefix}"));
         }
+        filters.extend(self.extra.clone());
         filters
     }
 }
@@ -157,9 +185,24 @@ impl FastFind {
 mod tests {
     use super::*;
     #[test]
+    fn sizes_are_ordered_from_small_to_large_and_restore_by_value() {
+        assert_eq!(
+            choices(1)
+                .iter()
+                .map(|(_, filter)| *filter)
+                .collect::<Vec<_>>(),
+            ["", "size:<1MB", "size:>1MB", "size:>100MB", "size:>1GB"]
+        );
+        for filter in ["size:<1MB", "size:>1MB", "size:>100MB", "size:>1GB"] {
+            let restored = Filters::from_wire(&[filter.into()], None);
+            assert_eq!(restored.wire(), [filter]);
+        }
+    }
+
+    #[test]
     fn filters_use_the_real_parser_and_preserve_folder_boundaries() {
         let mut f = Filters::default();
-        f.values = [1, 2, 2];
+        f.values = [1, 3, 2];
         f.folder = Some(PathBuf::from("/work/my project"));
         let wire = f.wire();
         assert_eq!(&wire[..3], ["type:document", "size:>100MB", "modified:<7d"]);

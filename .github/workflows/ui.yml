@@ -5,6 +5,9 @@ on:
     paths: &ui-paths
       - 'apps/ui/**'
       - 'crates/app/**'
+      - 'crates/content/**'
+      - 'apps/cli/**'
+      - 'scripts/verify-documents.py'
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
@@ -59,6 +62,8 @@ jobs:
         run: cargo test --locked -p fastfind-ui --bin fastfind-ui
       - name: Build UI and companion CLI
         run: cargo build --locked --release -p fastfind-ui -p fastfind
+      - name: Verify document search
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/verify-documents.py
       - name: Verify Windows portable package and daemon lifecycle
         if: runner.os == 'Windows'
         shell: pwsh

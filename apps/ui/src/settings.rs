@@ -17,7 +17,9 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::div;
 use gpui_kit::prelude::*;
-use gpui_kit::{AppContext, Context, Entity, Window};
+use gpui_kit::{px, AppContext, Context, Entity, Window};
+
+const LANGUAGE_WIDTH: f32 = 184.;
 
 pub struct Root {
     pub path: PathBuf,
@@ -411,10 +413,14 @@ impl FastFind {
             if !self.settings.as_ref().is_some_and(|s| s.busy) {
                 self.settings = None;
                 self.focus_input(window, cx);
+                if self.mode == fastfind_app::SearchMode::FullText {
+                    self.search(cx);
+                }
             }
             cx.notify();
             return;
         }
+        self.ensure_documents(window, cx);
         let cfg = fastfind_app::config::Config::load(&self.db);
         let shortcut = self
             .hotkey_handle
@@ -723,6 +729,7 @@ impl FastFind {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .mt_1()
                             .child(
@@ -876,90 +883,131 @@ impl FastFind {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_2()
+                    .items_start()
+                    .gap_4()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(palette.border)
                     .child(
                         div()
+                            .w(px(88.))
+                            .flex_shrink_0()
+                            .pt_1()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(t(Key::Appearance)),
                     )
                     .child(
-                        div().flex().gap_2().children(
-                            [
-                                (
-                                    "theme-system",
-                                    t(Key::ThemeSystem),
-                                    config::Appearance::System,
-                                ),
-                                ("theme-light", t(Key::ThemeLight), config::Appearance::Light),
-                                ("theme-dark", t(Key::ThemeDark), config::Appearance::Dark),
-                            ]
-                            .into_iter()
-                            .map(|(id, label, value)| {
-                                control(id, label, busy, palette)
-                                    .when(appearance::preference(cx) == value, |d| {
-                                        d.bg(palette.selected).text_color(palette.accent)
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.change_appearance(value, window, cx)
-                                    }))
-                            }),
-                        ),
-                    )
-                    .child(
                         div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(t(Key::ChangesApplyImmediately)),
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().flex().flex_wrap().gap_2().children(
+                                    [
+                                        (
+                                            "theme-system",
+                                            t(Key::ThemeSystem),
+                                            config::Appearance::System,
+                                        ),
+                                        (
+                                            "theme-light",
+                                            t(Key::ThemeLight),
+                                            config::Appearance::Light,
+                                        ),
+                                        ("theme-dark", t(Key::ThemeDark), config::Appearance::Dark),
+                                    ]
+                                    .into_iter()
+                                    .map(
+                                        |(id, label, value)| {
+                                            control(id, label, busy, palette)
+                                                .when(
+                                                    appearance::preference(cx) == value,
+                                                    |button| {
+                                                        button
+                                                            .bg(palette.selected)
+                                                            .text_color(palette.accent)
+                                                    },
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.change_appearance(value, window, cx)
+                                                    },
+                                                ))
+                                        },
+                                    ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(t(Key::ChangesApplyImmediately)),
+                            ),
                     ),
             )
             .child({
                 let selected_language = settings.language;
-                // One menu instead of a row of eleven buttons: the choice is
-                // the same and the page stays a list, not a wall of language
-                // names that has to be scrolled past on every visit.
                 let current = selected_language
                     .map(i18n::Language::native_name)
                     .unwrap_or_else(|| t(Key::LanguageSystem));
                 let current = format!("{current} ▾");
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_2()
+                    .items_start()
+                    .gap_4()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(palette.border)
                     .child(
                         div()
+                            .w(px(88.))
+                            .flex_shrink_0()
+                            .pt_1()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(t(Key::Language)),
                     )
                     .child(
-                        control("language-select", &current, busy, palette).dropdown_menu(
-                            move |mut menu, _, _| {
-                                menu = menu.menu_with_check(
-                                    t(Key::LanguageSystem),
-                                    selected_language.is_none(),
-                                    Box::new(SetLanguage { language: None }),
-                                );
-                                for (index, language) in i18n::Language::ALL.into_iter().enumerate()
-                                {
-                                    menu = menu.menu_with_check(
-                                        language.native_name(),
-                                        selected_language == Some(language),
-                                        Box::new(SetLanguage {
-                                            language: Some(index),
-                                        }),
-                                    );
-                                }
-                                menu
-                            },
-                        ),
-                    )
-                    .child(
                         div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(t(Key::ChangesApplyImmediately)),
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().w(px(LANGUAGE_WIDTH)).child(
+                                    control("language-select", &current, busy, palette)
+                                        .w(px(LANGUAGE_WIDTH))
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let mut menu = menu
+                                                .accessibility_label(t(Key::Language))
+                                                .min_w(px(LANGUAGE_WIDTH))
+                                                .max_w(px(LANGUAGE_WIDTH))
+                                                .menu_with_check(
+                                                    t(Key::LanguageSystem),
+                                                    selected_language.is_none(),
+                                                    Box::new(SetLanguage { language: None }),
+                                                );
+                                            for (index, language) in
+                                                i18n::Language::ALL.into_iter().enumerate()
+                                            {
+                                                menu = menu.menu_with_check(
+                                                    language.native_name(),
+                                                    selected_language == Some(language),
+                                                    Box::new(SetLanguage {
+                                                        language: Some(index),
+                                                    }),
+                                                );
+                                            }
+                                            menu
+                                        }),
+                                ),
+                            ),
                     )
             })
             .child(
@@ -978,6 +1026,13 @@ impl FastFind {
                         control("add-root", t(Key::AddFolder), busy, palette)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
                     ),
+            )
+            .child(
+                div()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .children(self.documents.clone()),
             )
             .child(
                 div()
@@ -1008,7 +1063,12 @@ impl FastFind {
                     .flex_col()
                     .gap_2()
                     .child(div().text_sm().child(t(Key::GlobalShortcut)))
-                    .child(Input::new(&settings.hotkey).disabled(busy))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(320.))
+                            .child(Input::new(&settings.hotkey).disabled(busy)),
+                    )
                     .child(
                         div()
                             .text_xs()

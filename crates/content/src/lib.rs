@@ -40,6 +40,7 @@
 //! assert_eq!(hits[0].file_id, 42);
 //! ```
 
+pub mod documents;
 pub mod extract;
 pub mod state;
 pub mod tokenizer;
@@ -531,9 +532,24 @@ impl ContentEngine {
             .order_by_score();
         let top = searcher.search(&q, &collector)?;
         let mut out = Vec::with_capacity(top.len());
+        let mut columns = std::collections::HashMap::new();
         for (score, addr) in top {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            if let Some(id) = doc.get_first(self.fields.file_id).and_then(|v| v.as_u64()) {
+            let column = columns.entry(addr.segment_ord).or_insert_with(|| {
+                searcher
+                    .segment_reader(addr.segment_ord)
+                    .fast_fields()
+                    .u64("file_id")
+                    .ok()
+            });
+            let id = if let Some(column) = column {
+                column.first(addr.doc_id)
+            } else {
+                // Older index schemas may only store the identity.
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                doc.get_first(self.fields.file_id)
+                    .and_then(|value| value.as_u64())
+            };
+            if let Some(id) = id {
                 out.push(ContentHit { file_id: id, score });
             }
         }
