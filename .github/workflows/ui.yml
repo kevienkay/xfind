@@ -9,6 +9,10 @@ on:
       - 'Cargo.toml'
       - 'rust-toolchain.toml'
       - '.github/workflows/ui.yml'
+      - 'scripts/verify-desktop.py'
+      - 'scripts/verify-linux-desktop.sh'
+      - 'scripts/verify-windows-desktop.ps1'
+      - 'scripts/ci-linux-desktop.sh'
   push:
     branches: [main]
     paths: *ui-paths
@@ -26,6 +30,8 @@ jobs:
         os: [macos-latest, windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v5
       # Reads the pinned nightly from rust-toolchain.toml; the backend workflow
@@ -39,7 +45,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev libvulkan-dev libssl-dev
+          sudo apt-get install -y clang pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev libvulkan-dev libssl-dev xvfb xauth openbox dbus-x11 mesa-vulkan-drivers vulkan-tools fonts-noto-cjk
       - name: Select Xcode
         if: runner.os == 'macOS'
         run: |
@@ -53,6 +59,35 @@ jobs:
         run: cargo test --locked -p fastfind-ui --bin fastfind-ui
       - name: Build UI and companion CLI
         run: cargo build --locked --release -p fastfind-ui -p fastfind
+      - name: Verify Windows portable package and daemon lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/verify-windows-desktop.ps1 --bin-dir target/release --out target/desktop-acceptance
+      - name: Verify Linux portable package and native X11 rendering
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24' bash scripts/ci-linux-desktop.sh
+      - name: Publish desktop acceptance summary
+        if: always() && runner.os != 'macOS'
+        shell: bash
+        run: |
+          if [ -f target/desktop-acceptance/report.md ]; then
+            cat target/desktop-acceptance/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload acceptance packages, reports and diagnostics
+        if: always() && runner.os != 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ matrix.os }}
+          path: |
+            target/desktop-acceptance/*.zip
+            target/desktop-acceptance/SHA256SUMS
+            target/desktop-acceptance/report.json
+            target/desktop-acceptance/report.md
+            target/desktop-acceptance/logs/
+            target/desktop-display/
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.os }}

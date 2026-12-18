@@ -21,6 +21,7 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/UI-EXPERIENCE.md`](docs/UI-EXPERIENCE.md) — 新界面、交互改进及三平台适配的进度与验收
 - [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复、UI 性能/内存验收与 2026-12-18 macOS 真实交互/输入法记录
 - [`docs/RELEASE-PACKAGING.md`](docs/RELEASE-PACKAGING.md) — 预发布包：macOS 安装、首次索引、升级保留配置与索引、卸载的验证脚本与记录；Windows/Linux 待办清单
+- [`docs/DESKTOP-CI.md`](docs/DESKTOP-CI.md) — Windows/Linux 便携包、daemon 生命周期与 Linux X11 原生绘制 CI；远程 Windows 复用方式
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
@@ -66,7 +67,7 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 rm -rf /Applications/FastFind.app ~/.fastfind
 ```
 
-详见 [docs/RELEASE-PACKAGING.md](docs/RELEASE-PACKAGING.md)。Windows/Linux 目前只有 CI 构建的两个裸二进制，没有安装包和签名。
+详见 [docs/RELEASE-PACKAGING.md](docs/RELEASE-PACKAGING.md)。Windows/Linux 的 CI 提供裸二进制、便携 ZIP、校验和与验收报告；系统安装器和签名仍待补齐。
 
 第一次打开时窗口里没有索引，它会问你要索引多少：**我的文件**（主目录，不需要任何权限）或者**整块磁盘**。选完点"建立索引"，进度就地显示 —— 不需要终端，也不需要先读 README。整块磁盘需要"隐私与安全性 → 完全磁盘访问权限"，面板上有按钮直接打开那一页；不给的话受保护目录会被索引成空的，`doctor` 之后会报 `N path(s) unreadable … (M denied)`。
 

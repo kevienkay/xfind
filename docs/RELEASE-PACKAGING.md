@@ -1,14 +1,14 @@
 # 预发布包与安装验证
 
-规划第 5 项（P2）的交付：三平台预发布包的新安装、首次索引、升级保留配置与索引、卸载，每项有可重复流程和记录。**macOS 已在本机走通并脚本化；Windows / Linux 目前只有 CI 构建的裸二进制，安装包和实机验证仍待完成。**
+规划第 5 项（P2）的交付：三平台预发布包的新安装、首次索引、升级保留配置与索引、卸载，每项有可重复流程和记录。**macOS 已在本机走通并脚本化；Windows/Linux 增加便携 ZIP 与 CI 自动验收，系统安装器和实机交互验证仍待完成。**自动验收范围和产物见 [DESKTOP-CI.md](DESKTOP-CI.md)。
 
 ## 现状
 
 | 平台 | 产物 | 构建方式 | 已验证范围 |
 |---|---|---|---|
 | macOS | `FastFind-<version>.zip`（内含 `FastFind.app`） | `scripts/bundle.sh` 本机构建，ad-hoc 签名，`ditto` 打包 | 本机 arm64（Apple M4）实跑，四步验证脚本全部通过 |
-| Windows | `fastfind.exe`、`fastfind-ui.exe`（CI artifact，不是安装包） | Desktop UI CI `windows-latest` | 仅编译与无头测试；未在 Windows 实机安装/升级/卸载 |
-| Linux | `fastfind`、`fastfind-ui`（CI artifact，不是安装包） | Desktop UI CI `ubuntu-24.04` | 仅编译与无头测试；未在 Linux 实机安装/升级/卸载 |
+| Windows | 两个二进制、便携 ZIP、SHA-256、验收报告 | Desktop UI CI `windows-latest` | 编译、无头测试、隔离目录内便携包/搜索/daemon/同版本替换；交互待远程 Windows |
+| Linux | 两个二进制、便携 ZIP、SHA-256、验收报告 | Desktop UI CI `ubuntu-24.04` | 同上，另用 Xvfb + 软件 Vulkan 验证原生窗口绘制与单实例交接；真实桌面与 Wayland 待测 |
 
 签名现状：macOS 只有 ad-hoc 签名（`codesign --sign -`），够本机运行，Gatekeeper 会报告“未识别开发者”；没有 Developer ID、公证和 notarization。Windows/Linux 没有签名和安装器。macOS 产物是 `arm64` 单架构，不含 Intel；`Info.plist` 最低系统版本 11.0。
 
@@ -95,13 +95,13 @@ rm -rf ~/.fastfind                                              # 索引、配�
 
 ## Windows / Linux（待实机）
 
-当前 CI 的 `desktop-windows` / `desktop-ubuntu` artifact 只有两个可执行文件，不是安装包，也没有签名。包内路径、首次索引、升级、卸载需要在各自实机上按下面的清单走一遍并记录：
+当前 CI 仍保留包含两个可执行文件的 `desktop-*` artifact，并增加 `acceptance-*` 中的便携 ZIP、校验和与自动验收报告，均未签名。CI 只验证私有目录中的同版本替换和删除；系统安装器、真实桌面的首次索引与登录启动仍需按下面清单记录：
 
 | 步骤 | 操作 | 通过条件 |
 |---|---|---|
 | 全新安装 | 解压 artifact 到固定目录（例如 `%LOCALAPPDATA%\FastFind\` 或 `~/.local/bin/`），确认两个二进制可执行 | 能启动 `fastfind-ui`，同目录 `fastfind` 被找到 |
 | 首次索引 | 首次启动面板选 `My files` 或 `The whole disk`，点 `Build the index` | 生成 `~/.fastfind` 下的索引并启动守护进程，搜索可用 |
 | 升级保留 | 用新 artifact 覆盖二进制（保留 `~/.fastfind`），启动 UI 和搜索 | `config`（主题、语言、排除目录）与索引保留，旧索引可搜索 |
-| 卸载 | `fastfind login off`（Windows 删除 `AppData/Roaming/fastfind/login.txt`，Linux 删除 `~/.config/autostart/fastfind.desktop`），退出 UI/守护进程，删除二进制与 `~/.fastfind` | 无残留进程、登录项或数据 |
+| 卸载 | `fastfind login off`（Windows 删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `fastFind` 值，Linux 删除 `~/.config/autostart/fastfind.desktop`），退出 UI/守护进程，删除二进制与 `~/.fastfind` | 无残留进程、登录项或数据 |
 
 Windows 托盘/热键/隐藏恢复、Linux X11/Wayland 与 Portal 快捷键的实机清单见 [ROADMAP.md](ROADMAP.md) 的两节 P1；这些与安装包验证应在同一批实机轮次完成。
