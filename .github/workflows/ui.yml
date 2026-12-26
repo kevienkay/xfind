@@ -81,7 +81,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ runner.os == 'Windows' && 'installer-windows-x64' || 'installer-linux-amd64' }}
-          path: target/installers/
+          path: ${{ runner.temp }}/installers/
           if-no-files-found: error
           compression-level: 0
       - name: Link installer and checksum in the run summary
@@ -94,7 +94,7 @@ jobs:
             echo "### [Download FastFind for $RUNNER_OS]($INSTALLER_URL)"
             echo 'Installation, search and uninstall passed. Unsigned test build.'
             echo '```'
-            cat target/installers/SHA256SUMS
+            cat "$RUNNER_TEMP/installers/SHA256SUMS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify document search
@@ -104,7 +104,7 @@ jobs:
         if: "!cancelled() && steps.binaries.outcome == 'success' && runner.os == 'Windows'"
         shell: pwsh
         timeout-minutes: 5
-        run: ./scripts/verify-windows-desktop.ps1 --bin-dir target/release --out target/desktop-acceptance
+        run: ./scripts/verify-windows-desktop.ps1 --bin-dir target/release --out "$env:RUNNER_TEMP/desktop-acceptance"
       - name: Verify Linux portable package and native X11 rendering
         if: "!cancelled() && steps.binaries.outcome == 'success' && runner.os == 'Linux'"
         timeout-minutes: 5
@@ -113,8 +113,8 @@ jobs:
         if: always() && runner.os != 'macOS'
         shell: bash
         run: |
-          if [ -f target/desktop-acceptance/report.md ]; then
-            cat target/desktop-acceptance/report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/desktop-acceptance/report.md" ]; then
+            cat "$RUNNER_TEMP/desktop-acceptance/report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload acceptance packages, reports and diagnostics
         if: always() && runner.os != 'macOS'
@@ -122,12 +122,12 @@ jobs:
         with:
           name: acceptance-${{ matrix.os }}
           path: |
-            target/desktop-acceptance/*.zip
-            target/desktop-acceptance/SHA256SUMS
-            target/desktop-acceptance/report.json
-            target/desktop-acceptance/report.md
-            target/desktop-acceptance/logs/
-            target/desktop-display/
+            ${{ runner.temp }}/desktop-acceptance/*.zip
+            ${{ runner.temp }}/desktop-acceptance/SHA256SUMS
+            ${{ runner.temp }}/desktop-acceptance/report.json
+            ${{ runner.temp }}/desktop-acceptance/report.md
+            ${{ runner.temp }}/desktop-acceptance/logs/
+            ${{ runner.temp }}/desktop-display/
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:

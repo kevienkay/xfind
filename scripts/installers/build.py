@@ -13,7 +13,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 TARGET = HERE.parents[1] / 'target'
 BIN = TARGET / 'release'
-OUT = TARGET / 'installers'
+# Cargo's cache can restore output directories from previous jobs.
+OUT = Path(os.environ.get('RUNNER_TEMP', TARGET)) / 'installers'
 PROGRAMS = ('fastfind', 'fastfind-ui')
 
 
