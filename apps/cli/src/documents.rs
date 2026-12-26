@@ -20,12 +20,13 @@ pub fn run(args: &[String]) -> i32 {
   save QUERY              save a search and start tracking changes
   rules                   list saved searches
   changes ID              show newly matching files
-  review ID GENERATION    mark a displayed generation reviewed
+  review ID TOKEN         acknowledge only the page returned by changes
   forget ID               delete a saved search
   clear-cache             clear cached document text
 
 search/save accept --folder DIR and --format pdf|docx.
-search/changes accept --limit N and --preview."
+search/changes accept --limit N and --preview.
+Pass the latest changes page's review_token to review. Repeat while more is true."
         );
         return 0;
     }
@@ -91,7 +92,7 @@ fn execute(args: &[String]) -> Result<()> {
             format,
         })?,
         ["rules"] => print_json(&library.rules()?)?,
-        ["review", id, generation] => library.mark_reviewed(id.parse()?, generation.parse()?)?,
+        ["review", id, token] => library.review(id.parse()?, token)?,
         ["forget", id] => library.delete_rule(id.parse()?)?,
         ["search", query] => {
             let criteria = Criteria {
@@ -100,7 +101,7 @@ fn execute(args: &[String]) -> Result<()> {
                 folder,
                 format,
             };
-            let page = filtered_search(&library, &criteria, None, false, limit)?;
+            let page = library.search(&criteria, None, false, limit)?;
             show_page(&library, page, &criteria.query, preview)?;
         }
         ["changes", id] => {
@@ -110,7 +111,7 @@ fn execute(args: &[String]) -> Result<()> {
                 .into_iter()
                 .find(|rule| rule.id == id)
                 .ok_or("Saved search not found")?;
-            let page = filtered_search(&library, &rule.criteria, Some(rule.reviewed), true, limit)?;
+            let page = changes(&library, &rule, limit)?;
             show_page(&library, page, &rule.criteria.query, preview)?;
         }
         _ => return Err("Invalid command. See fastfind documents --help".into()),
@@ -118,14 +119,13 @@ fn execute(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn filtered_search(
+fn changes(
     library: &Library,
-    criteria: &Criteria,
-    reviewed: Option<u64>,
-    only_new: bool,
+    rule: &documents::Rule,
     limit: usize,
 ) -> Result<documents::SearchPage> {
-    let filters = criteria
+    let filters = rule
+        .criteria
         .filters
         .iter()
         .map(|filter| {
@@ -133,13 +133,9 @@ fn filtered_search(
                 .ok_or_else(|| format!("Invalid saved filter {filter}"))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    library.search_filtered(
-        criteria,
-        reviewed,
-        only_new,
-        limit.clamp(1, 1_000),
-        |path| fastfind_app::content_search::matches_filters(path, &filters),
-    )
+    library.changes_filtered(rule, limit, |path| {
+        fastfind_app::content_search::matches_filters(path, &filters)
+    })
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {

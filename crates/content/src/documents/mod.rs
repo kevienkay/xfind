@@ -2,6 +2,7 @@
 //! the existing filename and plain-text indexes.
 
 mod parse;
+mod review;
 pub use parse::extract;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -211,6 +212,8 @@ pub struct SearchPage {
     pub hits: Vec<Hit>,
     pub generation: u64,
     pub more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_token: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,11 +265,22 @@ impl Library {
         let connection = Connection::open(self.directory.join("settings.sqlite"))?;
         connection.busy_timeout(Duration::from_secs(2))?;
         connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS folders (path TEXT PRIMARY KEY);
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS folders (path TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS rules (
                  id INTEGER PRIMARY KEY, criteria TEXT NOT NULL UNIQUE, reviewed INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS review_pages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 rule_id INTEGER NOT NULL UNIQUE REFERENCES rules(id) ON DELETE CASCADE,
+                 generation INTEGER NOT NULL, versions BLOB NOT NULL, more INTEGER NOT NULL,
+                 require_token INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS reviewed_versions (
+                 rule_id INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+                 version BLOB NOT NULL, PRIMARY KEY (rule_id, version)
+             ) WITHOUT ROWID;",
         )?;
         Ok(connection)
     }
@@ -352,17 +366,6 @@ impl Library {
         Ok(())
     }
 
-    pub fn mark_reviewed(&self, id: i64, generation: u64) -> Result<()> {
-        if generation > self.generation()? {
-            return Err("This review refers to an unavailable index version".into());
-        }
-        self.connection()?.execute(
-            "UPDATE rules SET reviewed = max(reviewed, ?2) WHERE id = ?1",
-            params![id, generation],
-        )?;
-        Ok(())
-    }
-
     pub fn delete_rule(&self, id: i64) -> Result<()> {
         self.connection()?
             .execute("DELETE FROM rules WHERE id = ?1", [id])?;
@@ -419,6 +422,17 @@ impl Library {
         limit: usize,
         accept: impl Fn(&Path) -> bool,
     ) -> Result<SearchPage> {
+        self.search_records(criteria, reviewed, only_new, limit, |row| accept(&row.path))
+    }
+
+    fn search_records(
+        &self,
+        criteria: &Criteria,
+        reviewed: Option<u64>,
+        only_new: bool,
+        limit: usize,
+        accept: impl Fn(&Record) -> bool,
+    ) -> Result<SearchPage> {
         let limit = limit.max(1);
         let Some(index) = self.open_index()? else {
             return Ok(SearchPage::default());
@@ -465,7 +479,8 @@ impl Library {
                 Occur::Must,
                 Box::new(RangeQuery::new(
                     Bound::Excluded(Term::from_field_u64(fields.generation, reviewed)),
-                    Bound::Unbounded,
+                    // Do not include a commit racing the opening of the reader.
+                    Bound::Included(Term::from_field_u64(fields.generation, generation)),
                 )),
             ));
         }
@@ -484,7 +499,7 @@ impl Library {
             for (_, address) in matches {
                 let row = read_record(&records, address)?;
                 let new = reviewed.is_some_and(|after| row.generation > after);
-                if !accept(&row.path) || !self.current(&row, &roots) {
+                if !accept(&row) || !self.current(&row, &roots) {
                     continue;
                 }
                 if page.hits.len() == limit {
@@ -628,6 +643,8 @@ impl Library {
         let _lock = self.write_lock()?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        transaction.execute("DELETE FROM review_pages", [])?;
+        transaction.execute("DELETE FROM reviewed_versions", [])?;
         transaction.execute("UPDATE rules SET reviewed = 0", [])?;
         transaction.execute("INSERT OR REPLACE INTO settings VALUES ('paused', 1)", [])?;
         match fs::remove_dir_all(self.directory.join(INDEX_DIR)) {

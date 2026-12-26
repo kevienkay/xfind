@@ -6,7 +6,8 @@
 # Four checks, each in a throwaway HOME and Applications folder:
 #
 #   1. package   the zip round-trips through ditto with the ad-hoc signature,
-#                Info.plist and both binaries intact
+#                Info.plist and both binaries intact. Run document acceptance
+#                against the extracted CLI, including its parser subprocess.
 #   2. fresh     copying the app in, indexing a fixture through the bundled CLI,
 #                starting the bundled UI, and searching through the daemon the
 #                UI started from inside the bundle
@@ -101,6 +102,9 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null || fail "Info.plist does not 
 codesign --verify --deep --strict "$APP" 2>/dev/null ||
     fail "signature does not verify after the zip round-trip"
 ok "zip extracts, plist matches $VERSION, ad-hoc signature verifies"
+env -u FASTFIND_DB -u FASTFIND_CONFIG HOME="$HOME_DIR" \
+    python3 "$ROOT/scripts/verify-documents.py" --cli "$APP/Contents/MacOS/fastfind" --quality
+ok "bundled CLI passes document search and saved query checks"
 
 # ----------------------------------------------------------- 2. fresh install --
 echo "== 2. fresh install, first index, UI launch =="

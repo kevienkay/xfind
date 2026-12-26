@@ -15,6 +15,20 @@ from zipfile import ZIP_DEFLATED, ZipFile
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
 
+def check_file(actual, expected):
+    # Rust canonicalize() can return an extended-length Windows path while
+    # pathlib retains the drive-letter spelling for the same file.
+    actual = Path(actual)
+    try:
+        if actual.samefile(expected):
+            return
+    except OSError as error:
+        raise AssertionError(f"cannot compare {actual!r} with {expected!r}: {error}") from error
+    raise AssertionError(
+        f"wrong file: {actual!r} ({actual.resolve()!r}) != {expected!r} ({expected.resolve()!r})"
+    )
+
+
 def write_docx(path, paragraphs):
     body = "".join(f"<w:p><w:r><w:t>{escape(text)}</w:t></w:r></w:p>" for text in paragraphs)
     xml = f'<w:document xmlns:w="{WORD_NS}"><w:body>{body}</w:body></w:document>'
@@ -103,7 +117,15 @@ def verify(cli, root, quality=False):
     assert run("search", "confidential")["hits"] == []
     result = run("search", "验收", "--format", "docx", "--preview")
     assert len(result["page"]["hits"]) == 1, result
-    assert Path(result["page"]["hits"][0]["path"]).resolve() == contract.resolve()
+    check_file(result["page"]["hits"][0]["path"], contract)
+    if sys.platform == "win32":
+        check_file("\\\\?\\" + str(contract.absolute()), contract)
+    try:
+        check_file(outside / "private.docx", contract)
+    except AssertionError as error:
+        assert "wrong file" in str(error), error
+    else:
+        raise AssertionError("different files must not compare equal")
     assert result["preview"]["position"] == 2 and "& income" in result["preview"]["excerpt"], result
     result = run("search", "settlement invoice", "--format", "pdf", "--preview")
     if sys.platform == "darwin":
@@ -197,7 +219,50 @@ def verify(cli, root, quality=False):
     assert run("changes", rule_id)["hits"] == []
     print("ok persisted rules, changed files, generations and deletion")
 
+    def reject_review(token):
+        try:
+            run("review", rule_id, str(token))
+        except RuntimeError as error:
+            assert "review_token" in str(error), error
+        else:
+            raise AssertionError(f"accepted stale or ambiguous review: {token}")
+
+    # Each call is a new CLI process. The page and the individual versions
+    # already acknowledged must both survive process exit.
+    for i in range(20):
+        write_docx(docs / f"batch-{i}.docx", ["income"])
+    run("refresh")
+    exact = run("changes", rule_id)
+    assert not exact["more"] and len(exact["hits"]) == 20, exact
+    write_docx(docs / "batch-20.docx", ["income"])
+    run("refresh")
+    small = run("changes", rule_id, "--limit", "1")
+    first = run("changes", rule_id, "--preview")["page"]
+    assert first["more"] and len(first["hits"]) == 20, first
+    reject_review(exact["review_token"])
+    reject_review(small["review_token"])
+    reject_review(first["generation"])
+    assert run("changes", rule_id)["review_token"] == first["review_token"]
+    run("review", rule_id, first["review_token"])
+    last = run("changes", rule_id)
+    assert not last["more"] and len(last["hits"]) == 1, last
+    assert {Path(hit["path"]).name for hit in first["hits"] + last["hits"]} == {
+        f"batch-{i}.docx" for i in range(21)
+    }
+    reject_review(first["review_token"])
+    reject_review(first["generation"])
+    # Do not let a late acknowledgement hide a replacement or a new file.
+    replaced = Path(last["hits"][0]["path"])
+    write_docx(replaced, ["replacement income"])
+    write_docx(new, ["later income"])
+    run("refresh")
+    run("review", rule_id, last["review_token"])
+    pending = run("changes", rule_id)
+    assert {Path(hit["path"]).name for hit in pending["hits"]} == {replaced.name, new.name}, pending
+    print("ok partial reviews, stale tokens, restarts, replacements and concurrent additions")
+
     run("clear-cache")
+    reject_review(pending["review_token"])
     assert run("rules")[0]["criteria"] == rule["criteria"]
     assert not (db / "documents-v1" / "index").exists()
     assert run("folders")
@@ -231,9 +296,26 @@ def verify(cli, root, quality=False):
         run("refresh")
         for query, path in expected.items():
             result = run("search", query, "--limit", "5", "--preview")
-            assert Path(result["page"]["hits"][0]["path"]).resolve() == path.resolve(), query
+            check_file(result["page"]["hits"][0]["path"], path)
             assert result["preview"]["position"] == 2, query
         print(f"ok {len(expected)}/{len(expected)} marked queries ranked first with correct location in 120 synthetic documents")
+
+        run("save", "backlog")
+        backlog = str(next(r["id"] for r in run("rules") if r["criteria"]["query"] == "backlog"))
+        for i in range(1001):
+            write_docx(fixtures / f"item-{i}.docx", ["backlog"])
+        run("refresh")
+        large = run("changes", backlog, "--limit", "2000")
+        assert large["more"] and len(large["hits"]) == 1000
+        run("review", backlog, large["review_token"])
+        tail = run("changes", backlog)
+        assert not tail["more"] and len(tail["hits"]) == 1
+        assert {Path(row["path"]).name for row in large["hits"] + tail["hits"]} == {
+            f"item-{i}.docx" for i in range(1001)
+        }
+        run("review", backlog, tail["review_token"])
+        assert not run("changes", backlog)["hits"]
+        print("ok all 1,001 matching documents reviewed exactly once across the page limit")
 
 
 def main():
