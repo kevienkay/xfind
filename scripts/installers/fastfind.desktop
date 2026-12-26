@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FastFind
+Comment=Search local files and documents
+Comment[zh_CN]=搜索本地文件和文档
+Exec=/usr/bin/fastfind-ui
+TryExec=/usr/bin/fastfind-ui
+Icon=system-search
+Terminal=false
+Categories=Utility;Filesystem;
+Keywords=files;search;documents;

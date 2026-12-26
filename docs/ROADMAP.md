@@ -1,4 +1,53 @@
-# 下一步规划
+# FastFind 项目状态与下一步计划
+
+## 2026-12-26 评估
+
+本地修复基于 [`515366e`](https://github.com/kevienkay/xfind/commit/515366ec092562f9d463493502b26a2686a56015)，版本 `0.1.0`。**下一里程碑建议为 macOS 文档搜索邀请测试版。** 本机已验证逐页确认和更新后的 macOS 包。GitHub Actions 已配置 Windows x64 安装 EXE 和 Ubuntu amd64 DEB，原生安装与 Windows 文档验收仍待 runner 验证。沿用[订阅方案](COMMERCIALIZATION.md)的 macOS 优先假设，收费、账号和授权服务仍处于规划阶段。
+
+| 范围 | 已有证据 | 尚未验证或存在的限制 |
+|---|---|---|
+| 搜索与桌面 | 文件名、增量索引、停机追赶、文本与代码全文、常驻服务、CLI 和 GPUI 窗口已接通。12 月 26 日 macOS 格式检查、346 项后端测试、62 项 UI 测试通过 | 停机追赶可能保留旧的大小和修改时间。Windows 硬链接的多个名称仍可能漏搜 |
+| 文档搜索 | 文本、DOCX 和 macOS 文本型 PDF 统一筛选、分页和预览。12 月 26 日 Release 离线与 daemon 验收通过，120 份合成文档的 12 条标注查询全部首位命中且位置正确 | Windows/Linux 仅支持 DOCX 文档解析。扫描件无 OCR。真实文档的查找成功率待测 |
+| 保存与跟踪 | UI 可保存、重开和删除查询。CLI 可逐页确认变化，已验证 20、21、1,001 条命中 | UI 尚无查看变化与确认入口 |
+| 性能 | [12 月 18 日测量](COMMERCIALIZATION.md#本地功能实现)中，331.8 万节点下两条正文查询输入到 CPU 绘制的 P95 为 41.19 和 34.56 ms，宽查询 `a` 为 40.11 ms | 该次独立文档库只有 340 份文档。UI 每 30 秒触发目录检查，需量化大目录遍历、后台解析和预览对交互的影响 |
+| 构建与交付 | 基线[后端 CI](https://github.com/kevienkay/xfind/actions/runs/50327234693) 通过。[Desktop UI](https://github.com/kevienkay/xfind/actions/runs/50327234906) 的 macOS、Ubuntu 通过。12 月 26 日本地 [macOS 包验收](RELEASE-PACKAGING.md) 通过 | 基线 Windows 文档验收失败，便携包检查跳过。本机包仅支持 arm64，采用 ad-hoc 签名 |
+
+## 下一轮执行顺序
+
+### P0 · 本地修复与待验收项
+
+1. **Windows 文档验收待原生复测。** [基线日志](https://github.com/kevienkay/xfind/actions/runs/50327234906/job/155245257485)显示 58 项 UI 测试和编译通过，中文 DOCX 唯一命中的路径比较失败。日志缺少具体路径，根因尚未确认。[验收脚本](../scripts/verify-documents.py)改用 `samefile` 检查文件身份，加入不同文件反例和 Windows 扩展路径用例。macOS 上 Windows 目标的 Rust 类型检查已通过。待 Windows runner 跑通文档、便携包与 daemon 生命周期检查。
+2. **分页确认已修复。** 旧版在 21 条命中时确认前 20 条会误清最后一条。现在 [CLI](../apps/cli/src/documents.rs) 返回每页的 `review_token`，[文档库](../crates/content/src/documents/review.rs) 记录已确认的文件版本，确认末页后才推进已读位置。本机 Release 与解压后的 CLI 均通过分页、重启、旧凭据、查看期间新增与同名替换测试。
+
+### P1 · 用同一份候选包完成试用前验证
+
+- **打包与升级。** 本机已重建 macOS 包，并将文档验收加入[安装验证](../scripts/verify-macos-bundle.sh)。下一步用包内 UI 添加目录、预览文档、保存查询并重启，验证与 CLI 一致。补正式签名、公证和不同版本间的升级回退。
+- **可用性与性能。** 在 P0 确认语义明确后，补齐 UI 的查看变化与确认操作。对照空闲和后台刷新，在千份、万份文档下测扫描周期、峰值内存、首次预览及输入到绘制 P95。沿用普通查询 ≤50 ms、宽查询 ≤100 ms 的目标。若超标，先定位遍历、解析、检索或绘制的耗时再优化。
+- **需求验证可与修复并行。** 按[已有方案](COMMERCIALIZATION.md)访谈 10 位目标用户，让用户用近期真实任务对比系统搜索，记录是否找到、耗时和每周复用。用至少 100 份获授权的中英文文档和预标注任务验证前五命中率，目标 ≥95%。少于 5 人每周重复使用该场景时，先调整场景。按漏搜原因决定 OCR 或更多格式的优先级。
+
+### P2 · 按平台和需求决定发布范围
+
+Windows 补真实桌面的中文输入、托盘、热键和登录启动，Linux 补 Wayland 门户与真实桌面交互，macOS 补 VoiceOver、日文输入法、多屏与高分屏。逐平台记录[实机验收](UI-PRODUCT-VALIDATION.md)和[安装、升级、卸载](RELEASE-PACKAGING.md)结果。需求与分发条件明确后再排账号、支付和订阅开发。
+
+### 本轮复核命令
+
+macOS 上需允许测试进程创建本地套接字和订阅文件系统事件。受限沙箱内这两类调用曾失败，放开限制后以下检查通过。
+
+```sh
+cargo +stable fmt --all --check
+cargo +stable test --workspace --exclude fastfind-ui --all-targets --no-fail-fast --locked --offline
+cargo test -p fastfind-ui --bin fastfind-ui --locked --offline
+cargo build --release --locked --offline -p fastfind
+python3 scripts/verify-documents.py --quality
+LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo +stable check --workspace --exclude fastfind-ui --target x86_64-pc-windows-msvc --locked --offline
+./scripts/verify-macos-bundle.sh
+```
+
+---
+
+## 历史记录
+
+以下按原文保留历轮实验、测试数量和当时的待办。当前优先级见本文开头。
 
 第 5 轮（已完成，提交 `3cff12e`）。和上一版一样，这不是功能清单，而是**按证据排序的取舍**：先给测量，再给结论，最后给可验证的验收标准。这一轮只有三件事，因为量到的只有三件。
 

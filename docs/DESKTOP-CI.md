@@ -1,9 +1,31 @@
 # Windows / Linux 桌面 CI 验收
 
-只使用 Mac 开发时，Windows/Linux 由 GitHub 的原生 runner 编译、运行单测和便携包验收。
-工作流为 [Desktop UI](../.github/workflows/ui.yml)，脚本变更同样触发；macOS 原有构建继续保留。
+工作流 [Desktop UI](../.github/workflows/ui.yml) 在推送到 `main`、涉及桌面构建或打包的 PR，以及手动运行时触发。Windows 和 Linux 使用各自的 GitHub 托管 runner，macOS 保留原有的编译与测试。
 
-## 自动检查
+## 下载安装包
+
+打开 [Desktop UI 运行列表](https://github.com/kevienkay/xfind/actions/workflows/ui.yml)，选中提交，在运行摘要中点击下载链接或找到 **Artifacts**。需要手动构建时选择 **Run workflow** 和对应分支。
+
+| Artifact | 解压后内容 | 安装位置 |
+|---|---|---|
+| `installer-windows-x64` | `FastFind-<版本>-windows-x64-setup.exe` 与 `SHA256SUMS` | 默认 `%LOCALAPPDATA%\Programs\FastFind`，当前用户开始菜单 |
+| `installer-linux-amd64` | `fastfind_<版本>_amd64.deb` 与 `SHA256SUMS` | Ubuntu 24.04 amd64 的 `/usr/bin` 和 `/usr/share/applications/fastfind.desktop` |
+
+包内均包括同目录的 CLI 和 UI。版本取自 Release CLI 的 `--version`。安装器不自动开启登录启动。两种包都没有发行签名，校验和用于检查文件完整性。
+
+- Windows 可用 PowerShell 的 `Get-FileHash .\FastFind-*-windows-x64-setup.exe -Algorithm SHA256` 与摘要或 `SHA256SUMS` 核对，运行安装程序，然后从开始菜单启动。卸载入口在系统的「已安装的应用」。
+- Ubuntu 在解压目录执行 `sha256sum -c SHA256SUMS`，通过后执行 `sudo apt install ./fastfind_*_amd64.deb`。通过应用菜单或 `fastfind-ui` 启动，用 `sudo apt remove fastfind` 卸载。其他 Linux 发行版暂未验收。
+- 卸载前如已开启登录启动，先从安装目录执行 `fastfind login off`，退出窗口和常驻服务。卸载保留用户配置与索引。
+
+## 安装器自动验收
+
+[打包脚本](../scripts/installers/build.py) 使用 Windows 的 Inno Setup 6 或 Ubuntu 的 `dpkg-deb`。Linux 通过 `dpkg-shlibdeps` 计算动态链接依赖，另列出桌面运行所用的外部工具和动态加载库。构建两份 Release 二进制后可在对应平台用 Python 3.9+ 执行 `scripts/installers/build.py`，默认仅在 `target/installers/` 生成文件。
+
+GitHub 托管 runner 添加 `--ci-test`，静默安装 EXE 或用 `dpkg` 安装 DEB。脚本比对安装前后的二进制哈希、检查菜单入口、执行版本及帮助命令、在临时数据库建索引并搜索，再调用原生卸载程序，要求两个程序和菜单入口消失、临时数据库快照保留。
+
+安装验收通过后立即上传对应安装包。文档搜索和便携包检查独立执行，若后续检查失败，运行仍会标记失败。安装器检查尚未覆盖跨版本升级、真实菜单点击和登录启动。
+
+## 便携包自动检查
 
 共享逻辑在 `scripts/verify-desktop.py`，只依赖 Python 3.9+ 标准库。
 Windows PowerShell 和 Linux Shell 入口调用同一套检查，避免两种实现产生不同验收标准。
@@ -37,7 +59,7 @@ GitHub Actions 运行页的 Artifacts：
 - `acceptance-windows-latest` / `acceptance-ubuntu-24.04`：便携 ZIP、`SHA256SUMS`、`report.json`、`report.md`、命令和进程日志。
 - Linux 另附 `vulkan.txt` 与窗口管理器日志。步骤失败时也上传已有诊断；未生成的产物不会被当作成功。
 
-步骤摘要展示通过的检查与未覆盖范围。包尚未签名，也没有安装器。
+步骤摘要展示通过的检查与未覆盖范围。便携版保留为独立下载项。
 macOS runner 的排队/取消独立于 Windows/Linux 检查，本机 macOS 验收见 [RELEASE-PACKAGING.md](RELEASE-PACKAGING.md)。
 
 ## 后续远程 Windows 复用

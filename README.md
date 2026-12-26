@@ -1,10 +1,11 @@
 # FastFind
 
 [![CI](https://github.com/kevienkay/xfind/actions/workflows/ci.yml/badge.svg)](https://github.com/kevienkay/xfind/actions/workflows/ci.yml)
+[![Desktop UI](https://github.com/kevienkay/xfind/actions/workflows/ui.yml/badge.svg)](https://github.com/kevienkay/xfind/actions/workflows/ui.yml)
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-**当前状态**：全链路可用，而且每一项都有实测或测试撑着 —— 文件名引擎、活索引与 `delta.bin`、停机追赶、全文引擎与 CJK bigram、内容索引自动跟随、统一搜索 API、常驻索引服务、GPUI 窗口（热键 / 菜单栏 / 右键菜单 / Ctrl+Tab 切换）、单实例与请求交接、登录启动、`doctor` 自检。
+FastFind 提供 CLI 和 GPUI 桌面窗口，支持文件名搜索、实时索引、停机追赶、文本与代码全文检索、[PDF 和 Word 正文](#pdf-和-word-正文)、保存查询、全局热键与登录启动。各平台的验证结果、已知问题与下一步计划见[项目路线图](docs/ROADMAP.md)。
 
 本机（2026-12-13）跑的是整卷：**3,113,090 节点 / 287.6 MB 快照 / 410 MB 常驻**，冷启动 **0.19 s**（含重放 5 万条变更日志），`chrome` **0.3–6.7 ms**，`a` **32–37 ms**（2,034,041 个匹配，只给计数 + 索引序前 20）。
 
@@ -21,14 +22,13 @@ Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 - [`docs/UI-EXPERIENCE.md`](docs/UI-EXPERIENCE.md) — 新界面、交互改进及三平台适配的进度与验收
 - [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复、UI 性能/内存验收与 2026-12-18 macOS 真实交互/输入法记录
 - [`docs/RELEASE-PACKAGING.md`](docs/RELEASE-PACKAGING.md) — 预发布包：macOS 安装、首次索引、升级保留配置与索引、卸载的验证脚本与记录；Windows/Linux 待办清单
-- [`docs/DESKTOP-CI.md`](docs/DESKTOP-CI.md) — Windows/Linux 便携包、daemon 生命周期与 Linux X11 原生绘制 CI；远程 Windows 复用方式
+- [`docs/DESKTOP-CI.md`](docs/DESKTOP-CI.md) — GitHub Actions 的 Windows/Linux 安装包、便携包、daemon 生命周期与 Linux X11 原生绘制检查
 - [`docs/COMMERCIALIZATION.md`](docs/COMMERCIALIZATION.md) — 个人订阅规划，含免费与付费功能划分、文档检索方案、离线授权和试销验收标准（尚未上线）
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
 - [`docs/PHASE8.md`](docs/PHASE8.md) — 全局热键：`NSApp.hide:` 为什么不可用、gpui-kit 的编译阻断、隐藏后唤醒链路的验证
 - [`docs/PHASE9.md`](docs/PHASE9.md) — 迁移到 gpui-kit：nightly 工具链、虚拟列表的四个布局坑、按键绑定先于事件监听
 - [`docs/PHASE10.md`](docs/PHASE10.md) — 单实例：`flock` 为什么比「socket 文件在不在」可靠、交接协议、错误被成功路径擦掉
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — 方向与取舍
 
 ```
 Windows  → NTFS MFT + USN Journal（Everything 级）
@@ -36,12 +36,23 @@ macOS    → inode 遍历（原生级快搜）
 Linux    → inode 遍历（原生级快搜）
 ```
 
+## 安装（Windows 和 Linux）
+
+在 [GitHub Actions → Desktop UI](https://github.com/kevienkay/xfind/actions/workflows/ui.yml) 打开对应提交的运行记录，下载 **Artifacts** 中的安装包并解压。每份安装包都附有 `SHA256SUMS`。请优先选择测试全部通过的运行。
+
+| 平台 | Artifact | 安装与启动 |
+|---|---|---|
+| Windows x64 | `installer-windows-x64` | 运行 `FastFind-<版本>-windows-x64-setup.exe`，从开始菜单打开 FastFind |
+| Ubuntu 24.04 amd64 | `installer-linux-amd64` | 在解压目录运行 `sudo apt install ./fastfind_<版本>_amd64.deb`，从应用菜单或用 `fastfind-ui` 启动 |
+
+两种包均为未签名测试版。安装、校验、卸载和便携版说明见[桌面 CI 文档](docs/DESKTOP-CI.md)。
+
 ## 安装（macOS）
 
 ```bash
 ./scripts/bundle.sh                 # → target/FastFind.app 和 target/FastFind-0.1.0.zip
 cp -R target/FastFind.app /Applications/
-open /Applications/FastFind.app     # 菜单栏出现放大镜，cmd+alt+k 唤出
+open /Applications/FastFind.app     # 菜单栏出现放大镜，默认 cmd+shift+space 唤出
 
 # 开机自启。一定要用 /Applications 里那一份，登录项记的就是这条路径
 /Applications/FastFind.app/Contents/MacOS/fastfind login on
@@ -68,7 +79,7 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 rm -rf /Applications/FastFind.app ~/.fastfind
 ```
 
-详见 [docs/RELEASE-PACKAGING.md](docs/RELEASE-PACKAGING.md)。Windows/Linux 的 CI 提供裸二进制、便携 ZIP、校验和与验收报告；系统安装器和签名仍待补齐。
+详见 [docs/RELEASE-PACKAGING.md](docs/RELEASE-PACKAGING.md)。
 
 第一次打开时窗口里没有索引，它会问你要索引多少：**我的文件**（主目录，不需要任何权限）或者**整块磁盘**。选完点"建立索引"，进度就地显示 —— 不需要终端，也不需要先读 README。整块磁盘需要"隐私与安全性 → 完全磁盘访问权限"，面板上有按钮直接打开那一页；不给的话受保护目录会被索引成空的，`doctor` 之后会报 `N path(s) unreadable … (M denied)`。
 
@@ -167,12 +178,18 @@ Windows（管理员 PowerShell）：
 
 在「搜索内容」中点「保存搜索」可保留关键词与筛选，在设置中重新打开。文档索引的命令行管理和变化跟踪仍可使用。
 
+**逐页确认变化。** `documents changes ID` 默认返回 20 条，`--limit` 上限为 1,000。看完后把这页的 `review_token` 传给 `documents review ID TOKEN`。如果 `more=true`，确认后再运行 `changes` 取下一页。新文件和同名文件的新版本仍会出现在待查看列表中。
+
+每条规则只保留最近一页的确认凭据。换页、清除缓存或删除规则后，旧凭据会失效。空结果无需确认。单页且无歧义的结果仍接受旧的数字 `generation`，分页时请使用 `review_token`。
+
 ```sh
 fastfind documents add ~/Documents/contracts
 fastfind documents refresh
 fastfind search '验收' --mode fulltext --filter ext:docx --snippets --json
+fastfind documents save '验收' --format docx
 fastfind documents rules
-fastfind documents changes 1
+fastfind documents changes 1     # 用 rules 返回的实际 ID
+fastfind documents review 1 p3   # 用刚看完的那页返回的 review_token 替换 p3
 ```
 
 验证普通文本、PDF、DOCX 的混合结果、分页、筛选和预览。
@@ -220,12 +237,13 @@ a b   a | b   !a   (a|b) c
 ## 验证
 
 ```bash
-cargo test --workspace --exclude fastfind-ui --all-targets   # 本机 345 项
-cargo check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui
-                                              # Windows FFI 类型检查（可在 macOS 上跑）
+cargo +stable test --workspace --exclude fastfind-ui --all-targets --locked
+cargo test -p fastfind-ui --bin fastfind-ui --locked
+# macOS 上仅检查 Windows 目标的 Rust 类型，跳过内置 SQLite 的 C 编译
+LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo +stable check --workspace --target x86_64-pc-windows-msvc --exclude fastfind-ui --locked
 ```
 
-UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 60 项测试（`cargo test -p fastfind-ui --bin fastfind-ui`）。单实例、交接与 IPC 的测试在 `crates/app`，属于上面那 345 项。独立的 Desktop UI 工作流为 UI 相关变更配置了三平台测试和构建：截至 `735e53c`，`ubuntu-24.04` 与 `windows-latest` 通过，`macos-latest` 因 runner 排队未完成（本机 macOS 通过）；实机适配状态见 `docs/UI-EXPERIENCE.md`。Windows 目标的 UI 交叉检查需要 `llvm-rc`（见 PHASE9 §6）。
+macOS 构建 UI 需要 Metal 工具链和仓库指定的 nightly，Windows 目标的 UI 交叉检查需要 `llvm-rc`，见 [PHASE9](docs/PHASE9.md)。测试数量和三平台 CI 结果见[项目路线图](docs/ROADMAP.md)，实机适配记录见 [UI-EXPERIENCE](docs/UI-EXPERIENCE.md)。
 
 ## 已知限制
 
@@ -236,7 +254,7 @@ UI 本身要 Metal 工具链 + nightly（见 PHASE9），`apps/ui` 里有 60 项
 - macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
 - 目录移动会触发一次全量重建（**2.09 s @3.07M 节点**）。这一次是语义上必须付的：一个目录换了父节点，它下面所有子树的连续区间都失效，没法局部修。变的是**谁来付** —— 写者付一次，然后立刻把基线发布出去并清空日志，所以不再每个启动的进程各付一遍。
 - 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。撞上上限的那一次不等 `--save-interval`：上限之后最多一分钟就写（`CAP_SAVE_GAP`），否则一次 `cargo build` 就能把 6 万条的上限顶到 8 万条。
-- 全文只覆盖 P0 文本格式（代码、Markdown、JSON/YAML、CSV/LOG、HTML/CSS）；PDF/Office 需要 P1 解析器。
+- PDF 和 DOCX 需要单独选择文档目录。macOS 可提取 PDF 文本层，三平台均支持 DOCX。暂不支持扫描件 OCR、旧版 DOC、XLSX 和 PPTX 正文检索。
 - **硬链接**：macOS/Linux 上每个名字都是一条独立记录，三个名字三个结果（`docs/HARDLINKS.md`）。Windows 上仍然是每个文件记录一条 —— `$MFT` 记录可以带多个 `$FILE_NAME`，但 `parse_full` 只返回一个；`index`/`doctor` 会报 `N file(s) with more than one name`，把这个缺口变成数字而不是沉默。带 `$ATTRIBUTE_LIST` 的记录同理（`N record(s) carry an $ATTRIBUTE_LIST`）。
 - **Windows 的 `exclude` 只对目录遍历那条路生效**：`$MFT` 是直接读整张表的，记录里只有名字和父 FRN、没有路径，要认前缀就得把路径重建出来——那正是读表想省掉的事。所以 Windows 上排除靠的是遍历回退路径（`scan_path` 的非 MFT 分支），这一点写在 `crates/platform/src/windows/mod.rs` 里而不是藏着。
 - 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。

@@ -2,10 +2,9 @@ name: Desktop UI
 
 on:
   pull_request:
-    paths: &ui-paths
+    paths:
       - 'apps/ui/**'
-      - 'crates/app/**'
-      - 'crates/content/**'
+      - 'crates/**'
       - 'apps/cli/**'
       - 'scripts/verify-documents.py'
       - 'Cargo.lock'
@@ -16,9 +15,9 @@ on:
       - 'scripts/verify-linux-desktop.sh'
       - 'scripts/verify-windows-desktop.ps1'
       - 'scripts/ci-linux-desktop.sh'
+      - 'scripts/installers/**'
   push:
     branches: [main]
-    paths: *ui-paths
   workflow_dispatch:
 
 concurrency:
@@ -48,6 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          sudo apt-get install -y dpkg-dev desktop-file-utils xdg-utils libvulkan1
           sudo apt-get install -y clang pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev libvulkan-dev libssl-dev xvfb xauth openbox dbus-x11 mesa-vulkan-drivers vulkan-tools fonts-noto-cjk
       - name: Select Xcode
         if: runner.os == 'macOS'
@@ -61,16 +61,52 @@ jobs:
       - name: Test desktop interactions
         run: cargo test --locked -p fastfind-ui --bin fastfind-ui
       - name: Build UI and companion CLI
+        id: binaries
         run: cargo build --locked --release -p fastfind-ui -p fastfind
+      - name: Ensure Inno Setup is available
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $compiler) -and !(Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+          }
+      - name: Build, install and uninstall native package
+        if: runner.os == 'Windows' || runner.os == 'Linux'
+        timeout-minutes: 6
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/installers/build.py --ci-test
+      - name: Upload verified Windows installer or Linux DEB
+        if: runner.os == 'Windows' || runner.os == 'Linux'
+        id: installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ runner.os == 'Windows' && 'installer-windows-x64' || 'installer-linux-amd64' }}
+          path: target/installers/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Link installer and checksum in the run summary
+        if: steps.installer.outcome == 'success'
+        shell: bash
+        env:
+          INSTALLER_URL: ${{ steps.installer.outputs.artifact-url }}
+        run: |
+          {
+            echo "### [Download FastFind for $RUNNER_OS]($INSTALLER_URL)"
+            echo 'Installation, search and uninstall passed. Unsigned test build.'
+            echo '```'
+            cat target/installers/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify document search
+        if: "!cancelled() && steps.binaries.outcome == 'success'"
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/verify-documents.py
       - name: Verify Windows portable package and daemon lifecycle
-        if: runner.os == 'Windows'
+        if: "!cancelled() && steps.binaries.outcome == 'success' && runner.os == 'Windows'"
         shell: pwsh
         timeout-minutes: 5
         run: ./scripts/verify-windows-desktop.ps1 --bin-dir target/release --out target/desktop-acceptance
       - name: Verify Linux portable package and native X11 rendering
-        if: runner.os == 'Linux'
+        if: "!cancelled() && steps.binaries.outcome == 'success' && runner.os == 'Linux'"
         timeout-minutes: 5
         run: dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24' bash scripts/ci-linux-desktop.sh
       - name: Publish desktop acceptance summary

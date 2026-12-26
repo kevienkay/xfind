@@ -1,16 +1,16 @@
 # 预发布包与安装验证
 
-规划第 5 项（P2）的交付：三平台预发布包的新安装、首次索引、升级保留配置与索引、卸载，每项有可重复流程和记录。**macOS 已在本机走通并脚本化；Windows/Linux 增加便携 ZIP 与 CI 自动验收，系统安装器和实机交互验证仍待完成。**自动验收范围和产物见 [DESKTOP-CI.md](DESKTOP-CI.md)。
+规划第 5 项（P2）的交付：三平台预发布包的新安装、首次索引、升级保留配置与索引、卸载，每项有可重复流程和记录。macOS 在本机打包验收。Windows/Linux 的 Desktop UI 工作流分别构建 EXE 和 DEB 安装包，并保留便携 ZIP。自动验收范围和产物见 [DESKTOP-CI.md](DESKTOP-CI.md)。
 
 ## 现状
 
-| 平台 | 产物 | 构建方式 | 已验证范围 |
+| 平台 | 产物 | 构建方式 | 验收范围 |
 |---|---|---|---|
 | macOS | `FastFind-<version>.zip`（内含 `FastFind.app`） | `scripts/bundle.sh` 本机构建，ad-hoc 签名，`ditto` 打包 | 本机 arm64（Apple M4）实跑，四步验证脚本全部通过 |
-| Windows | 两个二进制、便携 ZIP、SHA-256、验收报告 | Desktop UI CI `windows-latest` | 编译、无头测试、隔离目录内便携包/搜索/daemon/同版本替换；交互待远程 Windows |
-| Linux | 两个二进制、便携 ZIP、SHA-256、验收报告 | Desktop UI CI `ubuntu-24.04` | 同上，另用 Xvfb + 软件 Vulkan 验证原生窗口绘制与单实例交接；真实桌面与 Wayland 待测 |
+| Windows | x64 安装 EXE、便携 ZIP、二进制、SHA-256、验收报告 | Desktop UI CI `windows-latest` | Inno Setup 安装、开始菜单入口、搜索、卸载及便携包测试，交互待实机 |
+| Linux | amd64 DEB、便携 ZIP、二进制、SHA-256、验收报告 | Desktop UI CI `ubuntu-24.04` | dpkg 安装、桌面入口、搜索、卸载，另在虚拟 X11 桌面验收便携版，Wayland 待实机 |
 
-签名现状：macOS 只有 ad-hoc 签名（`codesign --sign -`），够本机运行，Gatekeeper 会报告“未识别开发者”；没有 Developer ID、公证和 notarization。Windows/Linux 没有签名和安装器。macOS 产物是 `arm64` 单架构，不含 Intel；`Info.plist` 最低系统版本 11.0。
+签名现状：macOS 只有 ad-hoc 签名（`codesign --sign -`），够本机运行，Gatekeeper 会报告“未识别开发者”；没有 Developer ID、公证和 notarization。Windows/Linux 安装包和便携版均未签名。macOS 产物是 `arm64` 单架构，不含 Intel；`Info.plist` 最低系统版本 11.0。
 
 ## macOS 包
 
@@ -27,12 +27,19 @@
 
 `scripts/verify-macos-bundle.sh [zip]` 用 `mktemp -d` 建一个临时 HOME 和临时 Applications 目录，**不写真实 HOME、`~/.fastfind`、`/Applications` 或 launchd**，退出时清理自己启动的 UI 和守护进程。四步：
 
-1. **package**：`ditto -x -k` 解压 zip，检查两个二进制、`plutil -lint`、`CFBundleShortVersionString` 等于 `Cargo.toml` 版本、`CFBundleExecutable = fastfind-ui`、`LSUIElement = true`、`codesign --verify --deep --strict` 通过（证明签名经过 zip 往返仍有效）。
+1. **package**：`ditto -x -k` 解压 zip，检查两个二进制、`plutil -lint`、`CFBundleShortVersionString` 等于 `Cargo.toml` 版本、`CFBundleExecutable = fastfind-ui`、`LSUIElement = true`、`codesign --verify --deep --strict` 通过。使用 Python 3 对解压后的 CLI 运行 `verify-documents.py --quality`，确保包里包含可用的文档解析与变化跟踪功能。
 2. **fresh install / first index / UI launch**：把 app 复制到临时 Applications；用 bundle 内 CLI 对临时 HOME 里的三个夹具文件建索引并搜索到 `report-alpha.txt`；启动 bundle 内 UI（带 `--db` 和空闲的 `--hotkey ctrl+alt+shift+f12`，避免与已安装实例的 `cmd+shift+space` 冲突），等待 UI 从 `Contents/MacOS` 拉起守护进程并让 `fastfind search report --json` 经由守护进程返回结果，然后结束 UI 和守护进程。
 3. **upgrade**：通过 bundle 内 CLI 写入 `theme = dark`、`language = en`、`exclude …/Documents/ignored`；记录 `config` 与 `snapshot.bin` 的 SHA-256；删除已安装 app，重新从 zip 解压复制（模拟替换 app），再次比对两个哈希不变、配置仍在，重新启动 UI 后同一索引仍能搜索。
 4. **uninstall**：确认临时 HOME 没有登录项（`login status` 报告未安装、plist 不存在）；删除 app 与 `~/.fastfind` 后确认两者都不存在。
 
 脚本需要解锁的图形会话（要真正启动 UI）。它**不**执行 `login on`：登录项的 launchd label `dev.fastfind.agent` 与已安装实例共享，在临时 HOME 里 bootstrap 会先 `bootout` 真实用户可能正在运行的登录项。登录项文件本身的写入/删除由 `login` 模块测试和 `fastfind login on|off` 覆盖；卸载步骤检查的是“不留下登录项”。
+
+### 2026-12-26 本地候选包
+
+基于 `515366e` 和本地分页确认修复构建的 arm64 包 `FastFind-0.1.0.zip` 共 12,590,678 字节，SHA-256 为 `bdba47bdae2d245e6b514b48a40b04e9f1ff83f900006d6fddef9a1b41dcc42a`。采用 ad-hoc 签名，未公证。
+
+- 四步验证全部通过。解压后的 CLI 通过离线与 daemon 混合搜索、文档预览、保存查询及清理检查。120 份合成文档的 12 条查询均首位命中且位置正确，1,001 个匹配文件分两页逐一确认，无遗漏或重复。
+- 另在临时数据库中用 12 月 18 日旧包 CLI 建立文件名与文本索引，切到新包添加 DOCX 目录和保存查询，回退旧 CLI 再切回新 CLI。各步均能搜索原文件名和文本、读取主题设置，快照字节不变。回到新 CLI 后，规则和 DOCX 命中仍在。两个构建均为 `0.1.0`，跨版本升级仍待验证。
 
 ### 本机实跑记录（2026-12-18）
 
@@ -95,13 +102,13 @@ rm -rf ~/.fastfind                                              # 索引、配�
 
 ## Windows / Linux（待实机）
 
-当前 CI 仍保留包含两个可执行文件的 `desktop-*` artifact，并增加 `acceptance-*` 中的便携 ZIP、校验和与自动验收报告，均未签名。CI 只验证私有目录中的同版本替换和删除；系统安装器、真实桌面的首次索引与登录启动仍需按下面清单记录：
+在 GitHub Actions 的 Desktop UI 运行页，安装包对应 `installer-windows-x64` 和 `installer-linux-amd64`。便携包与报告使用 `acceptance-*`，裸二进制使用 `desktop-*`。各平台的实际验收结果以对应提交的运行记录为准。以下清单用于补充实机验证。
 
 | 步骤 | 操作 | 通过条件 |
 |---|---|---|
-| 全新安装 | 解压 artifact 到固定目录（例如 `%LOCALAPPDATA%\FastFind\` 或 `~/.local/bin/`），确认两个二进制可执行 | 能启动 `fastfind-ui`，同目录 `fastfind` 被找到 |
+| 全新安装 | 运行 Windows 安装程序或使用 `sudo apt install ./fastfind_*_amd64.deb`，从菜单启动 | 能启动 `fastfind-ui`，同目录 `fastfind` 被找到 |
 | 首次索引 | 首次启动面板选 `My files` 或 `The whole disk`，点 `Build the index` | 生成 `~/.fastfind` 下的索引并启动守护进程，搜索可用 |
-| 升级保留 | 用新 artifact 覆盖二进制（保留 `~/.fastfind`），启动 UI 和搜索 | `config`（主题、语言、排除目录）与索引保留，旧索引可搜索 |
-| 卸载 | `fastfind login off`（Windows 删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `fastFind` 值，Linux 删除 `~/.config/autostart/fastfind.desktop`），退出 UI/守护进程，删除二进制与 `~/.fastfind` | 无残留进程、登录项或数据 |
+| 升级保留 | 运行新版安装程序或安装新版 DEB，启动 UI 和搜索 | `config`（主题、语言、排除目录）与索引保留，旧索引可搜索 |
+| 卸载 | `fastfind login off`（Windows 删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `fastFind` 值，Linux 删除 `~/.config/autostart/fastfind.desktop`），退出 UI/守护进程，在系统设置卸载或执行 `sudo apt remove fastfind` | 无残留进程、登录项、程序或菜单入口，用户索引和配置保留 |
 
 Windows 托盘/热键/隐藏恢复、Linux X11/Wayland 与 Portal 快捷键的实机清单见 [ROADMAP.md](ROADMAP.md) 的两节 P1；这些与安装包验证应在同一批实机轮次完成。
