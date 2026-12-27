@@ -84,6 +84,9 @@ pub fn start(view: &Entity<FastFind>, handle: gpui_kit::AnyWindowHandle, cx: &mu
     else {
         return;
     };
+    let manual_paint = std::env::var_os("FASTFIND_UI_BENCH_MANUAL_PAINT").is_some();
+    let reply_only = std::env::var_os("FASTFIND_UI_BENCH_REPLY_ONLY").is_some();
+    let documents = std::env::var("FASTFIND_UI_BENCH_DOCUMENTS").ok();
     let view = view.clone();
     cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| {
@@ -91,10 +94,20 @@ pub fn start(view: &Entity<FastFind>, handle: gpui_kit::AnyWindowHandle, cx: &mu
         });
         for round in 0..rounds {
             for (case, spec) in CASES.iter().enumerate() {
+                if documents.is_some() && spec.mode != SearchMode::FullText {
+                    continue;
+                }
                 let deadline = Instant::now() + Duration::from_secs(90);
                 loop {
-                    let ready = view.update(cx, |view, _| {
-                        view.conn.is_some() && !view.searching && view.pending.is_none()
+                    let ready = view.update(cx, |view, cx| {
+                        // Initial discovery may reissue a full-text query. Start
+                        // idle and soak measurements after that first scan.
+                        let waiting = documents.as_deref() != Some("refresh")
+                            && view
+                                .documents
+                                .as_ref()
+                                .is_some_and(|panel| panel.read(cx).refreshing());
+                        !waiting && view.conn.is_some() && !view.searching && view.pending.is_none()
                     });
                     if ready {
                         break;
@@ -152,8 +165,46 @@ pub fn start(view: &Entity<FastFind>, handle: gpui_kit::AnyWindowHandle, cx: &mu
                         .unwrap()
                 };
                 loop {
-                    if view.update(cx, |view, _| view.metrics.latest(revision).is_some()) {
+                    if manual_paint {
+                        // Drive the same layout and CPU paint path when the OS
+                        // withholds display callbacks. Never present this frame.
+                        cx.background_executor()
+                            .timer(Duration::from_secs_f64(1.0 / 60.0))
+                            .await;
+                        handle
+                            .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                            .unwrap();
+                    }
+                    if view.update(cx, |view, cx| {
+                        let ready = if manual_paint {
+                            view.results_revision == Some(revision)
+                                && !view.metrics.awaiting_paint()
+                        } else if reply_only {
+                            view.results_revision == Some(revision)
+                        } else {
+                            view.metrics.latest(revision).is_some()
+                        };
+                        if !ready {
+                            return false;
+                        }
+                        if documents.is_some() {
+                            if view.excerpt_busy {
+                                return false;
+                            }
+                            let refreshing = view
+                                .documents
+                                .as_ref()
+                                .is_some_and(|panel| panel.read(cx).refreshing());
+                            eprintln!("UI refresh {revision} {refreshing}");
+                        }
+                        true
+                    }) {
                         break;
+                    }
+                    if view.update(cx, |view, _| view.query_revision != revision) {
+                        eprintln!("UI probe: input superseded round={round} case={case}");
+                        cx.update(|cx| cx.quit());
+                        return;
                     }
                     if Instant::now() >= deadline {
                         eprintln!("UI probe: frame timeout round={round} case={case}");
@@ -166,7 +217,7 @@ pub fn start(view: &Entity<FastFind>, handle: gpui_kit::AnyWindowHandle, cx: &mu
                 }
             }
         }
-        eprintln!("UI probe complete: {rounds} rounds × {} cases", CASES.len());
+        eprintln!("UI probe complete: {rounds} rounds");
         // Leave the window and its bounded history live for an external memory sample.
     })
     .detach();

@@ -1097,9 +1097,9 @@ impl FastFind {
                             .extension()
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
                         {
-                            documents::text("Page", "页码")
+                            t(Key::DocPage)
                         } else {
-                            documents::text("Paragraph", "段落")
+                            t(Key::DocParagraph)
                         };
                         format!("{unit} {} · {}", preview.position, preview.excerpt)
                     })
@@ -1113,6 +1113,9 @@ impl FastFind {
                 view.excerpt_busy = false;
                 if view.results_current() && target == (view.query_revision, view.selected) {
                     view.excerpt_target = Some(target);
+                    if excerpt.is_some() {
+                        view.metrics.preview_ready(target.0);
+                    }
                     view.excerpt = excerpt;
                 } else if view.excerpt_target == Some(target) {
                     view.excerpt_target = None;
@@ -1312,6 +1315,9 @@ impl Render for FastFind {
                     // Last child: after the result list has been painted on the CPU.
                     // No hitbox, drawing command or GPU allocation is added.
                     let painted = std::time::Instant::now();
+                    if trace.log_manual_paint(painted) {
+                        return;
+                    }
                     window.on_next_frame(move |_, cx| {
                         let _ = this.update(cx, |this, cx| {
                             if this.results_current() && this.query_revision == trace.revision {
@@ -1337,6 +1343,9 @@ impl Render for FastFind {
             .on_action(
                 cx.listener(|this, action: &documents::ApplySavedSearch, window, cx| {
                     this.settings = None;
+                    if let Some(panel) = &this.documents {
+                        panel.update(cx, |panel, cx| panel.close_changes(cx));
+                    }
                     this.mode = SearchMode::FullText;
                     let mut wire = action.filters.clone();
                     if let Some(format) = &action.format {
@@ -1757,7 +1766,7 @@ impl FastFind {
                         row.child(
                             control(
                                 "save-content-search",
-                                documents::text("Save search", "保存搜索"),
+                                t(Key::SaveSearch),
                                 self.input.read(cx).value().trim().is_empty(),
                                 palette,
                             )
@@ -1840,7 +1849,7 @@ impl FastFind {
                                         .or(result.snippet.as_deref())
                                         .unwrap_or_else(|| {
                                             if self.excerpt_busy {
-                                                documents::text("Loading preview…", "正在加载预览…")
+                                                t(Key::PreviewLoading)
                                             } else {
                                                 t(Key::ContentMatchUnavailable)
                                             }

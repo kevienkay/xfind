@@ -1,33 +1,22 @@
 # FastFind 项目状态与下一步计划
 
-## 2026-12-26 评估
+## 2026-12-27 评估
 
-本地修复基于 [`515366e`](https://github.com/kevienkay/xfind/commit/515366ec092562f9d463493502b26a2686a56015)，版本 `0.1.0`。**下一里程碑建议为 macOS 文档搜索邀请测试版。** 本机已验证逐页确认和更新后的 macOS 包。GitHub Actions 已配置 Windows x64 安装 EXE 和 Ubuntu amd64 DEB，原生安装与 Windows 文档验收仍待 runner 验证。沿用[订阅方案](COMMERCIALIZATION.md)的 macOS 优先假设，收费、账号和授权服务仍处于规划阶段。
+`main` 的 `298d892` 已通过三平台后端和桌面 CI。Windows 文档搜索、便携包和守护进程验收通过。Ubuntu 的便携包和 X11 窗口验收也已通过。Windows EXE 和 Ubuntu DEB 均通过安装、搜索、卸载检查并已上传。[后端 CI](https://github.com/kevienkay/xfind/actions/runs/51953107237) · [Desktop UI](https://github.com/kevienkay/xfind/actions/runs/51953107111)
 
-| 范围 | 已有证据 | 尚未验证或存在的限制 |
-|---|---|---|
-| 搜索与桌面 | 文件名、增量索引、停机追赶、文本与代码全文、常驻服务、CLI 和 GPUI 窗口已接通。12 月 26 日 macOS 格式检查、346 项后端测试、62 项 UI 测试通过 | 停机追赶可能保留旧的大小和修改时间。Windows 硬链接的多个名称仍可能漏搜 |
-| 文档搜索 | 文本、DOCX 和 macOS 文本型 PDF 统一筛选、分页和预览。12 月 26 日 Release 离线与 daemon 验收通过，120 份合成文档的 12 条标注查询全部首位命中且位置正确 | Windows/Linux 仅支持 DOCX 文档解析。扫描件无 OCR。真实文档的查找成功率待测 |
-| 保存与跟踪 | UI 可保存、重开和删除查询。CLI 可逐页确认变化，已验证 20、21、1,001 条命中 | UI 尚无查看变化与确认入口 |
-| 性能 | [12 月 18 日测量](COMMERCIALIZATION.md#本地功能实现)中，331.8 万节点下两条正文查询输入到 CPU 绘制的 P95 为 41.19 和 34.56 ms，宽查询 `a` 为 40.11 ms | 该次独立文档库只有 340 份文档。UI 每 30 秒触发目录检查，需量化大目录遍历、后台解析和预览对交互的影响 |
-| 构建与交付 | 基线[后端 CI](https://github.com/kevienkay/xfind/actions/runs/50327234693) 通过。[Desktop UI](https://github.com/kevienkay/xfind/actions/runs/50327234906) 的 macOS、Ubuntu 通过。12 月 26 日本地 [macOS 包验收](RELEASE-PACKAGING.md) 通过 | 基线 Windows 文档验收失败，便携包检查跳过。本机包仅支持 arm64，采用 ad-hoc 签名 |
+下一里程碑建议为 **macOS 文档搜索邀请测试版**。本地工作区的桌面端已支持保存、重开和删除查询，并可直接查看新增或更新的文档、预览和逐页确认。CLI 的分页、重启、旧凭据和同名替换已完成回归。PDF 正文提取当前限 macOS，Windows 和 Linux 可搜索 DOCX 正文。[文档验收脚本](../scripts/verify-documents.py)
 
 ## 下一轮执行顺序
 
-### P0 · 本地修复与待验收项
+| 优先级 | 交付内容 | 验收标准 |
+|---|---|---|
+| P1 · 桌面变化跟踪（本地回归通过） | [设置中的「查看变化」](../apps/ui/src/documents/changes.rs)已接通。实机补验原件打开与多语言布局 | CLI 和 UI 共用筛选与确认逻辑。21 条命中时确认前 20 条后，第 21 条仍待查看。切换规则、重启、查看期间新增或同名替换均不会误确认。过期凭据可重新加载 |
+| P1 · 候选包与实机 | 用同一提交构建的包走首次索引、添加目录、预览、保存查询、重启与确认。用不同版本的包补测升级和回退 | 配置、索引和规则保留。macOS 完成签名、公证准备，Windows 验证中文输入、托盘、热键和登录启动，Ubuntu 补真实桌面和 Wayland 全局热键。分别记录各平台通过项 |
+| P2 · 性能与试用 | 千份、万份 DOCX 的回复、首条预览和定时 CPU 绘制已测。解锁后补测系统帧调度。并行邀请 10 位目标用户用真实任务对比系统搜索 | 记录峰值内存、首次预览和输入到绘制 P95。沿用普通查询 ≤50 ms、宽查询 ≤100 ms 的目标。至少用 100 份获授权文档和预标注任务测量前五命中率，目标 ≥95%，同时记录每周复用 |
 
-1. **Windows 文档验收待原生复测。** [基线日志](https://github.com/kevienkay/xfind/actions/runs/50327234906/job/155245257485)显示 58 项 UI 测试和编译通过，中文 DOCX 唯一命中的路径比较失败。日志缺少具体路径，根因尚未确认。[验收脚本](../scripts/verify-documents.py)改用 `samefile` 检查文件身份，加入不同文件反例和 Windows 扩展路径用例。macOS 上 Windows 目标的 Rust 类型检查已通过。待 Windows runner 跑通文档、便携包与 daemon 生命周期检查。
-2. **分页确认已修复。** 旧版在 21 条命中时确认前 20 条会误清最后一条。现在 [CLI](../apps/cli/src/documents.rs) 返回每页的 `review_token`，[文档库](../crates/content/src/documents/review.rs) 记录已确认的文件版本，确认末页后才推进已读位置。本机 Release 与解压后的 CLI 均通过分页、重启、旧凭据、查看期间新增与同名替换测试。
+[本地验收记录](DOCUMENT-SEARCH-VALIDATION.md)包括 346 项后端测试、65 项 UI 测试和 macOS 测试包复核。万份短 DOCX 首次建库从 161.70 秒降至 36.37 秒。126 份中英文技术文档转为 DOCX 后，40 条预标注任务中 39 条进入前五。真实业务文档和系统调度下的绘制延迟待复测。[桌面入口](../apps/ui/src/documents.rs) · [确认逻辑](../crates/content/src/documents/review.rs)
 
-### P1 · 用同一份候选包完成试用前验证
-
-- **打包与升级。** 本机已重建 macOS 包，并将文档验收加入[安装验证](../scripts/verify-macos-bundle.sh)。下一步用包内 UI 添加目录、预览文档、保存查询并重启，验证与 CLI 一致。补正式签名、公证和不同版本间的升级回退。
-- **可用性与性能。** 在 P0 确认语义明确后，补齐 UI 的查看变化与确认操作。对照空闲和后台刷新，在千份、万份文档下测扫描周期、峰值内存、首次预览及输入到绘制 P95。沿用普通查询 ≤50 ms、宽查询 ≤100 ms 的目标。若超标，先定位遍历、解析、检索或绘制的耗时再优化。
-- **需求验证可与修复并行。** 按[已有方案](COMMERCIALIZATION.md)访谈 10 位目标用户，让用户用近期真实任务对比系统搜索，记录是否找到、耗时和每周复用。用至少 100 份获授权的中英文文档和预标注任务验证前五命中率，目标 ≥95%。少于 5 人每周重复使用该场景时，先调整场景。按漏搜原因决定 OCR 或更多格式的优先级。
-
-### P2 · 按平台和需求决定发布范围
-
-Windows 补真实桌面的中文输入、托盘、热键和登录启动，Linux 补 Wayland 门户与真实桌面交互，macOS 补 VoiceOver、日文输入法、多屏与高分屏。逐平台记录[实机验收](UI-PRODUCT-VALIDATION.md)和[安装、升级、卸载](RELEASE-PACKAGING.md)结果。需求与分发条件明确后再排账号、支付和订阅开发。
+试用后根据漏搜原因安排 OCR 或更多格式。账号、支付与订阅在确认重复需求和分发条件后排期。[商业化方案](COMMERCIALIZATION.md) · [发布与实机验收](RELEASE-PACKAGING.md)
 
 ### 本轮复核命令
 

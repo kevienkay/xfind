@@ -4,18 +4,15 @@ use std::sync::Arc;
 
 use crate::{
     appearance::{self, Palette},
-    cli_binary, control, i18n,
+    cli_binary, control,
+    i18n::{t, Key},
 };
 use fastfind_content::documents::{Coverage, Criteria, Library, Rule, REFRESH_INTERVAL};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, Context, Window};
 
-pub fn text<'a>(english: &'a str, chinese: &'a str) -> &'a str {
-    match i18n::current() {
-        i18n::Language::Zh | i18n::Language::ZhTw => chinese,
-        _ => english,
-    }
-}
+mod changes;
+
 fn library(db: &std::path::Path) -> Library {
     fastfind_app::content_search::library(db)
 }
@@ -45,12 +42,19 @@ struct Settings {
 pub struct Documents {
     db: PathBuf,
     settings: Settings,
+    changes: Option<changes::Changes>,
+    revision: u64,
     busy: bool,
+    pending_saves: Vec<Criteria>,
     error: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Documents {
+    pub fn refreshing(&self) -> bool {
+        self.cancel.is_some()
+    }
+
     pub fn configured(db: &std::path::Path) -> bool {
         library(db).exists()
     }
@@ -66,17 +70,48 @@ impl Documents {
         let mut view = Self {
             db,
             settings: Settings::default(),
+            changes: None,
+            revision: 0,
             busy: false,
+            pending_saves: Vec::new(),
             error: None,
             cancel: None,
         };
-        view.refresh(false, cx);
+        if Self::configured(&view.db) {
+            view.refresh(false, cx);
+        }
         view
     }
 
     pub fn save(&mut self, criteria: Criteria, cx: &mut Context<Self>) {
+        // The search bar remains usable during a directory scan.
+        if self.busy {
+            if !self.pending_saves.contains(&criteria) {
+                self.pending_saves.push(criteria);
+            }
+            return;
+        }
         self.work(None, move |library| library.save_rule(criteria), cx);
     }
+
+    fn flush_saves(&mut self, cx: &mut Context<Self>) {
+        if !self.pending_saves.is_empty() {
+            let pending = std::mem::take(&mut self.pending_saves);
+            self.work(
+                None,
+                move |library| {
+                    let mut result = Ok(());
+                    for criteria in pending {
+                        // A malformed query must not discard later saves.
+                        result = result.and(library.save_rule(criteria));
+                    }
+                    result
+                },
+                cx,
+            );
+        }
+    }
+
     fn work(
         &mut self,
         cancel: Option<Arc<AtomicBool>>,
@@ -118,6 +153,18 @@ impl Documents {
                             || this.settings.paused != settings.paused
                             || this.settings.folders != settings.folders
                             || this.settings.rules != settings.rules;
+                        if this.changes.as_ref().is_some_and(|changes| {
+                            settings.paused
+                                || settings.folders != this.settings.folders
+                                || !settings.rules.iter().any(|rule| {
+                                    rule.id == changes.id
+                                        && this.settings.rules.iter().any(|old| {
+                                            old.id == rule.id && old.criteria == rule.criteria
+                                        })
+                                })
+                        }) {
+                            this.close_changes(cx);
+                        }
                         this.settings = settings;
                     }
                     Err(error) => {
@@ -127,6 +174,7 @@ impl Documents {
                 if changed {
                     cx.emit(Changed);
                 }
+                this.flush_saves(cx);
                 cx.notify();
             });
         })
@@ -160,7 +208,7 @@ impl Documents {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(text("Choose a folder to search", "选择要搜索的文档目录").into()),
+            prompt: Some(t(Key::PickSearchFolder).into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picker.await else {
@@ -204,29 +252,29 @@ impl Documents {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .child(path.to_string_lossy().into_owned()),
                     )
                     .child(
-                        control(
-                            ("remove-doc-folder", i),
-                            text("Remove", "移除"),
-                            self.busy,
-                            palette,
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let path = path.clone();
-                            view.work(
-                                None,
-                                move |library| {
-                                    library.remove_folder(&path)?;
-                                    library.refresh(&cli_binary()?, false, &AtomicBool::new(false))
-                                },
-                                cx,
-                            );
-                        })),
+                        control(("remove-doc-folder", i), t(Key::Remove), self.busy, palette)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let path = path.clone();
+                                view.work(
+                                    None,
+                                    move |library| {
+                                        library.remove_folder(&path)?;
+                                        library.refresh(
+                                            &cli_binary()?,
+                                            false,
+                                            &AtomicBool::new(false),
+                                        )
+                                    },
+                                    cx,
+                                );
+                            })),
                     ),
             );
         }
@@ -239,7 +287,7 @@ impl Documents {
                 .child(
                     control(
                         "clear-doc-cache",
-                        text("Clear cache and pause", "清除索引并暂停"),
+                        t(Key::DocClear),
                         self.busy || self.settings.paused,
                         palette,
                     )
@@ -247,10 +295,12 @@ impl Documents {
                         cx.listener(|view, _, _, cx| view.work(None, Library::clear_cache, cx)),
                     ),
                 )
-                .child(div().text_sm().text_color(palette.muted).child(text(
-                    "Indexed text is stored on this device.",
-                    "提取的正文仅存储在本机。",
-                ))),
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.muted)
+                        .child(t(Key::DocLocal)),
+                ),
         )
     }
 
@@ -266,6 +316,11 @@ impl Documents {
             let rule = rule.clone();
             let id = rule.id;
             let mut label = rule.criteria.query.clone();
+            for filter in &rule.criteria.filters {
+                if !filter.starts_with("path:") {
+                    label.push_str(&format!(" · {filter}"));
+                }
+            }
             if let Some(format) = rule.criteria.format {
                 label.push_str(&format!(" · {}", format.label()));
             }
@@ -280,6 +335,7 @@ impl Documents {
                     .child(
                         control(("document-rule", id as usize), &label, false, palette)
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
                             .on_click(cx.listener(move |_view, _, window, cx| {
@@ -303,8 +359,19 @@ impl Documents {
                     )
                     .child(
                         control(
+                            ("view-changes", id as usize),
+                            t(Key::ViewChanges),
+                            self.settings.paused,
+                            palette,
+                        )
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.load_changes(id, None, cx)),
+                        ),
+                    )
+                    .child(
+                        control(
                             ("delete-document-rule", id as usize),
-                            text("Remove", "移除"),
+                            t(Key::Remove),
                             self.busy,
                             palette,
                         )
@@ -334,10 +401,10 @@ impl Render for Documents {
         let palette = appearance::palette(cx);
         let status = self.error.clone().unwrap_or_else(|| {
             if self.busy {
-                return text("Updating document index…", "正在更新文档索引…").into();
+                return t(Key::DocUpdating).into();
             }
             if self.settings.paused {
-                return text("Document indexing paused", "文档索引已暂停").into();
+                return t(Key::DocPaused).into();
             }
             let mut summaries = self
                 .settings
@@ -350,7 +417,7 @@ impl Render for Documents {
                 summaries.push(format!(
                     "{} {}",
                     self.settings.coverage.unavailable_folders,
-                    text("unavailable folders", "个目录无法访问")
+                    t(Key::DocUnavailable)
                 ));
             }
             summaries.join(" · ")
@@ -364,29 +431,26 @@ impl Render for Documents {
                 div()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(text("PDF and Word contents", "PDF 和 Word 正文")),
+                    .child(t(Key::DocHeading)),
             )
-            .child(div().text_sm().text_color(palette.muted).child(text(
-                "Choose folders to include in Contents search.",
-                "选择要纳入「搜索内容」的目录。",
-            )))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(t(Key::DocHint)),
+            )
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
-                        control(
-                            "add-doc-folder",
-                            text("Add folder…", "添加目录…"),
-                            self.busy,
-                            palette,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| view.add_folder(cx))),
+                        control("add-doc-folder", t(Key::AddFolder), self.busy, palette)
+                            .on_click(cx.listener(|view, _, _, cx| view.add_folder(cx))),
                     )
                     .child(
                         control(
                             "refresh-docs",
-                            text("Refresh", "刷新"),
+                            t(Key::DocRefresh),
                             self.busy || self.settings.folders.is_empty(),
                             palette,
                         )
@@ -396,7 +460,7 @@ impl Render for Documents {
                         row.child(
                             control(
                                 "stop-doc-refresh",
-                                text("Stop", "停止"),
+                                t(Key::StopIndexing),
                                 cancel.load(Ordering::Relaxed),
                                 palette,
                             )
@@ -412,6 +476,9 @@ impl Render for Documents {
             .child(self.render_scopes(palette, cx))
             .when(!self.settings.rules.is_empty(), |root| {
                 root.child(self.render_rules(palette, cx))
+            })
+            .when(self.changes.is_some(), |root| {
+                root.child(self.render_changes(palette, cx))
             })
             .when(!status.is_empty(), |root| {
                 root.child(div().text_sm().text_color(palette.muted).child(status))

@@ -611,6 +611,94 @@ define_strings! {
     ],
 
     // ---- row context menu ---------------------------------------------
+    ViewChanges => [
+        "View changes", "查看变化", "查看變更", "変更を表示", "변경 사항 보기",
+        "Änderungen", "Voir les changements", "Ver cambios", "Ver alterações", "عرض التغييرات",
+    ],
+    ReviewPage => [
+        "Confirm this page", "确认当前页", "確認本頁", "このページを確認", "현재 페이지 확인",
+        "Seite bestätigen", "Confirmer cette page", "Confirmar página", "Confirmar página", "تأكيد هذه الصفحة",
+    ],
+    ReviewNext => [
+        "Confirm and continue", "确认当前页并继续", "確認本頁並繼續", "確認して次へ", "확인 후 계속",
+        "Bestätigen und weiter", "Confirmer et continuer", "Confirmar y continuar", "Confirmar e continuar", "تأكيد ومتابعة",
+    ],
+    ReloadChanges => [
+        "Reload", "重新加载", "重新載入", "再読み込み", "새로고침",
+        "Neu laden", "Actualiser", "Recargar", "Recarregar", "إعادة التحميل",
+    ],
+    HideChanges => [
+        "Close", "收起", "收合", "閉じる", "닫기",
+        "Schließen", "Fermer", "Cerrar", "Fechar", "إغلاق",
+    ],
+    NoChanges => [
+        "No new or updated documents", "没有新增或更新的文档", "沒有新增或更新的文件", "新規または更新された文書はありません", "새 문서나 업데이트된 문서가 없습니다",
+        "Keine neuen oder geänderten Dokumente", "Aucun document nouveau ou modifié", "No hay documentos nuevos o actualizados", "Nenhum documento novo ou atualizado", "لا توجد مستندات جديدة أو محدثة",
+    ],
+    LoadingChanges => [
+        "Loading changes…", "正在加载变化…", "正在載入變更…", "変更を読み込み中…", "변경 사항 불러오는 중…",
+        "Änderungen werden geladen…", "Chargement des changements…", "Cargando cambios…", "Carregando alterações…", "جارٍ تحميل التغييرات…",
+    ],
+    ReviewFailed => [
+        "Could not confirm this page. Reload changes.", "无法确认当前页，请重新加载变化。", "無法確認本頁，請重新載入變更。", "このページを確認できません。再読み込みしてください。", "현재 페이지를 확인할 수 없습니다. 새로고침하세요.",
+        "Bestätigung fehlgeschlagen. Bitte neu laden.", "Confirmation impossible. Actualisez la liste.", "No se pudo confirmar. Recarga la lista.", "Não foi possível confirmar. Recarregue a lista.", "تعذر تأكيد الصفحة. أعد تحميل التغييرات.",
+    ],
+    ChangesFailed => [
+        "Could not load changes. Try reloading.", "无法加载变化，请重试。", "無法載入變更，請重試。", "変更を読み込めません。再試行してください。", "변경 사항을 불러올 수 없습니다. 다시 시도하세요.",
+        "Laden fehlgeschlagen. Bitte erneut versuchen.", "Chargement impossible. Réessayez.", "Error de carga. Reinténtalo.", "Falha ao carregar. Tente novamente.", "تعذر التحميل. حاول مرة أخرى.",
+    ],
+    PreviewMissing => [
+        "Preview unavailable. Reload changes.", "无法预览，请重新加载变化。", "無法預覽，請重新載入變更。", "プレビューできません。再読み込みしてください。", "미리 볼 수 없습니다. 새로고침하세요.",
+        "Vorschau nicht verfügbar. Bitte neu laden.", "Aperçu indisponible. Actualisez la liste.", "Vista previa no disponible. Recarga la lista.", "Prévia indisponível. Recarregue a lista.", "المعاينة غير متاحة. أعد التحميل.",
+    ],
+    PreviewLoading => [
+        "Loading preview…", "正在加载预览…", "正在載入預覽…", "プレビューを読み込み中…", "미리 보기 로드 중…",
+        "Vorschau wird geladen…", "Chargement de l’aperçu…", "Cargando vista previa…", "Carregando prévia…", "جارٍ تحميل المعاينة…",
+    ],
+    DocPage => [
+        "Page", "页码", "頁碼", "ページ", "페이지",
+        "Seite", "Page", "Página", "Página", "صفحة",
+    ],
+    DocParagraph => [
+        "Paragraph", "段落", "段落", "段落", "단락",
+        "Absatz", "Paragraphe", "Párrafo", "Parágrafo", "فقرة",
+    ],
+    SaveSearch => [
+        "Save search", "保存搜索", "儲存搜尋", "検索を保存", "검색 저장",
+        "Suche speichern", "Enregistrer la recherche", "Guardar búsqueda", "Salvar pesquisa", "حفظ البحث",
+    ],
+    DocRefresh => [
+        "Refresh", "刷新", "重新整理", "更新", "새로고침",
+        "Aktualisieren", "Actualiser", "Actualizar", "Atualizar", "تحديث",
+    ],
+    DocHeading => [
+        "PDF and Word contents", "PDF 和 Word 正文", "PDF 和 Word 內文", "PDF と Word の本文", "PDF 및 Word 본문",
+        "PDF- und Word-Inhalte", "Contenu PDF et Word", "Contenido de PDF y Word", "Conteúdo de PDF e Word", "محتوى PDF وWord",
+    ],
+    DocHint => [
+        "Choose folders to include in Contents search.", "选择要纳入「搜索内容」的目录。", "選擇要納入內容搜尋的資料夾。", "本文検索の対象フォルダを選択します。", "본문을 검색할 폴더를 선택하세요.",
+        "Ordner für die Inhaltssuche auswählen.", "Sélectionnez les dossiers à inclure dans la recherche.", "Elige las carpetas para buscar contenido.", "Escolha as pastas para a busca de conteúdo.", "اختر المجلدات للبحث في محتواها.",
+    ],
+    DocClear => [
+        "Clear cache and pause", "清除索引并暂停", "清除索引並暫停", "キャッシュを消去して停止", "캐시 지우고 일시 중지",
+        "Cache leeren und pausieren", "Vider le cache et suspendre", "Vaciar caché y pausar", "Limpar cache e pausar", "مسح ذاكرة التخزين المؤقت والإيقاف مؤقتًا",
+    ],
+    DocLocal => [
+        "Indexed text is stored on this device.", "提取的正文仅存储在本机。", "擷取的內文僅儲存在本機。", "本文はこの端末のみに保存されます。", "본문은 이 기기에만 저장됩니다.",
+        "Der Text wird nur lokal gespeichert.", "Le texte est conservé sur cet appareil.", "El texto se almacena en este dispositivo.", "O texto é armazenado neste dispositivo.", "يُحفظ النص على هذا الجهاز فقط.",
+    ],
+    DocUpdating => [
+        "Updating document index…", "正在更新文档索引…", "正在更新文件索引…", "文書索引を更新中…", "문서 색인 업데이트 중…",
+        "Dokumentindex wird aktualisiert…", "Mise à jour de l’index…", "Actualizando el índice…", "Atualizando o índice…", "جارٍ تحديث الفهرس…",
+    ],
+    DocPaused => [
+        "Document indexing paused", "文档索引已暂停", "文件索引已暫停", "文書索引の更新を停止中", "문서 색인 일시 중지됨",
+        "Dokumentindizierung pausiert", "Indexation suspendue", "Indexación en pausa", "Indexação pausada", "الفهرسة متوقفة مؤقتًا",
+    ],
+    DocUnavailable => [
+        "unavailable folders", "个目录无法访问", "個資料夾無法存取", "個のフォルダが利用不可", "개 폴더에 접근할 수 없음",
+        "Ordner nicht verfügbar", "dossiers indisponibles", "carpetas no disponibles", "pastas indisponíveis", "مجلدات غير متاحة",
+    ],
     MenuOpen => [
         "Open", "打开", "開啟", "開く", "열기",
         "Öffnen", "Ouvrir", "Abrir", "Abrir", "فتح",

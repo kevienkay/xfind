@@ -111,31 +111,12 @@ fn execute(args: &[String]) -> Result<()> {
                 .into_iter()
                 .find(|rule| rule.id == id)
                 .ok_or("Saved search not found")?;
-            let page = changes(&library, &rule, limit)?;
+            let page = fastfind_app::content_search::changes(&library, &rule, limit)?;
             show_page(&library, page, &rule.criteria.query, preview)?;
         }
         _ => return Err("Invalid command. See fastfind documents --help".into()),
     }
     Ok(())
-}
-
-fn changes(
-    library: &Library,
-    rule: &documents::Rule,
-    limit: usize,
-) -> Result<documents::SearchPage> {
-    let filters = rule
-        .criteria
-        .filters
-        .iter()
-        .map(|filter| {
-            fastfind_app::SearchFilter::parse(filter, fastfind_core::model::now_unix())
-                .ok_or_else(|| format!("Invalid saved filter {filter}"))
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    library.changes_filtered(rule, limit, |path| {
-        fastfind_app::content_search::matches_filters(path, &filters)
-    })
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {

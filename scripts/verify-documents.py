@@ -318,13 +318,62 @@ def verify(cli, root, quality=False):
         print("ok all 1,001 matching documents reviewed exactly once across the page limit")
 
 
+def evaluate(cli, db, corpus, labels):
+    """Measure Hit@5 on a user-approved folder. Reports contain no text or paths."""
+    corpus = corpus.resolve(strict=True)
+    tasks = json.loads(labels.read_text(encoding="utf-8"))
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("expected a nonempty JSON array of {query, path} tasks")
+    expected = []
+    for number, task in enumerate(tasks, 1):
+        query = task["query"].strip()
+        path = (corpus / task["path"]).resolve(strict=True)
+        if not query or not path.is_file() or corpus not in path.parents or path.suffix.lower() not in (".docx", ".pdf"):
+            raise ValueError(f"invalid task {number}")
+        expected.append((query, path))
+
+    def run(*args):
+        env = os.environ.copy()
+        env.pop("FASTFIND_CONFIG", None)
+        result = subprocess.run([str(cli), "documents", "--db", str(db), *args],
+                                capture_output=True, timeout=3600, env=env)
+        if result.returncode:
+            raise RuntimeError(f"document {args[0]} failed")
+        return json.loads(result.stdout) if result.stdout else None
+
+    run("add", str(corpus))
+    run("refresh")
+    coverage = run("status")["outcomes"]
+    misses = []
+    first = 0
+    for number, (query, path) in enumerate(expected, 1):
+        hits = run("search", "--limit", "5", "--", query)["hits"]
+        rank = next((i for i, hit in enumerate(hits, 1) if Path(hit["path"]).samefile(path)), None)
+        first += rank == 1
+        if rank is None:
+            misses.append(number)
+    score = (len(tasks) - len(misses)) / len(tasks)
+    print(json.dumps({"coverage": coverage, "tasks": len(tasks), "first": first,
+                      "hit_at_5": score, "missed_tasks": misses}))
+    if sum(coverage.values()) < 100 or score < .95:
+        raise SystemExit("quality target requires at least 100 documents and Hit@5 >= 95%")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=Path("target/release/fastfind.exe" if os.name == "nt" else "target/release/fastfind"))
     parser.add_argument("--quality", action="store_true", help="also verify ranking and position for 120 synthetic documents")
+    parser.add_argument("--corpus", type=Path, help="approved PDF/DOCX folder for an isolated Hit@5 evaluation")
+    parser.add_argument("--labels", type=Path, help="JSON array of query and relative path pairs")
     options = parser.parse_args()
+    if bool(options.corpus) != bool(options.labels) or (options.corpus and options.quality):
+        parser.error("use --corpus and --labels together, separately from --quality")
     with tempfile.TemporaryDirectory(prefix="fastfind-documents-") as tmp:
-        verify(options.cli.resolve(strict=True), Path(tmp), quality=options.quality)
+        cli = options.cli.resolve(strict=True)
+        if options.corpus:
+            evaluate(cli, Path(tmp), options.corpus, options.labels)
+        else:
+            verify(cli, Path(tmp), quality=options.quality)
 
 
 if __name__ == "__main__":

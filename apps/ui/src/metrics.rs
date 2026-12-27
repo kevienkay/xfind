@@ -31,8 +31,29 @@ pub struct Trace {
     engine_ms: f64,
     rows: usize,
 }
+impl Trace {
+    /// The timer-driven benchmark intentionally has no presentation timestamp.
+    pub fn log_manual_paint(&self, painted: Instant) -> bool {
+        if self.probe_case.is_none() || std::env::var_os("FASTFIND_UI_BENCH_MANUAL_PAINT").is_none()
+        {
+            return false;
+        }
+        eprintln!(
+            "UI paint {}",
+            serde_json::json!({
+                "revision": self.revision, "probe_round": self.probe_round, "probe_case": self.probe_case,
+                "rows": self.rows, "engine_ms": self.engine_ms, "ipc_ms": self.ipc_ms,
+                "input_to_reply_ms": millis(self.reply.unwrap(), self.start),
+                "input_to_paint_ms": millis(painted, self.start),
+            })
+        );
+        true
+    }
+}
+
 pub struct Metrics {
     trace: Option<Trace>,
+    preview_start: Option<(u64, Instant)>,
     samples: VecDeque<Sample>,
     logger: Option<SyncSender<Sample>>,
 }
@@ -66,6 +87,7 @@ impl Default for Metrics {
         });
         Self {
             trace: None,
+            preview_start: None,
             samples: VecDeque::with_capacity(128),
             logger,
         }
@@ -87,8 +109,16 @@ impl Metrics {
     }
     pub fn tag(&mut self, revision: u64, round: usize, case: usize) {
         if let Some(trace) = self.trace.as_mut().filter(|t| t.revision == revision) {
+            self.preview_start = Some((revision, trace.start));
             trace.probe_round = Some(round);
             trace.probe_case = Some(case);
+        }
+    }
+    // The result frame may have consumed the trace before the preview arrives.
+    pub fn preview_ready(&mut self, revision: u64) {
+        if let Some((_, start)) = self.preview_start.filter(|(id, _)| *id == revision) {
+            self.preview_start = None;
+            eprintln!("UI preview {revision} {:.4}", millis(Instant::now(), start));
         }
     }
     pub fn reply(
@@ -109,8 +139,24 @@ impl Metrics {
             trace.ipc_ms = millis(reply, worker_start);
             trace.engine_ms = engine_ms;
             trace.rows = rows;
+            if trace.probe_case.is_some()
+                && std::env::var_os("FASTFIND_UI_BENCH_REPLY_ONLY").is_some()
+            {
+                eprintln!(
+                    "UI reply {}",
+                    serde_json::json!({
+                        "revision": revision, "probe_round": trace.probe_round, "probe_case": trace.probe_case,
+                        "rows": rows, "engine_ms": engine_ms, "ipc_ms": trace.ipc_ms,
+                        "input_to_reply_ms": millis(reply, trace.start),
+                    })
+                );
+            }
         }
     }
+    pub fn awaiting_paint(&self) -> bool {
+        self.trace.is_some()
+    }
+
     pub fn take_frame(&mut self, revision: u64) -> Option<Trace> {
         if self
             .trace
@@ -161,6 +207,7 @@ mod tests {
     fn old_replies_do_not_complete_new_input_and_samples_stay_bounded() {
         let mut metrics = Metrics {
             trace: None,
+            preview_start: None,
             samples: VecDeque::new(),
             logger: None,
         };

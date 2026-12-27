@@ -527,6 +527,21 @@ impl Library {
     }
 
     pub fn preview(&self, hit: &Hit, query: &str) -> Result<Option<Preview>> {
+        self.preview_record(&hit.path, Some(hit.generation), query)
+    }
+
+    pub fn preview_path(&self, path: &Path, query: &str) -> Result<Option<Preview>> {
+        self.preview_record(path, None, query)
+    }
+
+    // Resolve and read from one committed view. A saved page also requires
+    // the exact file version displayed when the user selected the hit.
+    fn preview_record(
+        &self,
+        path: &Path,
+        generation: Option<u64>,
+        query: &str,
+    ) -> Result<Option<Preview>> {
         let Some(index) = self.open_index()? else {
             return Ok(None);
         };
@@ -534,7 +549,7 @@ impl Library {
         let fields = Fields::get(&index)?;
         let reader = open_reader(&index)?;
         let searcher = reader.searcher();
-        let path = hit.path.to_str().ok_or("Invalid Unicode path")?;
+        let path = path.to_str().ok_or("Invalid Unicode path")?;
         let hits = searcher.search(
             &term_query(fields.path, path),
             &TopDocs::with_limit(1).order_by_score(),
@@ -543,7 +558,9 @@ impl Library {
             return Ok(None);
         };
         let row = read_record(&record_columns(&searcher)?, *address)?;
-        if row.generation != hit.generation || !self.current(&row, &roots) {
+        if generation.is_some_and(|expected| row.generation != expected)
+            || !self.current(&row, &roots)
+        {
             return Ok(None);
         }
         let document: TantivyDocument = searcher.doc(*address)?;
@@ -569,33 +586,6 @@ impl Library {
                 excerpt: crate::extract::snippet(&block.text, &needles, 320),
             }
         }))
-    }
-
-    pub fn preview_path(&self, path: &Path, query: &str) -> Result<Option<Preview>> {
-        let Some(index) = self.open_index()? else {
-            return Ok(None);
-        };
-        let fields = Fields::get(&index)?;
-        let reader = open_reader(&index)?;
-        let searcher = reader.searcher();
-        let path_str = path.to_str().ok_or("Invalid Unicode path")?;
-        let matches = searcher.search(
-            &term_query(fields.path, path_str),
-            &TopDocs::with_limit(1).order_by_score(),
-        )?;
-        let Some((_, address)) = matches.first() else {
-            return Ok(None);
-        };
-        let row = read_record(&record_columns(&searcher)?, *address)?;
-        self.preview(
-            &Hit {
-                path: row.path,
-                format: row.format,
-                generation: row.generation,
-                new: false,
-            },
-            query,
-        )
     }
 
     pub fn coverage(&self) -> Result<Coverage> {
@@ -964,9 +954,14 @@ fn run_parser(executable: &Path, path: &Path, cancel: &AtomicBool) -> Parsed {
         return Parsed::skipped(Outcome::Invalid);
     };
     let stdout = child.stdout.take().unwrap();
+    // EOF normally arrives in a few milliseconds. Wake the supervisor on
+    // completion instead of paying a full polling interval per document.
+    let (done, wake) = std::sync::mpsc::sync_channel(1);
     let output = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout.take(MAX_REPLY + 1).read_to_end(&mut bytes)?;
+        let result = stdout.take(MAX_REPLY + 1).read_to_end(&mut bytes);
+        let _ = done.send(());
+        result?;
         Ok::<_, io::Error>(bytes)
     });
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -982,7 +977,13 @@ fn run_parser(executable: &Path, path: &Path, cancel: &AtomicBool) -> Parsed {
                     .unwrap_or_else(|| Parsed::skipped(Outcome::Invalid));
             }
             Ok(None) if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+                // A child can close stdout before exiting. Keep checking the
+                // deadline and cancellation even after the reader is gone.
+                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                    wake.recv_timeout(Duration::from_millis(10))
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             _ => {
                 let _ = child.kill();

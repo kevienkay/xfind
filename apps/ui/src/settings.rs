@@ -412,6 +412,9 @@ impl FastFind {
         if self.settings.is_some() {
             if !self.settings.as_ref().is_some_and(|s| s.busy) {
                 self.settings = None;
+                if let Some(panel) = &self.documents {
+                    panel.update(cx, |panel, cx| panel.close_changes(cx));
+                }
                 self.focus_input(window, cx);
                 if self.mode == fastfind_app::SearchMode::FullText {
                     self.search(cx);

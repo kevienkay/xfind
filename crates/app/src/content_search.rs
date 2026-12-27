@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use fastfind_content::documents::{Criteria, Format, Library};
+use fastfind_content::documents::{self, Criteria, Format, Library};
 use fastfind_core::{FileType, Pattern};
 
 use crate::{
@@ -13,6 +13,24 @@ use crate::{
 
 pub fn library(db: &Path) -> Library {
     Library::new(db, Config::load(db).excludes(paths::home().as_deref()))
+}
+
+/// Apply the same saved filters before pagination in the CLI and desktop.
+pub fn changes(
+    library: &Library,
+    rule: &documents::Rule,
+    limit: usize,
+) -> Result<documents::SearchPage, Box<dyn std::error::Error + Send + Sync>> {
+    let filters = rule
+        .criteria
+        .filters
+        .iter()
+        .map(|filter| {
+            SearchFilter::parse(filter, fastfind_core::model::now_unix())
+                .ok_or_else(|| format!("Invalid saved filter {filter}"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    library.changes_filtered(rule, limit, |path| matches_filters(path, &filters))
 }
 
 /// The response contains the prefix requested from the text engine. The caller
