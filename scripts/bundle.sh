@@ -42,8 +42,9 @@ ROOT=$(pwd)
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$VERSION" ] || { echo "cannot read the version from Cargo.toml" >&2; exit 1; }
 
-APP="$ROOT/target/FastFind.app"
-ZIP="$ROOT/target/FastFind-$VERSION.zip"
+BUNDLE_OUT=${FASTFIND_BUNDLE_OUT:-"$ROOT/target"}
+APP="$BUNDLE_OUT/FastFind.app"
+ZIP="$BUNDLE_OUT/FastFind-$VERSION.zip"
 WANT_ZIP=1
 WANT_BUILD=1
 for arg in "$@"; do
@@ -112,9 +113,7 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 # covers the bundle's contents, and copying a binary in afterwards invalidates
 # it. `--deep` because both executables are ours and both should be signed.
 echo "signing"
-codesign --force --deep --sign - "$APP" 2>&1 | sed 's/^/  /' || {
-    echo "  codesign failed; the bundle runs but Gatekeeper will be unhappy" >&2
-}
+codesign --force --deep --sign - "$APP"
 
 if [ "$WANT_ZIP" = 1 ]; then
     echo "zipping $ZIP"

@@ -1,12 +1,12 @@
 # 预发布包与安装验证
 
-规划第 5 项（P2）的交付：三平台预发布包的新安装、首次索引、升级保留配置与索引、卸载，每项有可重复流程和记录。macOS 在本机打包验收。Windows/Linux 的 Desktop UI 工作流分别构建 EXE 和 DEB 安装包，并保留便携 ZIP。自动验收范围和产物见 [DESKTOP-CI.md](DESKTOP-CI.md)。
+Desktop UI 工作流构建并验收三平台预发布包，macOS 提供 DMG，Windows 提供 EXE，Ubuntu 提供 DEB。macOS 还可在本机生成应用 ZIP 并验证桌面启动和同版本替换。自动验收范围和产物见 [DESKTOP-CI.md](DESKTOP-CI.md)。
 
 ## 现状
 
 | 平台 | 产物 | 构建方式 | 验收范围 |
 |---|---|---|---|
-| macOS | `FastFind-<version>.zip`（内含 `FastFind.app`） | `scripts/bundle.sh` 本机构建，ad-hoc 签名，`ditto` 打包 | 本机 arm64（Apple M4）实跑，四步验证脚本全部通过 |
+| macOS | arm64 DMG、SHA-256、本地应用 ZIP | Desktop UI CI `macos-latest` 用 `hdiutil` 生成镜像，包内应用采用 ad-hoc 签名 | DMG 挂载、临时安装、CLI 搜索和卸载。本地 ZIP 另验收桌面启动和同版本替换 |
 | Windows | x64 安装 EXE、便携 ZIP、二进制、SHA-256、验收报告 | Desktop UI CI `windows-latest` | Inno Setup 安装、开始菜单入口、搜索、卸载及便携包测试，交互待实机 |
 | Linux | amd64 DEB、便携 ZIP、二进制、SHA-256、验收报告 | Desktop UI CI `ubuntu-24.04` | dpkg 安装、桌面入口、搜索、卸载，另在虚拟 X11 桌面验收便携版，Wayland 待实机 |
 

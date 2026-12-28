@@ -1,6 +1,6 @@
-# Windows / Linux 桌面 CI 验收
+# 三平台桌面 CI 验收
 
-工作流 [Desktop UI](../.github/workflows/ui.yml) 在推送到 `main`、涉及桌面构建或打包的 PR，以及手动运行时触发。Windows 和 Linux 使用各自的 GitHub 托管 runner，macOS 保留原有的编译与测试。
+工作流 [Desktop UI](../.github/workflows/ui.yml) 在推送到 `main`、涉及桌面构建或打包的 PR，以及手动运行时触发。三个平台各自在 GitHub 托管 runner 编译桌面程序和 CLI，再打包及验收。后端工作流 [CI](../.github/workflows/ci.yml) 负责引擎测试。
 
 ## 下载安装包
 
@@ -8,20 +8,22 @@
 
 | Artifact | 解压后内容 | 安装位置 |
 |---|---|---|
+| `installer-macos-arm64` | `FastFind-<版本>-macos-arm64.dmg` 与 `SHA256SUMS` | Apple Silicon Mac 的 `/Applications/FastFind.app` |
 | `installer-windows-x64` | `FastFind-<版本>-windows-x64-setup.exe` 与 `SHA256SUMS` | 默认 `%LOCALAPPDATA%\Programs\FastFind`，当前用户开始菜单 |
 | `installer-linux-amd64` | `fastfind_<版本>_amd64.deb` 与 `SHA256SUMS` | Ubuntu 24.04 amd64 的 `/usr/bin` 和 `/usr/share/applications/fastfind.desktop` |
 
-包内均包括同目录的 CLI 和 UI。版本取自 Release CLI 的 `--version`。安装器不自动开启登录启动。两种包都没有发行签名，校验和用于检查文件完整性。
+包内均包括同目录的 CLI 和 UI。版本取自 Release CLI 的 `--version`。安装器不自动开启登录启动。macOS 应用采用 ad-hoc 签名，尚未公证。Windows 和 Linux 包未签名。
 
+- macOS 在解压目录执行 `shasum -a 256 -c SHA256SUMS`。打开 DMG，将 FastFind 拖入「应用程序」。卸载时将该应用拖入废纸篓。
 - Windows 可用 PowerShell 的 `Get-FileHash .\FastFind-*-windows-x64-setup.exe -Algorithm SHA256` 与摘要或 `SHA256SUMS` 核对，运行安装程序，然后从开始菜单启动。卸载入口在系统的「已安装的应用」。
 - Ubuntu 在解压目录执行 `sha256sum -c SHA256SUMS`，通过后执行 `sudo apt install ./fastfind_*_amd64.deb`。通过应用菜单或 `fastfind-ui` 启动，用 `sudo apt remove fastfind` 卸载。其他 Linux 发行版暂未验收。
 - 卸载前如已开启登录启动，先从安装目录执行 `fastfind login off`，退出窗口和常驻服务。卸载保留用户配置与索引。
 
 ## 安装器自动验收
 
-[打包脚本](../scripts/installers/build.py) 使用 Windows 的 Inno Setup 6 或 Ubuntu 的 `dpkg-deb`。Linux 通过 `dpkg-shlibdeps` 计算动态链接依赖，另列出桌面运行所用的外部工具和动态加载库。构建两份 Release 二进制后可在对应平台用 Python 3.9+ 执行 `scripts/installers/build.py`，默认仅在 `target/installers/` 生成文件。
+[打包脚本](../scripts/installers/build.py) 使用 macOS 的 `hdiutil`、Windows 的 Inno Setup 6 和 Ubuntu 的 `dpkg-deb`。Linux 通过 `dpkg-shlibdeps` 计算动态链接依赖，另列出桌面运行所用的外部工具和动态加载库。构建两份 Release 二进制后可在对应平台用 Python 3.9+ 执行 `scripts/installers/build.py`，默认在 `target/installers/` 生成文件。
 
-GitHub 托管 runner 添加 `--ci-test`，静默安装 EXE 或用 `dpkg` 安装 DEB。脚本比对安装前后的二进制哈希、检查菜单入口、执行版本及帮助命令、在临时数据库建索引并搜索，再调用原生卸载程序，要求两个程序和菜单入口消失、临时数据库快照保留。
+GitHub 托管 runner 添加 `--ci-test`。macOS 挂载 DMG，将 app 复制到临时 Applications 目录，验证签名、架构和入口。Windows 静默安装 EXE，Ubuntu 用 `dpkg` 安装 DEB，再检查各自的菜单入口。三平台均比对二进制哈希、执行版本及帮助命令、在临时数据库建索引并搜索。卸载后检查应用文件已移除、数据库快照保留。
 
 安装验收通过后立即上传对应安装包。文档搜索和便携包检查独立执行，若后续检查失败，运行仍会标记失败。安装器检查尚未覆盖跨版本升级、真实菜单点击和登录启动。
 

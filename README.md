@@ -22,7 +22,7 @@ FastFind 提供 CLI 和 GPUI 桌面窗口，支持文件名搜索、实时索引
 - [`docs/UI-EXPERIENCE.md`](docs/UI-EXPERIENCE.md) — 新界面、交互改进及三平台适配的进度与验收
 - [`docs/UI-PRODUCT-VALIDATION.md`](docs/UI-PRODUCT-VALIDATION.md) — 可视筛选、键盘流程、任务恢复、UI 性能/内存验收与 2026-12-18 macOS 真实交互/输入法记录
 - [`docs/RELEASE-PACKAGING.md`](docs/RELEASE-PACKAGING.md) — 预发布包：macOS 安装、首次索引、升级保留配置与索引、卸载的验证脚本与记录；Windows/Linux 待办清单
-- [`docs/DESKTOP-CI.md`](docs/DESKTOP-CI.md) — GitHub Actions 的 Windows/Linux 安装包、便携包、daemon 生命周期与 Linux X11 原生绘制检查
+- [`docs/DESKTOP-CI.md`](docs/DESKTOP-CI.md) — GitHub Actions 的三平台安装包、便携包、daemon 生命周期与 Linux X11 原生绘制检查
 - [`docs/COMMERCIALIZATION.md`](docs/COMMERCIALIZATION.md) — 个人订阅规划，含免费与付费功能划分、文档检索方案、离线授权和试销验收标准（尚未上线）
 - [`docs/MMAP.md`](docs/MMAP.md) — 可选 mmap 原型：堆、RSS、物理占用和缺页延迟的验证结果
 - [`docs/PHASE7.md`](docs/PHASE7.md) — GPUI 窗口：五个坑（Metal 工具链、socket 端点算错、白底白字、flex 溢出、DPI 语义）
@@ -36,18 +36,19 @@ macOS    → inode 遍历（原生级快搜）
 Linux    → inode 遍历（原生级快搜）
 ```
 
-## 安装（Windows 和 Linux）
+## 下载安装包
 
 在 [GitHub Actions → Desktop UI](https://github.com/kevienkay/xfind/actions/workflows/ui.yml) 打开对应提交的运行记录，下载 **Artifacts** 中的安装包并解压。每份安装包都附有 `SHA256SUMS`。请优先选择测试全部通过的运行。
 
 | 平台 | Artifact | 安装与启动 |
 |---|---|---|
+| macOS Apple Silicon | `installer-macos-arm64` | 打开 `FastFind-<版本>-macos-arm64.dmg`，将 FastFind 拖入「应用程序」后打开 |
 | Windows x64 | `installer-windows-x64` | 运行 `FastFind-<版本>-windows-x64-setup.exe`，从开始菜单打开 FastFind |
 | Ubuntu 24.04 amd64 | `installer-linux-amd64` | 在解压目录运行 `sudo apt install ./fastfind_<版本>_amd64.deb`，从应用菜单或用 `fastfind-ui` 启动 |
 
-两种包均为未签名测试版。安装、校验、卸载和便携版说明见[桌面 CI 文档](docs/DESKTOP-CI.md)。
+macOS 应用采用 ad-hoc 签名，尚未公证。Windows 和 Linux 包为未签名测试版。安装、校验、卸载和便携版说明见[桌面 CI 文档](docs/DESKTOP-CI.md)。
 
-## 安装（macOS）
+## 在 macOS 上从源码安装
 
 ```bash
 ./scripts/bundle.sh                 # → target/FastFind.app 和 target/FastFind-0.1.0.zip

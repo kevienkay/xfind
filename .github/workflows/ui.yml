@@ -15,6 +15,7 @@ on:
       - 'scripts/verify-linux-desktop.sh'
       - 'scripts/verify-windows-desktop.ps1'
       - 'scripts/ci-linux-desktop.sh'
+      - 'scripts/bundle.sh'
       - 'scripts/installers/**'
   push:
     branches: [main]
@@ -29,7 +30,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-24.04]
+        include:
+          - os: macos-latest
+            artifact: installer-macos-arm64
+            package: '*.dmg'
+            signing: 'Ad-hoc signed test build. No notarization.'
+          - os: windows-latest
+            artifact: installer-windows-x64
+            package: '*.exe'
+            signing: 'Unsigned test build.'
+          - os: ubuntu-24.04
+            artifact: installer-linux-amd64
+            package: '*.deb'
+            signing: 'Unsigned test build.'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -72,16 +85,16 @@ jobs:
             choco install innosetup --yes --no-progress
           }
       - name: Build, install and uninstall native package
-        if: runner.os == 'Windows' || runner.os == 'Linux'
         timeout-minutes: 6
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/installers/build.py --ci-test
-      - name: Upload verified Windows installer or Linux DEB
-        if: runner.os == 'Windows' || runner.os == 'Linux'
+      - name: Upload verified installer
         id: installer
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ runner.os == 'Windows' && 'installer-windows-x64' || 'installer-linux-amd64' }}
-          path: ${{ runner.temp }}/installers/
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ runner.temp }}/installers/${{ matrix.package }}
+            ${{ runner.temp }}/installers/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
       - name: Link installer and checksum in the run summary
@@ -89,10 +102,11 @@ jobs:
         shell: bash
         env:
           INSTALLER_URL: ${{ steps.installer.outputs.artifact-url }}
+          SIGNING_STATUS: ${{ matrix.signing }}
         run: |
           {
             echo "### [Download FastFind for $RUNNER_OS]($INSTALLER_URL)"
-            echo 'Installation, search and uninstall passed. Unsigned test build.'
+            echo "Installation, search and uninstall passed. $SIGNING_STATUS"
             echo '```'
             cat "$RUNNER_TEMP/installers/SHA256SUMS"
             echo '```'

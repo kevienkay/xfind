@@ -1,9 +1,10 @@
-"""Build native FastFind installers. Only --ci-test installs or removes software."""
+"""Build FastFind packages. Use --ci-test to verify installation and removal."""
 import argparse
 import hashlib
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -78,6 +79,68 @@ def linux(version):
     return deb
 
 
+def macos(version):
+    dmg = OUT / f'FastFind-{version}-macos-arm64.dmg'
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        env = dict(os.environ, FASTFIND_BUNDLE_OUT=str(stage))
+        run(HERE.parent / 'bundle.sh', '--no-build', '--no-zip', env=env)
+        (stage / 'Applications').symlink_to('/Applications', target_is_directory=True)
+        run('hdiutil', 'create', '-ov', '-volname', 'FastFind', '-format', 'UDZO',
+            '-srcfolder', stage, dmg)
+    return dmg
+
+
+def verify_binaries_and_search(cli, ui, version, work):
+    if output(cli, '--version') != f'fastfind {version}' or 'fastfind-ui' not in output(ui, '--help'):
+        raise RuntimeError('installed executables failed version/help checks')
+    root, db = work / 'fixture', work / 'private db'
+    root.mkdir()
+    (root / 'installer-check.txt').write_text('FastFind', encoding='utf-8')
+    env = os.environ.copy()
+    env.pop('FASTFIND_CONFIG', None)
+    run(cli, 'index', root, '--db', db, env=env)
+    if 'installer-check.txt' not in output(cli, 'search', 'installer-check', '--no-daemon', '--db', db, env=env):
+        raise RuntimeError('installed CLI could not find the indexed file')
+    return db
+
+
+def verify_macos(dmg, version):
+    """Mount the image and exercise drag installation in a private directory."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        mount = work / 'volume'
+        mount.mkdir()
+        installed = work / 'Applications' / 'FastFind.app'
+        installed.parent.mkdir()
+        contents = installed / 'Contents'
+        cli, ui = [contents / 'MacOS' / name for name in PROGRAMS]
+        run('hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', mount, dmg)
+        try:
+            if (mount / 'Applications').readlink() != Path('/Applications'):
+                raise RuntimeError('missing Applications shortcut on disk image')
+            run('ditto', mount / installed.name, installed)
+            for program in (cli, ui):
+                mounted = mount / installed.name / program.relative_to(installed)
+                if digest(program) != digest(mounted):
+                    raise RuntimeError(f'installed file differs from disk image: {program}')
+        finally:
+            run('hdiutil', 'detach', mount)
+        run('codesign', '--verify', '--deep', '--strict', installed)
+        with (contents / 'Info.plist').open('rb') as file:
+            plist = plistlib.load(file)
+        if plist.get('CFBundleShortVersionString') != version or plist.get('CFBundleExecutable') != 'fastfind-ui':
+            raise RuntimeError('installed app has the wrong version or entry point')
+        for binary in (cli, ui):
+            if output('lipo', '-archs', binary) != 'arm64':
+                raise RuntimeError(f'expected an arm64 executable: {binary}')
+        db = verify_binaries_and_search(cli, ui, version, work)
+        shutil.rmtree(installed)
+        if installed.exists() or not list(db.rglob('snapshot.bin')):
+            raise RuntimeError('uninstall left the app or removed user data')
+        print('Verified disk image, signature, private install, offline search and uninstall')
+
+
 def verify_install(package, version):
     """Exercise the actual installer on a disposable GitHub-hosted runner."""
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
@@ -96,7 +159,8 @@ def verify_install(package, version):
             install = ['sudo', 'dpkg', '--install', package]
             uninstall = ['sudo', 'dpkg', '--purge', 'fastfind']
 
-        cli, ui = [dest / (name + ('.exe' if os.name == 'nt' else '')) for name in PROGRAMS]
+        suffix = '.exe' if os.name == 'nt' else ''
+        cli, ui = [dest / (name + suffix) for name in PROGRAMS]
         files = [cli, ui, shortcut]
         if any(path.exists() for path in files):
             raise RuntimeError('refusing to replace an existing FastFind installation')
@@ -107,14 +171,7 @@ def verify_install(package, version):
                     raise RuntimeError(f'installed file differs from build: {program}')
             if not shortcut.is_file():
                 raise RuntimeError(f'missing application launcher: {shortcut}')
-            if output(cli, '--version') != f'fastfind {version}' or 'fastfind-ui' not in output(ui, '--help'):
-                raise RuntimeError('installed executables failed version/help checks')
-            root, db = work / 'fixture', work / 'private db'
-            root.mkdir()
-            (root / 'installer-check.txt').write_text('FastFind', encoding='utf-8')
-            run(cli, 'index', root, '--db', db)
-            if 'installer-check.txt' not in output(cli, 'search', 'installer-check', '--no-daemon', '--db', db):
-                raise RuntimeError('installed CLI could not find the indexed file')
+            db = verify_binaries_and_search(cli, ui, version, work)
         finally:
             run(*uninstall, timeout=120)
         if any(path.exists() for path in files) or not list(db.rglob('snapshot.bin')):
@@ -126,16 +183,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ci-test', action='store_true', help='install and uninstall on a disposable runner')
     args = parser.parse_args()
-    if sys.platform not in ('win32', 'linux') or platform.machine().lower() not in ('amd64', 'x86_64'):
-        parser.error('build on Windows x64 or Ubuntu amd64')
+    machine = platform.machine().lower()
+    if sys.platform == 'darwin' and machine == 'arm64':
+        build, verify = macos, verify_macos
+    elif sys.platform in ('win32', 'linux') and machine in ('amd64', 'x86_64'):
+        build = windows if os.name == 'nt' else linux
+        verify = verify_install
+    else:
+        parser.error('build on macOS arm64, Windows x64 or Ubuntu amd64')
     cli = BIN / ('fastfind.exe' if os.name == 'nt' else 'fastfind')
     version = output(cli, '--version').removeprefix('fastfind ')
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[\w.-]+)?', version):
         raise RuntimeError(f'unexpected FastFind version: {version}')
     OUT.mkdir(parents=True, exist_ok=True)
-    package = windows(version) if os.name == 'nt' else linux(version)
+    package = build(version)
     if args.ci_test:
-        verify_install(package, version)
+        verify(package, version)
     checksum = f'{digest(package)}  {package.name}\n'
     (OUT / 'SHA256SUMS').write_bytes(checksum.encode('ascii'))
     print(checksum, end='')
