@@ -6,7 +6,7 @@ Desktop UI 工作流构建并验收三平台预发布包，macOS 提供 DMG，Wi
 
 | 平台 | 产物 | 构建方式 | 验收范围 |
 |---|---|---|---|
-| macOS | arm64 DMG、SHA-256、本地应用 ZIP | Desktop UI CI `macos-latest` 用 `hdiutil` 生成镜像，包内应用采用 ad-hoc 签名 | DMG 挂载、临时安装、CLI 搜索和卸载。本地 ZIP 另验收桌面启动和同版本替换 |
+| macOS | arm64 DMG、SHA-256、本地应用 ZIP | Desktop UI CI `xcode-27` 用 `hdiutil` 生成镜像，包内应用采用 ad-hoc 签名 | DMG 挂载、临时安装、CLI 搜索和卸载。本地 ZIP 另验收桌面启动和同版本替换 |
 | Windows | x64 安装 EXE、便携 ZIP、二进制、SHA-256、验收报告 | Desktop UI CI `windows-latest` | Inno Setup 安装、开始菜单入口、搜索、卸载及便携包测试，交互待实机 |
 | Linux | amd64 DEB、便携 ZIP、二进制、SHA-256、验收报告 | Desktop UI CI `ubuntu-24.04` | dpkg 安装、桌面入口、搜索、卸载，另在虚拟 X11 桌面验收便携版，Wayland 待实机 |
 

@@ -35,6 +35,8 @@ jobs:
       matrix:
         include:
           - os: macos-latest
+            # Use the Xcode image to keep native ARM64 installer validation.
+            runner: xcode-27
             artifact: installer-macos-arm64
             package: '*.dmg'
             signing: 'Ad-hoc signed test build. No notarization.'
@@ -46,7 +48,7 @@ jobs:
             artifact: installer-linux-amd64
             package: '*.deb'
             signing: 'Unsigned test build.'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 45
     env:
       PYTHONUTF8: '1'
@@ -58,7 +60,7 @@ jobs:
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: desktop-ui-${{ matrix.os }}
+          key: desktop-ui-${{ matrix.runner || matrix.os }}
       - name: Install Linux window and font libraries
         if: runner.os == 'Linux'
         run: |
