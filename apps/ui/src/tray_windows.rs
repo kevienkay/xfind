@@ -25,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, TranslateMessage, IDC_ARROW,
-    IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_OVERLAPPED,
 };
 
@@ -37,6 +37,7 @@ use crate::i18n::{t, Key};
 /// reserved for the application; the value is private to this window class.
 const CALLBACK: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
+const APP_ICON_RESOURCE: usize = 1;
 const CMD_SHOW: usize = 1;
 const CMD_QUIT: usize = 2;
 
@@ -127,8 +128,8 @@ fn run(events: Sender<TrayEvent>, ready: mpsc::Sender<bool>) {
     }
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
-        let class_name = wide("FastFindTrayWindow");
-        let window_name = wide("FastFind");
+        let class_name = wide("WingFindTrayWindow");
+        let window_name = wide(crate::summon::TITLE);
         let taskbar_created = wide("TaskbarCreated");
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(taskbar_created.as_ptr()),
@@ -187,10 +188,19 @@ unsafe fn add_icon(hwnd: HWND) -> bool {
     icon.uID = ICON_ID;
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     icon.uCallbackMessage = CALLBACK;
-    // The executable carries no icon resource yet, so the stock
-    // application icon stands in; the tooltip is what names the app.
-    icon.hIcon = LoadIconW(GetModuleHandleW(std::ptr::null()), IDI_APPLICATION);
-    for (slot, unit) in icon.szTip.iter_mut().zip("FastFind".encode_utf16()) {
+    // Use the same shared icon resource as the GPUI window.
+    icon.hIcon = LoadIconW(
+        GetModuleHandleW(std::ptr::null()),
+        APP_ICON_RESOURCE as *const u16,
+    );
+    if icon.hIcon.is_null() {
+        return false;
+    }
+    for (slot, unit) in icon
+        .szTip
+        .iter_mut()
+        .zip(crate::summon::TITLE.encode_utf16())
+    {
         *slot = unit;
     }
     Shell_NotifyIconW(NIM_ADD, &icon) != 0

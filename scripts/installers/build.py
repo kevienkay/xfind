@@ -1,4 +1,4 @@
-"""Build FastFind packages. Use --ci-test to verify installation and removal."""
+"""Build WingFind packages. Use --ci-test to verify installation and removal."""
 import argparse
 import hashlib
 import os
@@ -12,6 +12,8 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+BRANDING = HERE.parents[1] / 'assets/branding'
+LINUX_ICON = Path('usr/share/icons/hicolor/128x128/apps/wingfind.png')
 TARGET = HERE.parents[1] / 'target'
 BIN = TARGET / 'release'
 # Cargo's cache can restore output directories from previous jobs.
@@ -34,13 +36,13 @@ def digest(path):
 def windows(version):
     iscc = shutil.which('ISCC.exe') or Path(os.environ['ProgramFiles(x86)']) / 'Inno Setup 6' / 'ISCC.exe'
     run(iscc, '/Qp', f'/DAppVersion={version}', f'/DBinDir={BIN}', f'/O{OUT}', HERE / 'fastfind.iss')
-    return OUT / f'FastFind-{version}-windows-x64-setup.exe'
+    return OUT / f'WingFind-{version}-windows-x64-setup.exe'
 
 
 def linux(version):
     if output('dpkg', '--print-architecture') != 'amd64':
         raise RuntimeError('expected an amd64 Debian build environment')
-    deb = OUT / f'fastfind_{version}_amd64.deb'
+    deb = OUT / f'wingfind_{version}_amd64.deb'
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         stage = work / 'debian' / 'fastfind'
@@ -52,6 +54,9 @@ def linux(version):
         desktop = stage / 'usr/share/applications/fastfind.desktop'
         desktop.parent.mkdir(parents=True)
         shutil.copyfile(HERE / desktop.name, desktop)
+        icon = stage / LINUX_ICON
+        icon.parent.mkdir(parents=True)
+        shutil.copyfile(BRANDING / icon.name, icon)
         run('desktop-file-validate', desktop)
 
         # Resolve ELF dependencies on the runner that built both programs.
@@ -70,23 +75,23 @@ def linux(version):
         control.write_text(
             f'Package: fastfind\nVersion: {version}\nArchitecture: amd64\n'
             'Section: utils\nPriority: optional\n'
-            'Maintainer: FastFind <kevienkay@users.noreply.github.com>\n'
+            'Maintainer: WingFind <kevienkay@users.noreply.github.com>\n'
             'Homepage: https://github.com/kevienkay/xfind\n'
             f'Depends: {", ".join(depends)}\n'
-            'Description: Local file and document search with desktop and CLI interfaces\n',
+            'Description: WingFind local file and document search with desktop and CLI interfaces\n',
             encoding='utf-8')
         run('dpkg-deb', '--root-owner-group', '--build', stage, deb)
     return deb
 
 
 def macos(version):
-    dmg = OUT / f'FastFind-{version}-macos-arm64.dmg'
+    dmg = OUT / f'WingFind-{version}-macos-arm64.dmg'
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         env = dict(os.environ, FASTFIND_BUNDLE_OUT=str(stage))
         run(HERE.parent / 'bundle.sh', '--no-build', '--no-zip', env=env)
         (stage / 'Applications').symlink_to('/Applications', target_is_directory=True)
-        run('hdiutil', 'create', '-ov', '-volname', 'FastFind', '-format', 'UDZO',
+        run('hdiutil', 'create', '-ov', '-volname', 'WingFind', '-format', 'UDZO',
             '-srcfolder', stage, dmg)
     return dmg
 
@@ -96,7 +101,7 @@ def verify_binaries_and_search(cli, ui, version, work):
         raise RuntimeError('installed executables failed version/help checks')
     root, db = work / 'fixture', work / 'private db'
     root.mkdir()
-    (root / 'installer-check.txt').write_text('FastFind', encoding='utf-8')
+    (root / 'installer-check.txt').write_text('WingFind', encoding='utf-8')
     env = os.environ.copy()
     env.pop('FASTFIND_CONFIG', None)
     run(cli, 'index', root, '--db', db, env=env)
@@ -111,7 +116,7 @@ def verify_macos(dmg, version):
         work = Path(tmp)
         mount = work / 'volume'
         mount.mkdir()
-        installed = work / 'Applications' / 'FastFind.app'
+        installed = work / 'Applications' / 'WingFind.app'
         installed.parent.mkdir()
         contents = installed / 'Contents'
         cli, ui = [contents / 'MacOS' / name for name in PROGRAMS]
@@ -131,6 +136,9 @@ def verify_macos(dmg, version):
             plist = plistlib.load(file)
         if plist.get('CFBundleShortVersionString') != version or plist.get('CFBundleExecutable') != 'fastfind-ui':
             raise RuntimeError('installed app has the wrong version or entry point')
+        if (plist.get('CFBundleDisplayName') != 'WingFind' or plist.get('CFBundleIconFile') != 'wingfind.icns'
+                or digest(contents / 'Resources/wingfind.icns') != digest(BRANDING / 'wingfind.icns')):
+            raise RuntimeError('installed app has the wrong name or icon')
         for binary in (cli, ui):
             if output('lipo', '-archs', binary) != 'arm64':
                 raise RuntimeError(f'expected an arm64 executable: {binary}')
@@ -148,8 +156,8 @@ def verify_install(package, version):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         if os.name == 'nt':
-            dest = work / 'FastFind Test'
-            shortcut = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/FastFind.lnk'
+            dest = work / 'WingFind Test'
+            shortcut = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/WingFind.lnk'
             silent = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART']
             install = [package, *silent, f'/DIR={dest}']
             uninstall = [dest / 'unins000.exe', *silent]
@@ -162,8 +170,11 @@ def verify_install(package, version):
         suffix = '.exe' if os.name == 'nt' else ''
         cli, ui = [dest / (name + suffix) for name in PROGRAMS]
         files = [cli, ui, shortcut]
+        if os.name != 'nt':
+            icon = Path('/') / LINUX_ICON
+            files.append(icon)
         if any(path.exists() for path in files):
-            raise RuntimeError('refusing to replace an existing FastFind installation')
+            raise RuntimeError('refusing to replace an existing WingFind installation')
         run(*install, timeout=120)
         try:
             for program in (cli, ui):
@@ -171,6 +182,8 @@ def verify_install(package, version):
                     raise RuntimeError(f'installed file differs from build: {program}')
             if not shortcut.is_file():
                 raise RuntimeError(f'missing application launcher: {shortcut}')
+            if os.name != 'nt' and digest(icon) != digest(BRANDING / icon.name):
+                raise RuntimeError('wrong desktop icon')
             db = verify_binaries_and_search(cli, ui, version, work)
         finally:
             run(*uninstall, timeout=120)
@@ -194,7 +207,7 @@ def main():
     cli = BIN / ('fastfind.exe' if os.name == 'nt' else 'fastfind')
     version = output(cli, '--version').removeprefix('fastfind ')
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[\w.-]+)?', version):
-        raise RuntimeError(f'unexpected FastFind version: {version}')
+        raise RuntimeError(f'unexpected WingFind version: {version}')
     OUT.mkdir(parents=True, exist_ok=True)
     package = build(version)
     if args.ci_test:

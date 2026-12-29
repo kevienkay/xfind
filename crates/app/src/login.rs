@@ -482,7 +482,10 @@ mod imp {
         let desktop = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
-             Name=fastFind\n\
+             Name=WingFind\n\
+             Name[zh_CN]=飞寻 WingFind\n\
+             Name[zh_TW]=飛尋 WingFind\n\
+             Icon=wingfind\n\
              Comment=File search at the end of a hotkey\n\
              Exec=\"{}\" --hidden --db \"{}\"\n\
              Terminal=false\n\
@@ -538,6 +541,7 @@ mod imp {
         None
     }
 
+    // Keep the original Run value name so upgrades reuse the same login entry.
     pub fn is_installed() -> bool {
         Command::new("reg")
             .args(["query", RUN, "/v", "fastFind"])

@@ -1,11 +1,11 @@
-# FastFind
+# <img src="assets/branding/wingfind.png" width="48" alt=""> 飞寻 WingFind
 
 [![CI](https://github.com/kevienkay/xfind/actions/workflows/ci.yml/badge.svg)](https://github.com/kevienkay/xfind/actions/workflows/ci.yml)
 [![Desktop UI](https://github.com/kevienkay/xfind/actions/workflows/ui.yml/badge.svg)](https://github.com/kevienkay/xfind/actions/workflows/ui.yml)
 
 Rust 原生、高性能、本地优先的跨平台文件搜索引擎。
 
-FastFind 提供 CLI 和 GPUI 桌面窗口，支持文件名搜索、实时索引、停机追赶、文本与代码全文检索、[PDF 和 Word 正文](#pdf-和-word-正文)、保存查询、全局热键与登录启动。各平台的验证结果、已知问题与下一步计划见[项目路线图](docs/ROADMAP.md)。
+WingFind 提供 CLI 和 GPUI 桌面窗口，支持文件名搜索、实时索引、停机追赶、文本与代码全文检索、[PDF 和 Word 正文](#pdf-和-word-正文)、保存查询、全局热键与登录启动。各平台的验证结果、已知问题与下一步计划见[项目路线图](docs/ROADMAP.md)。
 
 本机（2026-12-13）跑的是整卷：**3,113,090 节点 / 287.6 MB 快照 / 410 MB 常驻**，冷启动 **0.19 s**（含重放 5 万条变更日志），`chrome` **0.3–6.7 ms**，`a` **32–37 ms**（2,034,041 个匹配，只给计数 + 索引序前 20）。
 
@@ -42,27 +42,29 @@ Linux    → inode 遍历（原生级快搜）
 
 | 平台 | Artifact | 安装与启动 |
 |---|---|---|
-| macOS Apple Silicon | `installer-macos-arm64` | 打开 `FastFind-<版本>-macos-arm64.dmg`，将 FastFind 拖入「应用程序」后打开 |
-| Windows x64 | `installer-windows-x64` | 运行 `FastFind-<版本>-windows-x64-setup.exe`，从开始菜单打开 FastFind |
-| Ubuntu 24.04 amd64 | `installer-linux-amd64` | 在解压目录运行 `sudo apt install ./fastfind_<版本>_amd64.deb`，从应用菜单或用 `fastfind-ui` 启动 |
+| macOS Apple Silicon | `installer-macos-arm64` | 打开 `WingFind-<版本>-macos-arm64.dmg`，将 WingFind 拖入「应用程序」后打开 |
+| Windows x64 | `installer-windows-x64` | 运行 `WingFind-<版本>-windows-x64-setup.exe`，从开始菜单打开 WingFind |
+| Ubuntu 24.04 amd64 | `installer-linux-amd64` | 在解压目录运行 `sudo apt install ./wingfind_<版本>_amd64.deb`，从应用菜单或用 `fastfind-ui` 启动 |
 
 macOS 应用采用 ad-hoc 签名，尚未公证。Windows 和 Linux 包为未签名测试版。安装、校验、卸载和便携版说明见[桌面 CI 文档](docs/DESKTOP-CI.md)。
 
 ## 在 macOS 上从源码安装
 
+从 `FastFind.app` 升级时，请先退出旧版。飞寻沿用 `fastfind`、`fastfind-ui` 命令和 `~/.fastfind` 目录，已有索引和设置可以继续使用。如果原来开启了登录启动，安装后请用下面的 `login on` 命令更新应用路径。
+
 ```bash
-./scripts/bundle.sh                 # → target/FastFind.app 和 target/FastFind-0.1.0.zip
-cp -R target/FastFind.app /Applications/
-open /Applications/FastFind.app     # 菜单栏出现放大镜，默认 cmd+shift+space 唤出
+./scripts/bundle.sh                 # → target/WingFind.app 和 target/WingFind-0.1.0.zip
+cp -R target/WingFind.app /Applications/
+open /Applications/WingFind.app     # 菜单栏出现黄色飞鸟图标，默认 cmd+shift+space 唤出
 
 # 开机自启。一定要用 /Applications 里那一份，登录项记的就是这条路径
-/Applications/FastFind.app/Contents/MacOS/fastfind login on
+/Applications/WingFind.app/Contents/MacOS/fastfind login on
 ```
 
 bundle 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`Info.plist` 里 `LSUIElement` 让它在 Dock 里不出现）和 `fastfind`（CLI）。**CLI 放在里面不是顺手**：`login on` 找的是**和它同级**的 `fastfind-ui`，所以登录项自然指向 bundle 内的路径——一个 app、一个位置，没有需要手工同步的第二处。想在外面直接用命令行：
 
 ```bash
-ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
+ln -s /Applications/WingFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 ```
 
 签名是 ad-hoc（`codesign --sign -`），够本机运行，Gatekeeper 会如实说"未识别开发者"。
@@ -76,13 +78,13 @@ ln -s /Applications/FastFind.app/Contents/MacOS/fastfind /usr/local/bin/fastfind
 卸载时先删登录项再删 app 和数据：
 
 ```bash
-/Applications/FastFind.app/Contents/MacOS/fastfind login off
-rm -rf /Applications/FastFind.app ~/.fastfind
+/Applications/WingFind.app/Contents/MacOS/fastfind login off
+rm -rf /Applications/WingFind.app ~/.fastfind
 ```
 
 详见 [docs/RELEASE-PACKAGING.md](docs/RELEASE-PACKAGING.md)。
 
-第一次打开且尚无索引时，选择范围后点击「建立索引」。Windows 默认选择「所有已挂载卷」，会扫描 FastFind 可读取且支持的卷，包括符合条件的移动盘和挂载到文件夹的卷。也可选择「我的文件」只扫描主目录。macOS 和 Linux 默认选择「我的文件」，也可扫描整块磁盘。macOS 上可从面板打开系统设置，为受保护目录授予完全磁盘访问权限。
+第一次打开且尚无索引时，选择范围后点击「建立索引」。Windows 默认选择「所有已挂载卷」，会扫描 WingFind 可读取且支持的卷，包括符合条件的移动盘和挂载到文件夹的卷。也可选择「我的文件」只扫描主目录。macOS 和 Linux 默认选择「我的文件」，也可扫描整块磁盘。macOS 上可从面板打开系统设置，为受保护目录授予完全磁盘访问权限。
 
 Windows 可通过 `fastfind index --all` 建立同样范围的索引。已建立的索引会在升级后继续使用。首次建库后接入的新卷，可以在设置中添加或用命令行建库。
 

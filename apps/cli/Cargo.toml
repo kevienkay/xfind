@@ -3,7 +3,7 @@ name = "fastfind"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FastFind command line: index, search, stats, bench"
+description = "WingFind command line: index, search, stats, bench"
 
 [[bin]]
 name = "fastfind"

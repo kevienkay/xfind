@@ -133,7 +133,7 @@ const DEFAULT_BENCH_ITERATIONS: usize = 200;
 
 fn usage_text() -> String {
     format!(
-        "fastfind {} — instant local file search
+        "WingFind {} — instant local file search
 
 USAGE
   fastfind index  <path>            build or rebuild the index for <path>
@@ -3207,7 +3207,7 @@ fn cmd_doctor(argv: &[String]) -> i32 {
                         // subtrees rather than single files.
                         #[cfg(target_os = "macos")]
                         println!(
-                            "         grant Full Disk Access to FastFind, then `fastfind index --all`"
+                            "         grant Full Disk Access to WingFind, then `fastfind index --all`"
                         );
                         problems += 1;
                     }

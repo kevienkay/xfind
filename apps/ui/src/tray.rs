@@ -78,12 +78,12 @@ mod imp {
 
     use objc2::rc::Retained;
     use objc2::runtime::NSObject;
-    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
         NSStatusItem, NSVariableStatusItemLength,
     };
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSData, NSSize, NSString};
 
     use crate::i18n::{t, Key};
     use crate::summon;
@@ -118,7 +118,7 @@ mod imp {
         // implements no `Drop`, so nothing here can outlive what it points at.
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
-        #[name = "FastFindMenuBar"]
+        #[name = "WingFindMenuBar"]
         #[ivars = Ivars]
         struct Target;
 
@@ -159,17 +159,14 @@ mod imp {
         };
 
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        // An SF Symbol rather than a letter: it is a template image, so the menu
-        // bar tints it for light and dark without a second asset. If the symbol
-        // is missing the item still has to be clickable, so the fallback is text.
-        let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("magnifyingglass"),
-            Some(&NSString::from_str("FastFind")),
-        );
         if let Some(button) = item.button(mtm) {
-            match icon {
-                Some(icon) => button.setImage(Some(&icon)),
-                None => button.setTitle(&NSString::from_str("ff")),
+            let data = NSData::with_bytes(crate::APP_ICON);
+            if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
+                icon.setSize(NSSize::new(20.0, 20.0));
+                icon.setAccessibilityDescription(Some(&NSString::from_str(summon::TITLE)));
+                button.setImage(Some(&icon));
+            } else {
+                button.setTitle(&NSString::from_str("WF"));
             }
         }
 

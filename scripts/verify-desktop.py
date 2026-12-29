@@ -130,7 +130,7 @@ class Acceptance:
         for name in ['verify-desktop.py', 'verify-linux-desktop.sh', 'verify-windows-desktop.ps1']:
             shutil.copy2(Path(__file__).parent / name, scripts / name)
         (stage / 'README.txt').write_text(
-            'FastFind portable desktop build\n\nKeep fastfind and fastfind-ui together.\n'
+            'WingFind portable desktop build\n\nKeep fastfind and fastfind-ui together.\n'
             'Run fastfind-ui to open the app. No installer or login entry is included.\n'
             'Verify on Windows: python scripts/verify-desktop.py --bin-dir . --out ../check\n'
             'Verify a graphical session: add --ui-smoke\n'

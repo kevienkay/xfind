@@ -6,7 +6,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::{cli_binary, control, hotkey, FastFind, Hotkey};
+use super::{cli_binary, control, hotkey, Hotkey, WingFind};
 use crate::appearance;
 use crate::i18n::{self, t, tf, Key};
 use crate::settings;
@@ -68,7 +68,7 @@ impl Settings {
         db: &Path,
         shortcut: &str,
         window: &mut Window,
-        cx: &mut Context<super::FastFind>,
+        cx: &mut Context<super::WingFind>,
     ) -> Self {
         let cfg = Config::load(db);
         let hotkey = cx.new(|cx| InputState::new(window, cx).placeholder("cmd+shift+space"));
@@ -360,7 +360,7 @@ mod tests {
     }
 }
 
-impl FastFind {
+impl WingFind {
     pub(super) fn change_appearance(
         &mut self,
         value: config::Appearance,

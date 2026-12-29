@@ -3,7 +3,7 @@ name = "fastfind-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FastFind desktop window: a search box over the daemon"
+description = "WingFind desktop window: a search box over the daemon"
 
 [dependencies]
 tempfile="3"
@@ -65,6 +65,9 @@ x11rb = "0.13"
 # The window's X11 id / Wayland surface, for the same reason.
 raw-window-handle = "0.6"
 
+[build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # The tray icon and the "open with the default program" hand-off are Win32
 # calls GPUI does not wrap. `windows-sys` 0.59 is the version `global-hotkey`
@@ -98,11 +101,10 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStatusBarButton",
     "NSMenu",
     "NSMenuItem",
-    # The icon is an SF Symbol, so it template-renders in either menu bar.
     "NSImage",
     "NSButton",
 ] }
-objc2-foundation = { version = "0.3", features = ["NSString"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry", "NSString"] }
 
 [dev-dependencies]
 # Headless windows with real pointer dispatch, so the row menu is tested by

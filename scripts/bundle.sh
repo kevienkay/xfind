@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build FastFind.app — a bundle someone can drag to /Applications.
+# Build WingFind.app — a bundle someone can drag to /Applications.
 #
 # Why this exists: every instruction in README.md before this script started
 # with `cargo build --release`. That is fine for the person who wrote the code
@@ -13,7 +13,7 @@
 # an ad-hoc signature is enough to run locally, and it is the same signature
 # Gatekeeper reports as "unidentified developer", which is honest.
 #
-#   scripts/bundle.sh              → target/FastFind.app and FastFind-0.1.0.zip
+#   scripts/bundle.sh              → target/WingFind.app and WingFind-0.1.0.zip
 #   scripts/bundle.sh --no-zip     → just the .app
 #   scripts/bundle.sh --no-build   → package what is already in target/release
 #
@@ -23,12 +23,12 @@
 #
 # After it runs, the two steps that are not the script's to do:
 #
-#   cp -R target/FastFind.app /Applications/
-#   open /Applications/FastFind.app
+#   cp -R target/WingFind.app /Applications/
+#   open /Applications/WingFind.app
 #
 # and, to start the window at login, once the app is where it will stay:
 #
-#   /Applications/FastFind.app/Contents/MacOS/fastfind login on
+#   /Applications/WingFind.app/Contents/MacOS/fastfind login on
 #
 # The CLI is inside the bundle on purpose. `login on` finds `fastfind-ui` as a
 # *sibling* of the binary that runs it, so the entry it writes names a path
@@ -43,8 +43,8 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$VERSION" ] || { echo "cannot read the version from Cargo.toml" >&2; exit 1; }
 
 BUNDLE_OUT=${FASTFIND_BUNDLE_OUT:-"$ROOT/target"}
-APP="$BUNDLE_OUT/FastFind.app"
-ZIP="$BUNDLE_OUT/FastFind-$VERSION.zip"
+APP="$BUNDLE_OUT/WingFind.app"
+ZIP="$BUNDLE_OUT/WingFind-$VERSION.zip"
 WANT_ZIP=1
 WANT_BUILD=1
 for arg in "$@"; do
@@ -81,6 +81,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/fastfind "$APP/Contents/MacOS/fastfind"
 cp target/release/fastfind-ui "$APP/Contents/MacOS/fastfind-ui"
+cp "$ROOT/assets/branding/wingfind.icns" "$APP/Contents/Resources/wingfind.icns"
 
 # LSUIElement is what makes this a menu-bar app rather than a Dock app, and it
 # matches what the window already does at runtime (Accessory activation
@@ -92,8 +93,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key>              <string>FastFind</string>
-    <key>CFBundleDisplayName</key>       <string>FastFind</string>
+    <key>CFBundleName</key>              <string>WingFind</string>
+    <key>CFBundleDisplayName</key>       <string>WingFind</string>
+    <key>CFBundleIconFile</key>          <string>wingfind.icns</string>
     <key>CFBundleIdentifier</key>        <string>dev.fastfind.app</string>
     <key>CFBundleExecutable</key>        <string>fastfind-ui</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
@@ -130,5 +132,5 @@ echo "built  $APP"
 echo
 echo "next:"
 echo "  cp -R '$APP' /Applications/"
-echo "  open /Applications/FastFind.app"
-echo "  /Applications/FastFind.app/Contents/MacOS/fastfind login on   # start at login"
+echo "  open /Applications/WingFind.app"
+echo "  /Applications/WingFind.app/Contents/MacOS/fastfind login on   # start at login"

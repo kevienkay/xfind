@@ -25,6 +25,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use appearance::Palette;
 use gpui_kit::assets::Assets;
@@ -50,6 +51,18 @@ use hotkey::Hotkey;
 use i18n::{t, tf, Key};
 
 const ROW: f32 = 32.0;
+
+const APP_ICON: &[u8] = include_bytes!("../../../assets/branding/wingfind.png");
+
+fn brand_icon() -> gpui_kit::Img {
+    static ICON: LazyLock<Arc<gpui_kit::Image>> = LazyLock::new(|| {
+        Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            APP_ICON.to_vec(),
+        ))
+    });
+    gpui_kit::img(Arc::clone(&ICON))
+}
 
 /// How many rows one request returns.
 ///
@@ -158,9 +171,9 @@ fn bind_search_keys(cx: &mut App) {
         KeyBinding::new("pageup", PageUp, Some("Input")),
         KeyBinding::new("pagedown", PageDown, Some("Input")),
         KeyBinding::new("escape", Dismiss, Some("Input")),
-        KeyBinding::new("ctrl-tab", ToggleMode, Some("FastFind")),
-        KeyBinding::new("tab", FocusNext, Some("FastFind")),
-        KeyBinding::new("shift-tab", FocusPrevious, Some("FastFind")),
+        KeyBinding::new("ctrl-tab", ToggleMode, Some("WingFind")),
+        KeyBinding::new("tab", FocusNext, Some("WingFind")),
+        KeyBinding::new("shift-tab", FocusPrevious, Some("WingFind")),
         KeyBinding::new("tab", FocusNext, Some("Input")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("Input")),
     ]);
@@ -170,12 +183,12 @@ fn bind_search_keys(cx: &mut App) {
         ("ctrl-f", "ctrl-,", "ctrl-enter", "ctrl-shift-c")
     };
     cx.bind_keys([
-        KeyBinding::new(find, FocusSearch, Some("FastFind")),
-        KeyBinding::new(settings, ShowSettings, Some("FastFind")),
-        KeyBinding::new(reveal, RevealSelected, Some("FastFind")),
-        KeyBinding::new(copy, CopySelectedPath, Some("FastFind")),
+        KeyBinding::new(find, FocusSearch, Some("WingFind")),
+        KeyBinding::new(settings, ShowSettings, Some("WingFind")),
+        KeyBinding::new(reveal, RevealSelected, Some("WingFind")),
+        KeyBinding::new(copy, CopySelectedPath, Some("WingFind")),
         KeyBinding::new(reveal, RevealSelected, Some("Input")),
-        KeyBinding::new("escape", Dismiss, Some("FastFind")),
+        KeyBinding::new("escape", Dismiss, Some("WingFind")),
     ]);
 }
 
@@ -210,6 +223,7 @@ fn main() {
     gpui_kit::platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
+            cx.set_app_identity("dev.fastfind.app", summon::TITLE);
             gpui_kit::init(cx);
             appearance::apply(fastfind_app::config::Config::load(&db).theme, None, cx);
 
@@ -261,6 +275,9 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(760.), px(520.)), cx);
             let (handle, view) = gpui_kit::open_window(
                 WindowOptions {
+                    // Match the installed fastfind.desktop launcher on Wayland and X11.
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("fastfind".into()),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(560.), px(320.))),
                     // `--hidden` is what the login item passes. Both halves
@@ -275,7 +292,7 @@ fn main() {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        FastFind::new(window, db, query.clone(), hotkey_label, hotkey_error, cx)
+                        WingFind::new(window, db, query.clone(), hotkey_label, hotkey_error, cx)
                     })
                 },
             )
@@ -484,7 +501,8 @@ fn parse_args() -> Startup {
             "--hidden" => hidden = true,
             "-h" | "--help" => {
                 println!(
-                    "fastfind-ui [--db DIR] [--query TEXT] [--hotkey SPEC] [--hidden]\n\n\
+                    "WingFind desktop search\n\n\
+                     fastfind-ui [--db DIR] [--query TEXT] [--hotkey SPEC] [--hidden]\n\n\
                      --hotkey   system-wide key, e.g. cmd+shift+space (default: {};\n\
                      \x20          the file <db>/config wins over this default)\n\
                      --hidden   start with the window off screen, and do not take focus",
@@ -513,7 +531,7 @@ fn parse_args() -> Startup {
     }
 }
 
-struct FastFind {
+struct WingFind {
     conn: Option<Conn>,
     input: Entity<InputState>,
     /// Shared with the list's render closure, which outlives the frame.
@@ -607,7 +625,7 @@ struct FastFind {
     visible_end: Rc<Cell<usize>>,
 }
 
-impl FastFind {
+impl WingFind {
     fn new(
         window: &mut Window,
         db: PathBuf,
@@ -1343,7 +1361,7 @@ fn next_mode(mode: SearchMode) -> SearchMode {
     }
 }
 
-impl Drop for FastFind {
+impl Drop for WingFind {
     fn drop(&mut self) {
         if let Some(cancel) = &self.first_run_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1354,7 +1372,7 @@ impl Drop for FastFind {
     }
 }
 
-impl Render for FastFind {
+impl Render for WingFind {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.restore_focus) {
             if let Some(settings) = self.settings.as_ref() {
@@ -1396,7 +1414,7 @@ impl Render for FastFind {
         div()
             .id("fastfind-shell")
             .relative()
-            .key_context("FastFind")
+            .key_context("WingFind")
             .tab_group()
             .size_full()
             .child(screen)
@@ -1489,7 +1507,7 @@ impl Render for FastFind {
     }
 }
 
-impl FastFind {
+impl WingFind {
     /// A native input handler can clear preedit and propagate to another
     /// matching binding during the same key event. Remember the guard until
     /// that whole event has finished, rather than checking the mutated input.
@@ -1529,7 +1547,7 @@ impl FastFind {
     }
 }
 
-impl FastFind {
+impl WingFind {
     fn render_screen(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = appearance::palette(cx);
         let current = self.results_current();
@@ -1768,11 +1786,7 @@ impl FastFind {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .size_5()
-                                    .text_color(palette.accent),
-                            )
+                            .child(brand_icon().size_7().flex_none())
                             .child(
                                 div().flex_1().min_w_0().text_lg().child(
                                     Input::new(&self.input).appearance(false).bordered(false),
@@ -3074,15 +3088,15 @@ mod scroll_pages {
 
     /// A view holding exactly one full page, and no connection.
     ///
-    /// Built field by field rather than through `FastFind::new`, which calls
+    /// Built field by field rather than through `WingFind::new`, which calls
     /// `connect_or_start` — that would try to spawn a daemon inside a unit
     /// test. `conn: None` is also what keeps `maybe_page` from sending: this
     /// test is about the scroll reaching the decision, not about the wire.
-    pub(super) fn one_page(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
+    pub(super) fn one_page(window: &mut Window, cx: &mut Context<WingFind>) -> WingFind {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::SearchPlaceholder)));
         let (first_run_tx, first_run_rx) = async_channel::unbounded();
-        FastFind {
+        WingFind {
             conn: None,
             pending: None,
             db: PathBuf::from("/nonexistent"),
@@ -3197,12 +3211,12 @@ mod first_run_flow {
     use gpui_kit::test::TestWindowExt as _;
 
     /// A view with a first-run panel and no connection, built field by field:
-    /// `FastFind::new` would call `connect_or_start`, which can spawn a daemon.
-    pub(super) fn with_panel(window: &mut Window, cx: &mut Context<FastFind>) -> FastFind {
+    /// `WingFind::new` would call `connect_or_start`, which can spawn a daemon.
+    pub(super) fn with_panel(window: &mut Window, cx: &mut Context<WingFind>) -> WingFind {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t(Key::SearchPlaceholder)));
         let (first_run_tx, first_run_rx) = async_channel::unbounded();
-        FastFind {
+        WingFind {
             conn: None,
             pending: None,
             db: PathBuf::from("/nonexistent"),

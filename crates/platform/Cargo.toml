@@ -3,7 +3,7 @@ name = "fastfind-platform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FastFind platform backends: NTFS MFT/USN, POSIX inode walk"
+description = "WingFind platform backends: NTFS MFT/USN, POSIX inode walk"
 
 [dependencies]
 fastfind-core = { workspace = true }

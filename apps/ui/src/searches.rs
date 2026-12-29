@@ -96,7 +96,7 @@ pub(super) enum SearchAction {
     Recent(usize),
 }
 
-impl FastFind {
+impl WingFind {
     fn current_filename_search(&self, cx: &App) -> Option<Search> {
         if self.mode != SearchMode::Filename {
             return None;

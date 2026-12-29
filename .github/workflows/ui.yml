@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'apps/ui/**'
+      - 'assets/branding/wingfind.*'
       - 'crates/**'
       - 'apps/cli/**'
       - 'scripts/verify-documents.py'
@@ -16,6 +17,7 @@ on:
       - 'scripts/verify-windows-desktop.ps1'
       - 'scripts/ci-linux-desktop.sh'
       - 'scripts/bundle.sh'
+      - 'scripts/verify-macos-bundle.sh'
       - 'scripts/installers/**'
   push:
     branches: [main]
@@ -106,7 +108,7 @@ jobs:
           SIGNING_STATUS: ${{ matrix.signing }}
         run: |
           {
-            echo "### [Download FastFind for $RUNNER_OS]($INSTALLER_URL)"
+            echo "### [Download WingFind for $RUNNER_OS]($INSTALLER_URL)"
             echo "Installation, search and uninstall passed. $SIGNING_STATUS"
             echo '```'
             cat "$RUNNER_TEMP/installers/SHA256SUMS"

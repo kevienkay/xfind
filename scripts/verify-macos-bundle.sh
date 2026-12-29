@@ -1,7 +1,7 @@
 #!/bin/sh
 # Verify a built macOS pre-release package without touching the real install.
 #
-#   scripts/verify-macos-bundle.sh [target/FastFind-<version>.zip]
+#   scripts/verify-macos-bundle.sh [target/WingFind-<version>.zip]
 #
 # Four checks, each in a throwaway HOME and Applications folder:
 #
@@ -26,13 +26,13 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
-ZIP=${1:-"$ROOT/target/FastFind-$VERSION.zip"}
+ZIP=${1:-"$ROOT/target/WingFind-$VERSION.zip"}
 [ -f "$ZIP" ] || { echo "missing $ZIP — run ./scripts/bundle.sh first" >&2; exit 1; }
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ff-bundle-verify.XXXXXX")
 HOME_DIR="$WORK/home"
 APPLICATIONS="$WORK/Applications"
-APP="$APPLICATIONS/FastFind.app"
+APP="$APPLICATIONS/WingFind.app"
 DB="$HOME_DIR/.fastfind"
 UI_PID=""
 
@@ -88,11 +88,16 @@ printf 'notes without the word\n' >"$HOME_DIR/Documents/notes.txt"
 echo "== 1. package =="
 mkdir -p "$WORK/unpack"
 ditto -x -k "$ZIP" "$WORK/unpack"
-APP="$WORK/unpack/FastFind.app"
-[ -d "$APP" ] || fail "zip did not extract FastFind.app"
+APP="$WORK/unpack/WingFind.app"
+[ -d "$APP" ] || fail "zip did not extract WingFind.app"
 [ -x "$APP/Contents/MacOS/fastfind" ] || fail "fastfind missing from bundle"
 [ -x "$APP/Contents/MacOS/fastfind-ui" ] || fail "fastfind-ui missing from bundle"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null || fail "Info.plist does not lint"
+[ "$(plutil -extract CFBundleDisplayName raw "$APP/Contents/Info.plist")" = "WingFind" ] ||
+    fail "wrong application name"
+[ "$(plutil -extract CFBundleIconFile raw "$APP/Contents/Info.plist")" = "wingfind.icns" ] &&
+    cmp -s "$ROOT/assets/branding/wingfind.icns" "$APP/Contents/Resources/wingfind.icns" ||
+    fail "missing or incorrect WingFind icon"
 [ "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION" ] ||
     fail "bundle version does not match Cargo.toml ($VERSION)"
 [ "$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")" = "fastfind-ui" ] ||
@@ -108,8 +113,8 @@ ok "bundled CLI passes document search and saved query checks"
 
 # ----------------------------------------------------------- 2. fresh install --
 echo "== 2. fresh install, first index, UI launch =="
-cp -R "$APP" "$APPLICATIONS/FastFind.app"
-APP="$APPLICATIONS/FastFind.app"
+cp -R "$APP" "$APPLICATIONS/WingFind.app"
+APP="$APPLICATIONS/WingFind.app"
 cli index "$HOME_DIR" >"$WORK/index.log" 2>&1 || {
     cat "$WORK/index.log" >&2
     fail "first index failed"
@@ -136,11 +141,11 @@ cli config | grep -q 'theme = dark' || fail "theme setting was not written"
 SNAPSHOT=$(find "$DB" -name snapshot.bin | head -1)
 BEFORE=$(shasum -a 256 "$DB/config" "$SNAPSHOT")
 
-rm -rf "$APPLICATIONS/FastFind.app"
+rm -rf "$APPLICATIONS/WingFind.app"
 mkdir -p "$WORK/unpack2"
 ditto -x -k "$ZIP" "$WORK/unpack2"
-cp -R "$WORK/unpack2/FastFind.app" "$APPLICATIONS/FastFind.app"
-APP="$APPLICATIONS/FastFind.app"
+cp -R "$WORK/unpack2/WingFind.app" "$APPLICATIONS/WingFind.app"
+APP="$APPLICATIONS/WingFind.app"
 
 AFTER=$(shasum -a 256 "$DB/config" "$SNAPSHOT")
 [ "$BEFORE" = "$AFTER" ] || fail "replacing the app changed config or index"
@@ -161,12 +166,12 @@ if cli login status >"$WORK/login.log" 2>&1; then
 fi
 [ ! -e "$HOME_DIR/Library/LaunchAgents/dev.fastfind.agent.plist" ] ||
     fail "isolated HOME unexpectedly has a login item"
-rm -rf "$APPLICATIONS/FastFind.app" "$DB"
-[ ! -e "$APPLICATIONS/FastFind.app" ] || fail "app is still present after uninstall"
+rm -rf "$APPLICATIONS/WingFind.app" "$DB"
+[ ! -e "$APPLICATIONS/WingFind.app" ] || fail "app is still present after uninstall"
 [ ! -e "$DB" ] || fail "~/.fastfind is still present after uninstall"
 [ ! -e "$HOME_DIR/Library/LaunchAgents/dev.fastfind.agent.plist" ] ||
     fail "login item left behind"
 ok "removing the app and ~/.fastfind leaves no app files or login item"
 
 echo
-echo "all checks passed for $ZIP (FastFind $VERSION)"
+echo "all checks passed for $ZIP (WingFind $VERSION)"

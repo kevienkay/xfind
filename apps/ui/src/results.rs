@@ -34,7 +34,7 @@ impl Selection {
     }
 }
 
-impl FastFind {
+impl WingFind {
     pub(super) fn column_headers(
         &self,
         wide: bool,

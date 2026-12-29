@@ -78,7 +78,7 @@ def launch_ui(cli, ui, db, out, mode, rounds, reply_only, manual_paint):
         shutil.copy2(cli, binaries / "fastfind")
         ui = binaries / "fastfind-ui"
         (contents / "Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleExecutable": "fastfind-ui", "CFBundleName": "FastFind Benchmark",
+            "CFBundleExecutable": "fastfind-ui", "CFBundleName": "WingFind Benchmark",
             "CFBundleIdentifier": "dev.fastfind.documentbenchmark",
             "CFBundlePackageType": "APPL", "LSUIElement": True,
         }))

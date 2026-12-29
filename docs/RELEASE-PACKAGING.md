@@ -15,11 +15,11 @@ Desktop UI 工作流构建并验收三平台预发布包，macOS 提供 DMG，Wi
 ## macOS 包
 
 ```sh
-./scripts/bundle.sh                 # → target/FastFind.app 和 target/FastFind-0.1.0.zip
+./scripts/bundle.sh                 # → target/WingFind.app 和 target/WingFind-0.1.0.zip
 ./scripts/verify-macos-bundle.sh    # 在一次性 HOME/Applications 中验证 zip，不碰真实安装
 ```
 
-`FastFind.app/Contents/MacOS/` 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`LSUIElement` 使其不出现在 Dock）和 `fastfind`（CLI）。UI 通过“与自己同级的 `fastfind`”启动守护进程、运行首次索引和 `login`，所以两者必须待在同一个 bundle 里；`Info.plist` 的 `CFBundleIdentifier` 是 `dev.fastfind.app`，`CFBundleShortVersionString` 取自 `Cargo.toml`。
+`WingFind.app/Contents/MacOS/` 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`LSUIElement` 使其不出现在 Dock）和 `fastfind`（CLI）。UI 通过“与自己同级的 `fastfind`”启动守护进程、运行首次索引和 `login`，所以两者必须待在同一个 bundle 里；`Info.plist` 的 `CFBundleIdentifier` 是 `dev.fastfind.app`，`CFBundleShortVersionString` 取自 `Cargo.toml`。
 
 用户数据都在 `~/.fastfind`（配置 `config`、各卷索引 `<slug>/native-index/`、`log/`、`service.log`），不在 app bundle 内。登录项是 `~/Library/LaunchAgents/dev.fastfind.agent.plist`，指向 bundle 内的 `fastfind-ui`。
 
@@ -90,9 +90,9 @@ all checks passed for /Users/ycy/Documents/project/xfind/target/FastFind-0.1.0.z
 推荐顺序：
 
 ```sh
-/Applications/FastFind.app/Contents/MacOS/fastfind login off   # 先删登录项，否则 plist 会指向不存在的 app
-# 退出菜单栏里的 FastFind（托盘菜单 Quit，或退出进程）
-rm -rf /Applications/FastFind.app
+/Applications/WingFind.app/Contents/MacOS/fastfind login off   # 先删登录项，否则 plist 会指向不存在的 app
+# 退出菜单栏里的 WingFind（托盘菜单 Quit，或退出进程）
+rm -rf /Applications/WingFind.app
 rm -rf ~/.fastfind                                              # 索引、配置、日志
 ```
 
@@ -106,7 +106,7 @@ rm -rf ~/.fastfind                                              # 索引、配�
 
 | 步骤 | 操作 | 通过条件 |
 |---|---|---|
-| 全新安装 | 运行 Windows 安装程序或使用 `sudo apt install ./fastfind_*_amd64.deb`，从菜单启动 | 能启动 `fastfind-ui`，同目录 `fastfind` 被找到 |
+| 全新安装 | 运行 Windows 安装程序或使用 `sudo apt install ./wingfind_*_amd64.deb`，从菜单启动 | 能启动 `fastfind-ui`，同目录 `fastfind` 被找到 |
 | 首次索引 | 首次启动面板选 `My files` 或 `The whole disk`，点 `Build the index` | 生成 `~/.fastfind` 下的索引并启动守护进程，搜索可用 |
 | 升级保留 | 运行新版安装程序或安装新版 DEB，启动 UI 和搜索 | `config`（主题、语言、排除目录）与索引保留，旧索引可搜索 |
 | 卸载 | `fastfind login off`（Windows 删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `fastFind` 值，Linux 删除 `~/.config/autostart/fastfind.desktop`），退出 UI/守护进程，在系统设置卸载或执行 `sudo apt remove fastfind` | 无残留进程、登录项、程序或菜单入口，用户索引和配置保留 |

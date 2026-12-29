@@ -76,7 +76,7 @@ pub(super) const CASES: &[Case] = &[
 /// to be a plausible typing cadence.
 const KEY_INTERVAL: Duration = Duration::from_millis(25);
 
-pub fn start(view: &Entity<FastFind>, handle: gpui_kit::AnyWindowHandle, cx: &mut App) {
+pub fn start(view: &Entity<WingFind>, handle: gpui_kit::AnyWindowHandle, cx: &mut App) {
     let Some(rounds) = std::env::var("FASTFIND_UI_BENCH_ROUNDS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())

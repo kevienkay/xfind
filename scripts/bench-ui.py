@@ -102,7 +102,7 @@ def main():
             contents = args.out.resolve() / (label + '.app') / 'Contents'
             (contents / 'MacOS').mkdir(parents=True)
             shutil.copy2(binary, contents / 'MacOS' / 'fastfind-ui')
-            (contents / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'fastfind-ui', 'CFBundleIdentifier': f'dev.fastfind.benchmark.{label}', 'CFBundleName': 'FastFind Benchmark', 'CFBundlePackageType': 'APPL', 'NSHighResolutionCapable': True, 'LSUIElement': True}))
+            (contents / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'fastfind-ui', 'CFBundleIdentifier': f'dev.fastfind.benchmark.{label}', 'CFBundleName': 'WingFind Benchmark', 'CFBundlePackageType': 'APPL', 'NSHighResolutionCapable': True, 'LSUIElement': True}))
             binary = contents / 'MacOS' / 'fastfind-ui'
         return subprocess.Popen([str(binary.resolve()), '--db', str(db), '--query', 'chrome', '--hotkey', 'ctrl+alt+shift+f11'], env=env, stdout=(args.out / (label + '.log')).open('w'), stderr=subprocess.STDOUT)
     try:

@@ -3,7 +3,7 @@ name = "fastfind-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FastFind application layer: unified search across native and content engines"
+description = "WingFind application layer: unified search across native and content engines"
 
 [features]
 mmap-experiment = ["fastfind-core/mmap-experiment"]

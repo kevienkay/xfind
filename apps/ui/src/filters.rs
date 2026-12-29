@@ -1,5 +1,5 @@
 //! Visible filters compile to the daemon's existing structured-filter contract.
-use super::{appearance, control, FastFind};
+use super::{appearance, control, WingFind};
 use crate::i18n::{t, tf, Key};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::prelude::*;
@@ -100,7 +100,7 @@ pub struct SetFilter {
     pub value: usize,
 }
 
-impl FastFind {
+impl WingFind {
     pub(super) fn set_filter(&mut self, action: &SetFilter, cx: &mut Context<Self>) {
         if action.group >= 3 || action.value >= choices(action.group).len() {
             return;

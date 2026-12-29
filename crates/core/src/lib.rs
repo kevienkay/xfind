@@ -1,4 +1,4 @@
-//! FastFind search core.
+//! WingFind search core.
 //!
 //! Platform-independent. Nothing in this crate knows what NTFS, APFS or ext4
 //! are: it consumes `(frn, parent_frn, name, size, times, attrs)` records and

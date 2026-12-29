@@ -4,7 +4,7 @@
 //!
 //! The window used to answer "no index" with a red line saying
 //! `run: fastfind index --all --db ~/.fastfind`. For anyone who built the thing
-//! from source that is a complete answer. For anyone who dragged `FastFind.app`
+//! from source that is a complete answer. For anyone who dragged `WingFind.app`
 //! into `/Applications` it is not an answer at all: there is no terminal, and
 //! the only thing the product does — search — does nothing, permanently, with
 //! no way out from inside it.
@@ -519,7 +519,7 @@ pub fn content_label() -> &'static str {
 /// The panel itself.
 ///
 /// Rendered from the view's state, with two callbacks rather than a view
-/// reference: the panel does not need to know what a `FastFind` is, and the
+/// reference: the panel does not need to know what a `WingFind` is, and the
 /// click handlers it takes are the same shape a test can record.
 pub fn render(
     panel: &Panel,
@@ -622,8 +622,12 @@ pub fn render(
         .gap_3()
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .text_lg()
                 .text_color(palette.text)
+                .child(crate::brand_icon().size_8().flex_none())
                 .child(panel.phase.heading()),
         )
         .child(

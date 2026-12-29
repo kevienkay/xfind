@@ -1,6 +1,6 @@
 //! Core data model.
 //!
-//! The central design rule of FastFind: **a path is never the primary key of a
+//! The central design rule of WingFind: **a path is never the primary key of a
 //! file**. The primary key is `(volume_id, file_reference_number)` — on NTFS
 //! that is the 64-bit FRN from the MFT, on POSIX it is `(st_dev, st_ino)`.
 //!

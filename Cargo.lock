@@ -2028,6 +2028,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "chrono",
+ "embed-resource",
  "fastfind-app",
  "fastfind-content",
  "fastfind-core",

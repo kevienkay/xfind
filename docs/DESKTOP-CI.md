@@ -8,15 +8,15 @@
 
 | Artifact | 解压后内容 | 安装位置 |
 |---|---|---|
-| `installer-macos-arm64` | `FastFind-<版本>-macos-arm64.dmg` 与 `SHA256SUMS` | Apple Silicon Mac 的 `/Applications/FastFind.app` |
-| `installer-windows-x64` | `FastFind-<版本>-windows-x64-setup.exe` 与 `SHA256SUMS` | 默认 `%LOCALAPPDATA%\Programs\FastFind`，当前用户开始菜单 |
-| `installer-linux-amd64` | `fastfind_<版本>_amd64.deb` 与 `SHA256SUMS` | Ubuntu 24.04 amd64 的 `/usr/bin` 和 `/usr/share/applications/fastfind.desktop` |
+| `installer-macos-arm64` | `WingFind-<版本>-macos-arm64.dmg` 与 `SHA256SUMS` | Apple Silicon Mac 的 `/Applications/WingFind.app` |
+| `installer-windows-x64` | `WingFind-<版本>-windows-x64-setup.exe` 与 `SHA256SUMS` | 默认 `%LOCALAPPDATA%\Programs\WingFind`，当前用户开始菜单 |
+| `installer-linux-amd64` | `wingfind_<版本>_amd64.deb` 与 `SHA256SUMS` | Ubuntu 24.04 amd64 的 `/usr/bin` 和 `/usr/share/applications/fastfind.desktop` |
 
 包内均包括同目录的 CLI 和 UI。版本取自 Release CLI 的 `--version`。安装器不自动开启登录启动。macOS 应用采用 ad-hoc 签名，尚未公证。Windows 和 Linux 包未签名。
 
-- macOS 在解压目录执行 `shasum -a 256 -c SHA256SUMS`。打开 DMG，将 FastFind 拖入「应用程序」。卸载时将该应用拖入废纸篓。
-- Windows 可用 PowerShell 的 `Get-FileHash .\FastFind-*-windows-x64-setup.exe -Algorithm SHA256` 与摘要或 `SHA256SUMS` 核对，运行安装程序，然后从开始菜单启动。卸载入口在系统的「已安装的应用」。
-- Ubuntu 在解压目录执行 `sha256sum -c SHA256SUMS`，通过后执行 `sudo apt install ./fastfind_*_amd64.deb`。通过应用菜单或 `fastfind-ui` 启动，用 `sudo apt remove fastfind` 卸载。其他 Linux 发行版暂未验收。
+- macOS 在解压目录执行 `shasum -a 256 -c SHA256SUMS`。打开 DMG，将 WingFind 拖入「应用程序」。卸载时将该应用拖入废纸篓。
+- Windows 可用 PowerShell 的 `Get-FileHash .\WingFind-*-windows-x64-setup.exe -Algorithm SHA256` 与摘要或 `SHA256SUMS` 核对，运行安装程序，然后从开始菜单启动。卸载入口在系统的「已安装的应用」。
+- Ubuntu 在解压目录执行 `sha256sum -c SHA256SUMS`，通过后执行 `sudo apt install ./wingfind_*_amd64.deb`。通过应用菜单或 `fastfind-ui` 启动，用 `sudo apt remove fastfind` 卸载。其他 Linux 发行版暂未验收。
 - 卸载前如已开启登录启动，先从安装目录执行 `fastfind login off`，退出窗口和常驻服务。卸载保留用户配置与索引。
 
 ## 安装器自动验收

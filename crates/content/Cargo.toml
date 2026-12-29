@@ -3,7 +3,7 @@ name = "fastfind-content"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FastFind content search: Tantivy index, CJK tokenizer, text extraction"
+description = "WingFind content search: Tantivy index, CJK tokenizer, text extraction"
 
 [dependencies]
 fastfind-core = { workspace = true }
