@@ -34,13 +34,6 @@
 //! already saved, `content` commits as it goes, and the daemon's follower picks
 //! up whatever is left. Nothing here is a commitment.
 //!
-//! # Why two scopes and not a folder picker
-//!
-//! A folder picker is a dependency (a native dialog crate) and a fourth kind of
-//! state (the chosen path). `fastfind index <path>` already covers the case, and
-//! the two scopes here are the two answers a person actually has: my files, or
-//! the whole disk. Anything else is a shell command by definition.
-//!
 //! # Why progress comes from stderr of a child process
 //!
 //! Because there is no daemon yet — that is what "no index" means. The indexer
@@ -64,22 +57,47 @@ pub enum Scope {
     /// `/`. Needs Full Disk Access, or the index is missing every directory the
     /// system protects — including, for most people, the interesting ones.
     WholeDisk,
+    AllVolumes,
+}
+
+/// The CLI accepts either a specific root or all eligible mounted volumes.
+pub enum IndexTarget {
+    Root(PathBuf),
+    AllVolumes,
 }
 
 impl Scope {
-    pub fn root(self, home: Option<&Path>) -> Option<PathBuf> {
-        match self {
-            Scope::Home => home.map(|h| h.to_path_buf()),
-            // The root of the boot volume, not `/Volumes/...`: the walk follows
-            // the same tree the Finder shows.
-            Scope::WholeDisk => Some(PathBuf::from(std::path::MAIN_SEPARATOR.to_string())),
+    pub fn default_for_platform() -> Self {
+        if cfg!(windows) {
+            Self::AllVolumes
+        } else {
+            Self::Home
         }
+    }
+
+    fn choices() -> [Self; 2] {
+        if cfg!(windows) {
+            [Self::AllVolumes, Self::Home]
+        } else {
+            [Self::Home, Self::WholeDisk]
+        }
+    }
+
+    pub fn target(self, home: Option<&Path>) -> Option<IndexTarget> {
+        Some(match self {
+            Scope::Home => IndexTarget::Root(home?.to_path_buf()),
+            Scope::WholeDisk => {
+                IndexTarget::Root(PathBuf::from(std::path::MAIN_SEPARATOR.to_string()))
+            }
+            Scope::AllVolumes => IndexTarget::AllVolumes,
+        })
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Scope::Home => t(Key::ScopeHomeLabel),
             Scope::WholeDisk => t(Key::ScopeDiskLabel),
+            Scope::AllVolumes => t(Key::ScopeVolumesLabel),
         }
     }
 
@@ -87,6 +105,7 @@ impl Scope {
         match self {
             Scope::Home => t(Key::ScopeHomeDetail),
             Scope::WholeDisk => t(Key::ScopeDiskDetail),
+            Scope::AllVolumes => t(Key::ScopeVolumesDetail),
         }
     }
 }
@@ -113,6 +132,17 @@ pub struct ContentProgress {
     pub indexed: u64,
     pub total: u64,
     pub ms: u128,
+}
+
+impl ContentProgress {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            considered: self.considered + other.considered,
+            indexed: self.indexed + other.indexed,
+            total: self.total + other.total,
+            ms: self.ms + other.ms,
+        }
+    }
 }
 
 /// Which of the two passes the panel is showing.
@@ -209,35 +239,56 @@ pub fn parse_content_progress(line: &str) -> Option<ContentProgress> {
 
 /// The argv that builds the content index once the names are in.
 ///
-/// `--yes` because both scopes resolve to the whole index — the index root is
-/// the scope root, so the range is `0..len` and `content` would otherwise stop
-/// and ask a question on a terminal that does not exist. `--progress` because
-/// this is the pass with a denominator.
+/// Select the individual volume's index and confirm that the whole volume
+/// can be processed without an interactive terminal.
 pub fn argv_content(db: &Path, root: &Path) -> Vec<String> {
     vec![
-        "content".to_string(),
+        "content".into(),
+        "--volume".into(),
         root.to_string_lossy().into_owned(),
-        "--db".to_string(),
+        "--db".into(),
         db.to_string_lossy().into_owned(),
-        "--yes".to_string(),
-        "--progress".to_string(),
+        "--yes".into(),
+        "--progress".into(),
     ]
 }
 
-/// The argv that builds the index for `scope`.
-///
-/// Split out and tested: the argument list is the whole contract between this
-/// window and the binary beside it, and a wrong one fails at the worst possible
-/// moment — the first run, on a machine whose owner has no terminal to read the
-/// error in.
-pub fn argv(db: &Path, root: &Path) -> Vec<String> {
+fn argv(db: &Path, target: &IndexTarget) -> Vec<String> {
     vec![
-        "index".to_string(),
-        root.to_string_lossy().into_owned(),
-        "--db".to_string(),
+        "index".into(),
+        match target {
+            IndexTarget::Root(root) => root.to_string_lossy().into_owned(),
+            IndexTarget::AllVolumes => "--all".into(),
+        },
+        "--db".into(),
         db.to_string_lossy().into_owned(),
-        "--progress".to_string(),
+        "--progress".into(),
     ]
+}
+
+impl IndexTarget {
+    fn content_roots(&self, db: &Path) -> Vec<PathBuf> {
+        match self {
+            Self::Root(root) => vec![root.clone()],
+            Self::AllVolumes => fastfind_app::paths::indexed_volumes(db)
+                .into_iter()
+                .map(|(_, root)| root)
+                .filter(|root| root.is_dir())
+                .collect(),
+        }
+    }
+
+    pub fn can_resume_content(&self, db: &Path) -> bool {
+        match self {
+            Self::Root(root) => {
+                let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                fastfind_app::paths::indexed_volumes(db)
+                    .iter()
+                    .any(|(_, indexed)| *indexed == root)
+            }
+            Self::AllVolumes => !self.content_roots(db).is_empty(),
+        }
+    }
 }
 
 /// What the worker thread tells the window.
@@ -263,7 +314,7 @@ pub fn run(bin: &Path, db: &Path, root: &Path, content: bool, tx: async_channel:
     run_cancellable(
         bin,
         db,
-        root,
+        &IndexTarget::Root(root.to_path_buf()),
         content,
         false,
         tx,
@@ -274,7 +325,7 @@ pub fn run(bin: &Path, db: &Path, root: &Path, content: bool, tx: async_channel:
 pub fn run_cancellable(
     bin: &Path,
     db: &Path,
-    root: &Path,
+    target: &IndexTarget,
     content: bool,
     resume_content: bool,
     tx: async_channel::Sender<Event>,
@@ -283,27 +334,47 @@ pub fn run_cancellable(
     let result = (|| {
         if !resume_content {
             let mut cmd = Command::new(bin);
-            cmd.args(argv(db, root));
+            cmd.args(argv(db, target));
+            let mut diagnostic = String::new();
             let status = crate::job_process::run(&mut cmd, cancel, |line| {
-                parse_progress(line).is_none_or(|p| tx.send_blocking(Event::Progress(p)).is_ok())
+                if let Some(progress) = parse_progress(line) {
+                    tx.send_blocking(Event::Progress(progress)).is_ok()
+                } else {
+                    if !line.trim().is_empty() {
+                        diagnostic = line.trim().to_owned();
+                    }
+                    true
+                }
             })?;
             if !status.success() {
-                return Err(tf(Key::IndexerExited, &[&status.to_string()]));
+                let message = tf(Key::IndexerExited, &[&status.to_string()]);
+                return Err(if diagnostic.is_empty() {
+                    message
+                } else {
+                    format!("{message} · {diagnostic}")
+                });
             }
         }
         if content {
             tx.send_blocking(Event::Phase(Phase::Content))
                 .map_err(|_| crate::job_process::cancelled().to_string())?;
-            let mut cmd = Command::new(bin);
-            cmd.args(argv_content(db, root));
-            let result = crate::job_process::run(&mut cmd, cancel, |line| {
-                parse_content_progress(line)
-                    .is_none_or(|p| tx.send_blocking(Event::ContentProgress(p)).is_ok())
-            });
-            match result {
-                Ok(status) if status.success() => {}
-                Ok(status) => return Err(tf(Key::TextPassExited, &[&status.to_string()])),
-                Err(reason) => return Err(tf(Key::TextPassFailed, &[&reason])),
+            let mut completed = ContentProgress::default();
+            for root in target.content_roots(db) {
+                let mut cmd = Command::new(bin);
+                cmd.args(argv_content(db, &root));
+                let mut last = ContentProgress::default();
+                let result = crate::job_process::run(&mut cmd, cancel, |line| {
+                    parse_content_progress(line).is_none_or(|p| {
+                        last = p;
+                        tx.send_blocking(Event::ContentProgress(completed.plus(p)))
+                            .is_ok()
+                    })
+                });
+                match result {
+                    Ok(status) if status.success() => completed = completed.plus(last),
+                    Ok(status) => return Err(tf(Key::TextPassExited, &[&status.to_string()])),
+                    Err(reason) => return Err(tf(Key::TextPassFailed, &[&reason])),
+                }
             }
         }
         Ok(())
@@ -453,7 +524,7 @@ pub fn content_label() -> &'static str {
 pub fn render(
     panel: &Panel,
     palette: crate::appearance::Palette,
-    root: Option<&Path>,
+    target: Option<&IndexTarget>,
     // `Rc<dyn Fn>` rather than a generic: there are two scope buttons and the
     // callback is shared between them, and GPUI's own listeners are not `Clone`
     // — so a generic `+ Clone` bound cannot be satisfied by the thing the view
@@ -463,58 +534,55 @@ pub fn render(
     on_start: impl Fn(&mut Window, &mut App) + 'static,
     on_privacy: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let root_line = root
-        .map(|r| r.display().to_string())
-        .unwrap_or_else(|| t(Key::NoHomeDirectory).to_string());
+    let root_line = match target {
+        Some(IndexTarget::Root(root)) => root.display().to_string(),
+        Some(IndexTarget::AllVolumes) => t(Key::ScopeVolumesLabel).to_string(),
+        None => t(Key::NoHomeDirectory).to_string(),
+    };
 
     let mut scopes = div().flex().flex_row().gap_2();
-    for scope in [Scope::Home, Scope::WholeDisk] {
+    for (index, scope) in Scope::choices().into_iter().enumerate() {
         let selected = panel.scope == scope;
         let on_scope = std::rc::Rc::clone(&on_scope);
         scopes = scopes.child(
-            super::control(
-                ("scope", scope as usize),
-                scope.label(),
-                panel.running,
-                palette,
-            )
-            .when(scope == Scope::Home && panel.failed.is_none(), |b| {
-                if let Some(focus) = &panel.entry_focus {
-                    b.track_focus(focus)
+            super::control(("scope", index), scope.label(), panel.running, palette)
+                .when(index == 0 && panel.failed.is_none(), |b| {
+                    if let Some(focus) = &panel.entry_focus {
+                        b.track_focus(focus)
+                    } else {
+                        b
+                    }
+                })
+                .h_auto()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(if selected {
+                    palette.accent
                 } else {
-                    b
-                }
-            })
-            .h_auto()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .flex_1()
-            .min_w_0()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(if selected {
-                palette.accent
-            } else {
-                palette.border
-            })
-            .bg(if selected {
-                palette.selected
-            } else {
-                palette.surface
-            })
-            .cursor_pointer()
-            .on_click(move |_, window, cx| on_scope(scope, window, cx))
-            // The accessible name is the visible one: a test that looks
-            // for "The whole disk" is then looking at what a person sees,
-            // not at an id nobody can read.
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.subtle)
-                    .child(scope.detail()),
-            ),
+                    palette.border
+                })
+                .bg(if selected {
+                    palette.selected
+                } else {
+                    palette.surface
+                })
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_scope(scope, window, cx))
+                // The accessible name is the visible one: a test that looks
+                // for "The whole disk" is then looking at what a person sees,
+                // not at an id nobody can read.
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.subtle)
+                        .child(scope.detail()),
+                ),
         );
     }
 
@@ -754,12 +822,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn all_volumes_builds_names_once_and_content_for_each_online_index() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("db");
+        let bin = temp.path().join("fastfind");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$1 $2" in
+    "index --all")
+        echo 'progress files=10 dirs=2 ms=5' >&2
+        ;;
+    "content --volume")
+        case "$3" in
+            */one) echo 'progress considered=3 indexed=2 total=3 ms=9' >&2 ;;
+            */two) echo 'progress considered=4 indexed=3 total=4 ms=7' >&2 ;;
+            *) exit 65 ;;
+        esac
+        ;;
+    *) exit 64 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["one", "two", "offline"] {
+            let root = temp.path().join(name);
+            if name != "offline" {
+                std::fs::create_dir(&root).unwrap();
+            }
+            let dir = fastfind_app::paths::volume_dir(&db, &root);
+            let native = fastfind_app::paths::native_dir(&dir);
+            fastfind_app::paths::write_root(&dir, &root);
+            std::fs::write(native.join("snapshot.bin"), []).unwrap();
+        }
+
+        let (tx, rx) = async_channel::unbounded();
+        run_cancellable(
+            &bin,
+            &db,
+            &IndexTarget::AllVolumes,
+            true,
+            false,
+            tx,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert!(matches!(rx.try_recv().unwrap(), Event::Progress(_)));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::Phase(Phase::Content)
+        ));
+        assert!(matches!(rx.try_recv().unwrap(), Event::ContentProgress(p) if p.total == 3));
+        assert!(matches!(rx.try_recv().unwrap(), Event::ContentProgress(p)
+            if p.considered == 7 && p.indexed == 5 && p.total == 7 && p.ms == 16));
+        assert!(matches!(rx.try_recv().unwrap(), Event::Finished));
+    }
+
     /// The argument list is the entire contract with the binary next to this
     /// app. A wrong one fails on the first run, on a machine whose owner has no
     /// terminal to read the error in.
     #[test]
     fn the_indexer_is_asked_for_progress() {
-        let argv = argv(Path::new("/tmp/db"), Path::new("/Users/alice"));
+        let argv = argv(
+            Path::new("/tmp/db"),
+            &IndexTarget::Root("/Users/alice".into()),
+        );
         assert_eq!(
             argv,
             vec!["index", "/Users/alice", "--db", "/tmp/db", "--progress",]
@@ -767,17 +898,23 @@ mod tests {
     }
 
     #[test]
-    fn the_two_scopes_point_at_two_different_trees() {
+    fn default_scope_matches_the_platform_and_routes_to_the_indexer() {
         let home = Path::new("/Users/alice");
-        assert_eq!(Scope::Home.root(Some(home)), Some(home.to_path_buf()));
+        let db = Path::new("/tmp/db");
+        let target = Scope::default_for_platform().target(Some(home)).unwrap();
         assert_eq!(
-            Scope::WholeDisk.root(Some(home)),
-            Some(PathBuf::from(std::path::MAIN_SEPARATOR.to_string()))
+            argv(db, &target)[1],
+            if cfg!(windows) {
+                "--all"
+            } else {
+                "/Users/alice"
+            }
         );
-        // No home, no home scope: guessing `/` for "my files" would index the
-        // whole disk on a machine that has no HOME, which is not what was
-        // clicked.
-        assert_eq!(Scope::Home.root(None), None);
+        assert_eq!(
+            argv(db, &Scope::AllVolumes.target(None).unwrap()),
+            ["index", "--all", "--db", "/tmp/db", "--progress"]
+        );
+        assert!(Scope::Home.target(None).is_none());
     }
 
     #[test]
@@ -901,6 +1038,7 @@ mod tests {
             argv_content(Path::new("/tmp/db"), Path::new("/Users/alice")),
             vec![
                 "content",
+                "--volume",
                 "/Users/alice",
                 "--db",
                 "/tmp/db",

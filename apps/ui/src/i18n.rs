@@ -778,6 +778,21 @@ define_strings! {
         "Documentos e pastas no seu diretório pessoal.",
         "المستندات والمجلدات في دليلك المنزلي.",
     ],
+    ScopeVolumesLabel => [
+        "All mounted drives", "所有已挂载卷", "所有已掛載磁碟", "マウント済みドライブ", "탑재된 모든 드라이브",
+        "Alle eingebundenen Laufwerke", "Tous les lecteurs montés", "Todas las unidades montadas",
+        "Todas as unidades montadas", "كل محركات الأقراص المثبتة",
+    ],
+    ScopeVolumesDetail => [
+        "Index every mounted drive FastFind can read.", "索引 FastFind 可读取的所有已挂载卷。",
+        "索引 FastFind 可讀取的所有已掛載磁碟。", "FastFind が読み取れるマウント済みドライブをすべて索引化します。",
+        "FastFind에서 읽을 수 있는 모든 탑재된 드라이브를 인덱싱합니다.",
+        "Alle eingebundenen Laufwerke indizieren, die FastFind lesen kann.",
+        "Indexer tous les lecteurs montés que FastFind peut lire.",
+        "Indexa todas las unidades montadas que FastFind puede leer.",
+        "Indexe todas as unidades montadas que o FastFind pode ler.",
+        "فهرسة جميع محركات الأقراص المثبتة التي يستطيع FastFind قراءتها.",
+    ],
     ScopeDiskLabel => [
         "The whole disk", "整块磁盘", "整顆磁碟", "ディスク全体", "전체 디스크",
         "Die gesamte Festplatte", "Tout le disque", "Todo el disco", "O disco inteiro",

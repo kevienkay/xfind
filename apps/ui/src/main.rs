@@ -636,7 +636,7 @@ impl FastFind {
                 Some(first_run::Panel {
                     scroll: gpui_kit::ScrollHandle::new(),
                     entry_focus: Some(cx.focus_handle()),
-                    scope: first_run::Scope::Home,
+                    scope: first_run::Scope::default_for_platform(),
                     content: false,
                     phase: first_run::Phase::Names,
                     progress: None,
@@ -727,7 +727,13 @@ impl FastFind {
             if panel.running {
                 return;
             }
-            panel.scope = scope;
+            if panel.scope != scope {
+                panel.phase = first_run::Phase::Names;
+                panel.failed = None;
+                panel.progress = None;
+                panel.content_progress = None;
+                panel.scope = scope;
+            }
             cx.notify();
         }
     }
@@ -759,7 +765,7 @@ impl FastFind {
         if panel.running {
             return;
         }
-        let Some(root) = panel.scope.root(fastfind_app::paths::home().as_deref()) else {
+        let Some(target) = panel.scope.target(fastfind_app::paths::home().as_deref()) else {
             panel.failed = Some(t(Key::NoHomeDirectory).into());
             cx.notify();
             return;
@@ -768,10 +774,8 @@ impl FastFind {
         panel.failed = None;
         panel.progress = None;
         panel.content_progress = None;
-        let resume_content = panel.phase == first_run::Phase::Content
-            && fastfind_app::paths::indexed_volumes(&self.db)
-                .iter()
-                .any(|(_, indexed)| indexed == &root.canonicalize().unwrap_or(root.clone()));
+        let resume_content =
+            panel.phase == first_run::Phase::Content && target.can_resume_content(&self.db);
         if !resume_content {
             panel.phase = first_run::Phase::Names;
         }
@@ -797,7 +801,7 @@ impl FastFind {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.first_run_cancel = Some(cancel.clone());
         std::thread::spawn(move || {
-            first_run::run_cancellable(&bin, &db, &root, content, resume_content, tx, &cancel)
+            first_run::run_cancellable(&bin, &db, &target, content, resume_content, tx, &cancel)
         });
         cx.notify();
     }
@@ -1597,7 +1601,7 @@ impl FastFind {
         // there is nothing to search, so a search box above a panel that says
         // so is a field that swallows keystrokes and answers nothing.
         let first_run_panel = self.first_run.as_ref().map(|panel| {
-            let scope_root = panel.scope.root(fastfind_app::paths::home().as_deref());
+            let target = panel.scope.target(fastfind_app::paths::home().as_deref());
             let on_scope = cx.listener(|this, scope: &first_run::Scope, _window, cx| {
                 this.choose_scope(*scope, cx)
             });
@@ -1608,7 +1612,7 @@ impl FastFind {
             first_run::render(
                 panel,
                 palette,
-                scope_root.as_deref(),
+                target.as_ref(),
                 std::rc::Rc::new(move |scope, window, cx| on_scope(&scope, window, cx)),
                 move |window, cx| on_content(&(), window, cx),
                 move |window, cx| on_start(&(), window, cx),
@@ -4221,7 +4225,11 @@ mod onboarding_keyboard {
         vx.update(|window, cx| view.update(cx, |view, cx| view.focus_input(window, cx)));
         vx.update(|window, cx| window.render_frame(cx));
         assert_eq!(
-            vx.update(|window, _| window.find_by_label("My files").focused()),
+            vx.update(|window, _| {
+                window
+                    .find_by_label(first_run::Scope::default_for_platform().label())
+                    .focused()
+            }),
             Some(true)
         );
         vx.simulate_keystrokes("tab tab");

@@ -133,7 +133,9 @@ pub fn volumes() -> Vec<Volume> {
     let mut out = imp::enumerate();
     out.retain(|v| {
         let mount = v.root.to_string_lossy();
-        worth_indexing(&v.fs) && !is_system_internal(&mount) && !is_symlink(&v.root)
+        worth_indexing(&v.fs)
+            && !is_system_internal(&mount)
+            && (cfg!(windows) || !is_symlink(&v.root))
     });
     out.sort_by(|a, b| {
         let a_root = a.root.to_string_lossy() == "/";
@@ -287,33 +289,97 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::Volume;
-    use std::path::PathBuf;
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
+        GetVolumePathNamesForVolumeNameW,
+    };
 
     pub fn enumerate() -> Vec<Volume> {
-        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
-        let mask = unsafe { GetLogicalDrives() };
         let mut out = Vec::new();
-        for i in 0..26u32 {
-            if mask & (1 << i) == 0 {
-                continue;
+        let mut drive_aliases = BTreeSet::new();
+        // Query the mount manager for volumes with folder mount points as
+        // well as drive letters. Each volume may have several names.
+        let mut name = [0u16; 64];
+        if let Ok(handle) = unsafe { FindFirstVolumeW(&mut name) } {
+            loop {
+                let mut mounts = mount_paths(&name);
+                mounts.sort_unstable_by(|a, b| {
+                    crate::ntfs::drive_root(a)
+                        .is_none()
+                        .cmp(&crate::ntfs::drive_root(b).is_none())
+                        .then_with(|| a.cmp(b))
+                });
+                if let Some(volume) = mounts.iter().find_map(|path| indexable_volume(path)) {
+                    drive_aliases.extend(mounts.iter().filter_map(|p| crate::ntfs::drive_root(p)));
+                    out.push(volume);
+                }
+                if unsafe { FindNextVolumeW(handle, &mut name) }.is_err() {
+                    break;
+                }
             }
+            // The enumeration handle is distinct from a file handle.
+            let _ = unsafe { FindVolumeClose(handle) };
+        }
+        // Include mapped drives, which need not appear in the local mount
+        // manager, and keep drive-letter discovery if its enumeration fails.
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
             let letter = (b'A' + i as u8) as char;
-            let root = PathBuf::from(format!("{letter}:\\"));
-            // A drive that cannot be queried is a card reader with no card in
-            // it: mounted as a letter, with no filesystem behind it.
-            let Some((fs, total, free, external, read_only)) = super::windows_info(&root) else {
-                continue;
-            };
-            out.push(Volume {
-                root,
-                fs,
-                total_bytes: total,
-                free_bytes: free,
-                read_only,
-                external,
-            });
+            if mask & (1 << i) != 0 && !drive_aliases.contains(&letter) {
+                let path = PathBuf::from(format!("{letter}:\\"));
+                if let Some(volume) = indexable_volume(&path) {
+                    out.push(volume);
+                }
+            }
         }
         out
+    }
+
+    fn mount_paths(volume_name: &[u16; 64]) -> Vec<PathBuf> {
+        let mut paths = vec![0; 260];
+        let mut needed = 0;
+        // FindFirstVolumeW and FindNextVolumeW supply a NUL-terminated GUID path.
+        let name = PCWSTR(volume_name.as_ptr());
+        let get_paths = |paths: &mut [u16], needed: &mut u32| unsafe {
+            GetVolumePathNamesForVolumeNameW(name, Some(paths), needed)
+        };
+        if get_paths(&mut paths, &mut needed).is_err() {
+            if needed as usize <= paths.len() {
+                return Vec::new();
+            }
+            paths.resize(needed as usize, 0);
+            if get_paths(&mut paths, &mut needed).is_err() {
+                return Vec::new();
+            }
+        }
+        paths
+            .split(|&value| value == 0)
+            .take_while(|path| !path.is_empty())
+            .map(|path| PathBuf::from(OsString::from_wide(path)))
+            .collect()
+    }
+
+    fn indexable_volume(root: &Path) -> Option<Volume> {
+        let (fs, total_bytes, free_bytes, external, read_only) = super::windows_info(root)?;
+        if !super::worth_indexing(&fs)
+            || super::is_symlink(root)
+            || std::fs::read_dir(root).is_err()
+        {
+            return None;
+        }
+        Some(Volume {
+            root: root.to_path_buf(),
+            fs,
+            total_bytes,
+            free_bytes,
+            external,
+            read_only,
+        })
     }
 }
 
