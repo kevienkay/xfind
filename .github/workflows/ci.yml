@@ -21,13 +21,9 @@ env:
 # Linux and Windows run on every push. macOS runs nightly, on demand, and on a
 # push that touches code only macOS can exercise — the `changes` job below.
 #
-# This repository is only intermittently granted a macOS runner: a queued macOS
-# job is cancelled after fifteen minutes, and a cancelled job fails the whole
-# run. On 2026-12-02 that happened on three consecutive pushes — five green jobs
-# and one that never started, so the badge said "broken" while nothing was.
-# Merging the test and smoke matrices into one job per OS (which is also why the
-# steps below are a single list) reduced the contention but could not fix a
-# starved queue.
+# Desktop UI needs an ARM64 runner to build and verify the Apple Silicon DMG.
+# The engine tests use Intel macOS so the two workflows draw from different
+# runner pools. A job cancelled while waiting for a runner fails its workflow.
 #
 # macOS is the machine this is developed on, so it is exercised on every local
 # `cargo test`; CI's job is to catch what local runs cannot, and that is Windows
@@ -35,12 +31,7 @@ env:
 # `cargo check --target x86_64-pc-windows-msvc`). The corollary is that a push
 # should not spend a scarce macOS runner on code Linux and Windows already run.
 #
-# Skipping it on unrelated pushes is safe only because the nightly run is the
-# backstop: a path the filter misses is covered within a day. The nightly is not
-# a guarantee — on 2026-12-08 it queued for fifteen minutes, never got a runner,
-# and was cancelled with zero steps run — but every macOS job that does not
-# queue makes the ones that do more likely to start, which is the other reason
-# to skip.
+# The nightly run covers paths that the push filter misses.
 jobs:
   # Decides whether the macOS job is worth a runner. Deliberately a separate job
   # rather than a `paths:` filter on the workflow: that would skip Linux and
@@ -530,8 +521,9 @@ jobs:
           ./"$BIN" bench --db "$DB" -n 300
 
   macos:
+    # Keep the existing check name when changing the runner pool.
     name: ci / macos-latest
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.macos == 'true'
