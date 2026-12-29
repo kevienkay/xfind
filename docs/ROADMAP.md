@@ -1,5 +1,18 @@
 # FastFind 项目状态与下一步计划
 
+## 2026-12-29 本地开发进度
+
+| 范围 | 本轮实现 | 尚待验证或实现 |
+|---|---|---|
+| Windows 索引 | 整卷和子目录分流、原始卷权限回退、同盘排除、隐藏属性和联接点、基础记录多名称、USN 追赶更新元数据 | Windows 实盘 CI、普通用户可用的受限索引服务、扩展记录、带排除规则时的整卷加速 |
+| 三平台搜索 | 路径和扩展名集合、正则与日期范围、跨卷排序、文件名收藏和会话记录、一次添加多个目录、缺失根目录的离线搜索与原路径恢复后的重新监听 | 超过单卷一万条后的深分页、真实移动盘拔插及盘符复用识别 |
+| 桌面文件操作 | 连续和非连续选择、复制路径、复制文件、同卷移动、F2 重命名、可切换的文本和文档预览 | 原生拖放、系统回收站、目录与跨卷移动、Windows 和 Linux 图形桌面验证 |
+| 文档搜索 | Windows、Linux 引入 PDF 文本层解析，复用隔离子进程、页码预览与失败状态。macOS 保留 PDFKit | 真实 Windows 和 Linux 安装包验收、扫描件 OCR、更多 Office 格式 |
+
+本轮在 macOS 上通过 355 项后端测试和 71 项桌面测试。两种 PDF 解析器均通过 12 项合成查询的首位命中与定位检查，1,001 份文档逐页确认无重复或遗漏。macOS 应用包通过临时目录中的首次安装、启动、升级保留配置和索引、卸载检查。离线接回用双目录模拟，尚未使用真实移动盘。
+
+`cargo +stable build -p fastfind --features fastfind-content/portable-pdf --locked` 可在 macOS 选择与 Windows 和 Linux 相同的 PDF 解析器，随后运行 `python3 scripts/verify-documents.py --quality --cli target/debug/fastfind`。Windows 和 Linux 目标的后端交叉检查只验证编译。下方历史 CI 记录对应较早版本。
+
 ## 2026-12-27 评估
 
 `main` 的 `298d892` 已通过三平台后端和桌面 CI。Windows 文档搜索、便携包和守护进程验收通过。Ubuntu 的便携包和 X11 窗口验收也已通过。Windows EXE 和 Ubuntu DEB 均通过安装、搜索、卸载检查并已上传。[后端 CI](https://github.com/kevienkay/xfind/actions/runs/51953107237) · [Desktop UI](https://github.com/kevienkay/xfind/actions/runs/51953107111)

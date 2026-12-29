@@ -6,6 +6,8 @@ license.workspace = true
 description = "FastFind search core: in-memory file table, name index, query engine"
 
 [dependencies]
+regex = "1"
+chrono = {version = "0.4", default-features = false, features = ["clock"]}
 memmap2 = { version = "0.9.12", optional = true }
 tempfile = { version = "3.27.0", optional = true }
 

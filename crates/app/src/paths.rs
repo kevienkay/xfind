@@ -48,9 +48,50 @@ pub fn slug(path: &Path) -> String {
     }
 }
 
+// Keep the spelling used for I/O intact. Only compare drive aliases and
+// calculate the index key using the spelling without the Win32 long prefix.
+#[cfg(windows)]
+fn root_key(root: &Path) -> PathBuf {
+    let raw = root.to_string_lossy().replace('/', "\\");
+    let mut path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+    };
+    if path.as_bytes().get(1) == Some(&b':') {
+        path[..1].make_ascii_uppercase();
+    }
+    PathBuf::from(path)
+}
+
+#[cfg(not(windows))]
+fn root_key(root: &Path) -> &Path {
+    root
+}
+
 /// The per-root directory inside a database.
 pub fn volume_dir(db: &Path, root: &Path) -> PathBuf {
-    db.join(slug(root))
+    let key = root_key(root);
+    let root: &Path = key.as_ref();
+    let name = slug(root);
+    let legacy = db.join(&name);
+    let raw = root.as_os_str().as_encoded_bytes();
+    // The readable slug discards punctuation and non-ASCII names and
+    // truncates long paths. Never alias two such roots. Keep existing
+    // installations addressable without renaming directories under a daemon.
+    let ambiguous = raw.len() > 64
+        || raw
+            .iter()
+            .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'/' | b'\\' | b':' | b'?'));
+    match read_root(&legacy) {
+        Some(previous) if root_key(&previous) == root => return legacy,
+        None if !ambiguous || has_native(&legacy) => return legacy,
+        _ => {}
+    }
+    let digest = raw.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    db.join(format!("{}-{digest:016x}", &name[..name.len().min(47)]))
 }
 
 /// Directory holding the native index for one volume.
@@ -131,7 +172,13 @@ pub fn indexed_volumes(db: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// recently built one.
 pub fn find_index_dir(db: &Path, volume: Option<&str>) -> PathBuf {
     if let Some(v) = volume {
-        return db.join(slug(Path::new(v)));
+        let path = Path::new(v);
+        let root = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let dir = volume_dir(db, &root);
+        if has_native(&dir) {
+            return dir;
+        }
+        return volume_dir(db, path);
     }
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     if let Ok(rd) = std::fs::read_dir(db) {
@@ -179,6 +226,25 @@ pub fn home() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn drive_aliases_share_an_index_even_with_a_stored_root() {
+        let db = std::env::temp_dir().join(format!("ff-win-drive-{}", std::process::id()));
+        for path in [r"C:\", r"C:\合同", r"\\server\share\合同"] {
+            let root = Path::new(path);
+            let dir = volume_dir(&db, root);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_root(&dir, root);
+            let long = if let Some(unc) = path.strip_prefix(r"\\") {
+                format!(r"\\?\UNC\{unc}")
+            } else {
+                format!(r"\\?\{path}")
+            };
+            assert_eq!(dir, volume_dir(&db, Path::new(&long)));
+        }
+        std::fs::remove_dir_all(db).unwrap();
+    }
+
     #[test]
     fn slugs_are_stable_and_bounded() {
         assert_eq!(slug(Path::new("/Users/alice")), "Users_alice");
@@ -187,6 +253,26 @@ mod tests {
         // Separator runs collapse, so `a//b` and `a/b` name the same index.
         assert_eq!(slug(Path::new("/a//b")), "a_b");
         assert!(slug(Path::new(&"/x".repeat(200))).len() <= 64);
+    }
+
+    #[test]
+    fn distinct_roots_with_lossy_slugs_keep_independent_indexes() {
+        let db = std::env::temp_dir().join(format!("ff-roots-{}", std::process::id()));
+        let a = Path::new("/data/合同");
+        let b = Path::new("/data/文档");
+        assert_eq!(slug(a), slug(b));
+        assert_ne!(volume_dir(&db, a), volume_dir(&db, b));
+        let long = "/long".repeat(30);
+        assert_ne!(
+            volume_dir(&db, Path::new(&format!("{long}/a"))),
+            volume_dir(&db, Path::new(&format!("{long}/b")))
+        );
+        let legacy = db.join(slug(a));
+        std::fs::create_dir_all(&legacy).unwrap();
+        write_root(&legacy, a);
+        assert_eq!(volume_dir(&db, a), legacy);
+        assert_ne!(volume_dir(&db, b), legacy);
+        std::fs::remove_dir_all(db).unwrap();
     }
 
     #[test]

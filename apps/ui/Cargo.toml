@@ -6,6 +6,8 @@ license.workspace = true
 description = "FastFind desktop window: a search box over the daemon"
 
 [dependencies]
+tempfile="3"
+chrono = {version="0.4", default-features=false, features=["clock"]}
 # GPUI and a component library on top of it: a text field that handles IME and
 # selection, and a list that renders only the rows on screen.
 #

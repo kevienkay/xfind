@@ -26,7 +26,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+# Exercise the Windows/Linux reader on macOS in integration tests.
+[features]
+portable-pdf = ["dep:pdf-extract"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+pdf-extract = "0.12.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
+pdf-extract = { version = "0.12.1", optional = true }
 libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData"] }

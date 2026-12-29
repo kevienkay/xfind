@@ -227,6 +227,22 @@ macro_rules! define_strings {
 
 define_strings! {
     // ---- search window -------------------------------------------------
+    Searches => ["Searches","常用搜索","常用搜尋","検索履歴","검색 목록","Suchen","Recherches","Búsquedas","Pesquisas","عمليات البحث"],
+    BookmarkSearch => ["Bookmark search","收藏当前搜索","收藏目前搜尋","検索を保存","검색 저장","Suche speichern","Ajouter aux favoris","Guardar búsqueda","Salvar pesquisa","حفظ البحث"],
+    Unbookmark => ["Remove bookmark","取消收藏","取消收藏","お気に入りから削除","북마크 삭제","Lesezeichen entfernen","Retirer des favoris","Quitar favorito","Remover favorito","إزالة الإشارة"],
+    ClearRecent => ["Clear recent searches","清除本次搜索历史","清除本次搜尋記錄","履歴を消去","최근 검색 지우기","Verlauf löschen","Effacer l’historique","Borrar historial","Limpar histórico","مسح السجل"],
+    BrowseFiles => ["Browse all files","浏览全部文件","瀏覽全部檔案","すべてのファイル","모든 파일","Alle Dateien","Tous les fichiers","Todos los archivos","Todos os arquivos","جميع الملفات"],
+    SortName => ["Name","名称","名稱","名前","이름","Name","Nom","Nombre","Nome","الاسم"],
+    SortPath => ["Path","路径","路徑","パス","경로","Pfad","Chemin","Ruta","Caminho","المسار"],
+    SortSize => ["Size","大小","大小","サイズ","크기","Größe","Taille","Tamaño","Tamanho","الحجم"],
+    SortTime => ["Modified","修改时间","修改時間","更新日時","수정일","Geändert","Modifié","Modificado","Modificado","التعديل"],
+    SortExt => ["Ext.","扩展名","副檔名","拡張子","확장자","Endung","Ext.","Ext.","Ext.","الامتداد"],
+    CopyFilesTo => ["Copy to…","复制到…","複製到…","コピー先…","복사 위치…","Kopieren nach…","Copier vers…","Copiar a…","Copiar para…","نسخ إلى…"],
+    RenameFile => ["Rename or move…","重命名或移动…","重新命名或移動…","名前変更・移動…","이름 바꾸기 또는 이동…","Umbenennen oder verschieben…","Renommer ou déplacer…","Renombrar o mover…","Renomear ou mover…","إعادة تسمية أو نقل…"],
+    MoveFilesTo => ["Move to…","移动到…","移動到…","移動先…","이동 위치…","Verschieben nach…","Déplacer vers…","Mover a…","Mover para…","نقل إلى…"],
+    MoveDone => ["Moved","已移动","已移動","移動済み","이동됨","Verschoben","Déplacé","Movido","Movido","تم النقل"],
+    CopyDone => ["Copied","已复制","已複製","コピー済み","복사됨","Kopiert","Copié","Copiado","Copiado","تم النسخ"],
+    LoadedRows => ["Select loaded","选中已加载项","選取已載入項目","読込済みを選択","로드된 항목 선택","Geladene auswählen","Sélectionner les éléments chargés","Seleccionar cargados","Selecionar carregados","تحديد العناصر المحمّلة"],
     SearchPlaceholder => [
         "Search files…", "搜索文件…", "搜尋檔案…", "ファイルを検索…", "파일 검색…",
         "Dateien suchen…", "Rechercher des fichiers…", "Buscar archivos…",
@@ -647,6 +663,8 @@ define_strings! {
         "Could not load changes. Try reloading.", "无法加载变化，请重试。", "無法載入變更，請重試。", "変更を読み込めません。再試行してください。", "변경 사항을 불러올 수 없습니다. 다시 시도하세요.",
         "Laden fehlgeschlagen. Bitte erneut versuchen.", "Chargement impossible. Réessayez.", "Error de carga. Reinténtalo.", "Falha ao carregar. Tente novamente.", "تعذر التحميل. حاول مرة أخرى.",
     ],
+    PreviewFile => ["Preview","预览","預覽","プレビュー","미리 보기","Vorschau","Aperçu","Vista previa","Visualizar","معاينة"],
+    NoFilePreview => ["No text preview available","无可用文本预览","無可用文字預覽","テキストプレビューなし","텍스트 미리 보기 없음","Keine Textvorschau verfügbar","Aucun aperçu texte disponible","Sin vista previa de texto","Sem prévia de texto","لا تتوفر معاينة نصية"],
     PreviewMissing => [
         "Preview unavailable. Reload changes.", "无法预览，请重新加载变化。", "無法預覽，請重新載入變更。", "プレビューできません。再読み込みしてください。", "미리 볼 수 없습니다. 새로고침하세요.",
         "Vorschau nicht verfügbar. Bitte neu laden.", "Aperçu indisponible. Actualisez la liste.", "Vista previa no disponible. Recarga la lista.", "Prévia indisponível. Recarregue a lista.", "المعاينة غير متاحة. أعد التحميل.",

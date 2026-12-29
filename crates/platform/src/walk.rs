@@ -14,9 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::Entry;
-use fastfind_core::model::{
-    ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, SIZE_UNKNOWN, TIME_UNKNOWN,
-};
+use fastfind_core::model::{ATTR_REPARSE_POINT, SIZE_UNKNOWN, TIME_UNKNOWN};
 
 #[cfg(unix)]
 fn identity(md: &fs::Metadata, path: &Path) -> (u64, u64) {
@@ -143,21 +141,27 @@ fn identity(_md: &fs::Metadata, _path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(unix)]
-fn is_hidden_name(name: &str) -> bool {
-    name.starts_with('.')
-}
+#[cfg(not(windows))]
+use fastfind_core::{ATTR_DIRECTORY, ATTR_HIDDEN};
 
-#[cfg(windows)]
-fn is_hidden_name(name: &str) -> bool {
-    // The attribute bit is authoritative on Windows; handled via `attrs`.
-    let _ = name;
-    false
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_hidden_name(_name: &str) -> bool {
-    false
+fn entry_attrs(md: &fs::Metadata, name: &str) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = name;
+        md.file_attributes()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut attrs = if md.is_dir() { ATTR_DIRECTORY } else { 0 };
+        if md.file_type().is_symlink() {
+            attrs |= ATTR_REPARSE_POINT;
+        }
+        if name.starts_with('.') {
+            attrs |= ATTR_HIDDEN;
+        }
+        attrs
+    }
 }
 
 pub fn scan(
@@ -174,10 +178,7 @@ pub fn scan(
     // absolute ("/Applications/...") instead of relative ("Applications/...").
     let root_name = root.to_string_lossy().into_owned();
 
-    let mut root_attrs = if root_md.is_dir() { ATTR_DIRECTORY } else { 0 };
-    if is_hidden_name(&root_name) {
-        root_attrs |= ATTR_HIDDEN;
-    }
+    let root_attrs = entry_attrs(&root_md, &root_name);
     cb(&Entry {
         frn: root_id,
         parent_frn: root_id, // self-parent marks it as a root
@@ -255,13 +256,7 @@ pub fn scan(
                 None => continue,
             };
             let is_dir = ft.is_dir();
-            let mut attrs = if is_dir { ATTR_DIRECTORY } else { 0 };
-            if ft.is_symlink() {
-                attrs |= ATTR_REPARSE_POINT;
-            }
-            if is_hidden_name(&name) {
-                attrs |= ATTR_HIDDEN;
-            }
+            let attrs = entry_attrs(&md, &name);
 
             cb(&Entry {
                 frn: id,
@@ -275,7 +270,7 @@ pub fn scan(
 
             if is_dir {
                 report.dirs += 1;
-                if foreign {
+                if foreign || attrs & ATTR_REPARSE_POINT != 0 {
                     report.mounts += 1;
                 } else {
                     stack.push((path, id));
@@ -464,6 +459,10 @@ pub fn catch_up(
                 continue;
             }
         };
+        // A previously traversable directory may now be a junction.
+        if dir != root && entry_attrs(&md, "") & ATTR_REPARSE_POINT != 0 {
+            continue;
+        }
         let (now_id, _) = identity(&md, &dir);
         let mut node = node;
         let mut frn = frn;
@@ -583,16 +582,10 @@ pub fn catch_up(
                 identity(&md, &path)
             };
             let is_dir = md.file_type().is_dir();
-            let mut attrs = if is_dir { ATTR_DIRECTORY } else { 0 };
-            if md.file_type().is_symlink() {
-                attrs |= ATTR_REPARSE_POINT;
-            }
-            if is_hidden_name(&name) {
-                attrs |= ATTR_HIDDEN;
-            }
+            let attrs = entry_attrs(&md, &name);
             alive.insert(id);
             if is_dir {
-                if !foreign {
+                if !foreign && attrs & ATTR_REPARSE_POINT == 0 {
                     subdirs.push((path, id));
                 }
             } else {
@@ -701,13 +694,7 @@ pub fn stat_path(path: &Path) -> io::Result<OwnedEntry> {
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
     let ft = md.file_type();
-    let mut attrs = if ft.is_dir() { ATTR_DIRECTORY } else { 0 };
-    if ft.is_symlink() {
-        attrs |= ATTR_REPARSE_POINT;
-    }
-    if is_hidden_name(&name) {
-        attrs |= ATTR_HIDDEN;
-    }
+    let attrs = entry_attrs(&md, &name);
 
     Ok(OwnedEntry {
         frn,

@@ -23,6 +23,59 @@ fn fixture() -> Snapshot {
     b.finish()
 }
 
+#[test]
+fn native_paths_regex_and_everything_filters_share_the_filename_engine() {
+    let mut b = IndexBuilder::new(5, 1, b'\\');
+    b.upsert(1, 1, r"C:\", 0, 0, 0, DIR);
+    b.upsert(2, 1, "My Work", 0, 0, 0, DIR);
+    b.upsert(3, 2, "Report-12.PDF", 1024, 1700000000, 0, 0);
+    b.upsert(4, 2, "reports.docx", 2048, 1700000000, 0, 0);
+    let engine = Engine::new(b.finish());
+    for (q, n) in [
+        (r#""C:\My Work\" ext:pdf;docx"#, 2),
+        (r"C:/ file:", 2),
+        (r"\\?\C:\ file:Report", 2),
+        ("folder:work", 1),
+        ("case:Report", 1),
+        ("wholeword:report", 1),
+        (r"regex:^(report|invoice)-\d+\.pdf$", 1),
+        ("regex:[", 0),
+        ("file: size:1KB..2KB", 2),
+        ("dm:2023-11-13..2023-11-16", 2),
+        ("dm:2024-02-30", 0),
+    ] {
+        let reply = engine.search(&SearchRequest::new(q));
+        assert_eq!(reply.results.len(), n, "{q}");
+    }
+    let engine = Engine::new(fixture());
+    assert_eq!(
+        engine
+            .search(&SearchRequest::new("/docs/ ext:rs;txt"))
+            .results
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn sorting_precedes_limit_and_paging() {
+    let engine = Engine::new(fixture());
+    for (order, expected) in [
+        ("name", "annual-report.pdf"),
+        ("name:desc", "report.md"),
+        ("size", "other.rs"),
+        ("size:desc", "annual-report.pdf"),
+        ("ext", "report.md"),
+        ("path", "annual-report.pdf"),
+    ] {
+        let mut r = SearchRequest::new("file:").limit(1);
+        r.sort = fastfind_app::Sort::parse(order);
+        assert_eq!(engine.search(&r).results[0].name, expected, "{order}");
+        let page = engine.search(&r.offset(1));
+        assert_ne!(page.results[0].name, expected);
+    }
+}
+
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ff-app-{}-{}", std::process::id(), tag));
     let _ = fs::remove_dir_all(&d);
@@ -110,6 +163,14 @@ fn filter_parsing_accepts_the_cli_form() {
     assert_eq!(
         SearchFilter::parse("type:image", now),
         Some(SearchFilter::Type(fastfind_core::FileType::Image))
+    );
+    assert_eq!(
+        SearchFilter::parse("size:1kb..2kb", now),
+        Some(SearchFilter::SizeRange(1024, 2048))
+    );
+    assert_eq!(
+        SearchFilter::parse("dm:today", now),
+        SearchFilter::parse("modified:today", now)
     );
     assert_eq!(SearchFilter::parse("nonsense", now), None);
 }

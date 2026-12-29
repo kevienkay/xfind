@@ -32,6 +32,9 @@
 //! ```
 
 pub mod config;
+pub mod file_ops;
+mod sort;
+pub use sort::{Column, Sort};
 pub mod content_search;
 pub mod ipc;
 pub mod lock;
@@ -107,6 +110,7 @@ pub enum SearchFilter {
     /// Substring of the full path.
     Path(String),
     Size(CmpOp, u64),
+    SizeRange(u64, u64),
     Modified(TimeSpec),
     Created(TimeSpec),
     Type(FileType),
@@ -124,7 +128,7 @@ impl SearchFilter {
         Some(match key.to_ascii_lowercase().as_str() {
             "ext" => {
                 let list: Vec<String> = value
-                    .split(',')
+                    .split([',', ';'])
                     .map(|x| x.trim().trim_start_matches('.').to_string())
                     .filter(|x| !x.is_empty())
                     .collect();
@@ -134,12 +138,19 @@ impl SearchFilter {
                 SearchFilter::Ext(list)
             }
             "path" => SearchFilter::Path(value.to_string()),
+            "size" if value.contains("..") => {
+                let (a, b) = value.split_once("..")?;
+                let ((CmpOp::Eq, lo), (CmpOp::Eq, hi)) = (parse_size(a)?, parse_size(b)?) else {
+                    return None;
+                };
+                SearchFilter::SizeRange(lo, hi)
+            }
             "size" => {
                 let (op, n) = parse_size(value)?;
                 SearchFilter::Size(op, n)
             }
-            "modified" => SearchFilter::Modified(parse_time(value, now)?),
-            "created" => SearchFilter::Created(parse_time(value, now)?),
+            "modified" | "dm" => SearchFilter::Modified(parse_time(value, now)?),
+            "created" | "dc" => SearchFilter::Created(parse_time(value, now)?),
             "type" => SearchFilter::Type(FileType::parse(value)?),
             "is" => match value.to_ascii_lowercase().as_str() {
                 "dir" | "directory" | "folder" => SearchFilter::IsDir,
@@ -158,8 +169,12 @@ impl SearchFilter {
                     .map(|e| Expr::Term(Matcher::Ext(Pattern::for_ext(e))))
                     .collect(),
             ),
-            SearchFilter::Path(p) => Expr::Term(Matcher::Path(Pattern::parse(p))),
+            SearchFilter::Path(p) => Expr::Term(Matcher::Path(Pattern::for_path(p))),
             SearchFilter::Size(op, n) => Expr::Term(Matcher::Size(*op, *n)),
+            SearchFilter::SizeRange(lo, hi) => Expr::And(vec![
+                Expr::Term(Matcher::Size(CmpOp::Ge, *lo)),
+                Expr::Term(Matcher::Size(CmpOp::Le, *hi)),
+            ]),
             SearchFilter::Modified(s) => Expr::Term(Matcher::Time(TimeField::Modified, *s)),
             SearchFilter::Created(s) => Expr::Term(Matcher::Time(TimeField::Created, *s)),
             SearchFilter::Type(t) => Expr::Term(Matcher::Type(*t)),
@@ -177,6 +192,7 @@ pub struct SearchRequest {
     pub query: String,
     pub mode: SearchMode,
     pub filters: Vec<SearchFilter>,
+    pub sort: Option<Sort>,
     pub limit: usize,
     pub offset: usize,
     /// Generate a content snippet for content-matched rows. Off by default for
@@ -190,6 +206,7 @@ impl Default for SearchRequest {
             query: String::new(),
             mode: SearchMode::Filename,
             filters: Vec::new(),
+            sort: None,
             limit: 20,
             offset: 0,
             snippets: false,
@@ -367,7 +384,12 @@ impl Engine {
 
         let native = if req.mode != SearchMode::FullText {
             let q = self.native_query(req);
-            let (hits, stats) = search_page(snap, &q, keep, 0);
+            let (hits, stats) = match req.sort.filter(|_| req.mode == SearchMode::Filename) {
+                Some(sort) => {
+                    fastfind_core::eval::ordered_hits(snap, &q, keep, |n| sort.node_key(snap, n))
+                }
+                None => search_page(snap, &q, keep, 0),
+            };
             (hits, stats.candidates, stats.unranked)
         } else {
             (Vec::new(), 0, false)

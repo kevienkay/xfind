@@ -274,6 +274,28 @@ pub fn check_root(db: &Path, selected: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+/// Validate the entire batch before stopping the daemon. Two new roots
+/// must not overlap or map to the same on-disk directory either.
+fn check_roots(db: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let root = check_root(db, path)?;
+        for other in &roots {
+            if root.starts_with(other) || other.starts_with(&root) {
+                return Err(tf(
+                    Key::FolderOverlapsIndex,
+                    &[&other.display().to_string()],
+                ));
+            }
+            if volume_dir(db, &root) == volume_dir(db, other) {
+                return Err(t(Key::FolderNameConflict).into());
+            }
+        }
+        roots.push(root);
+    }
+    Ok(roots)
+}
+
 pub fn remove_exclude(db: &Path, value: &str) -> Result<(), String> {
     let file = config::path(db);
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
@@ -289,6 +311,19 @@ pub fn remove_exclude(db: &Path, value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_roots_are_validated_as_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("one");
+        let b = dir.path().join("two");
+        let sub = a.join("child");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let db = dir.path().join("db");
+        assert_eq!(super::check_roots(&db, &[a.clone(), b]).unwrap().len(), 2);
+        assert!(super::check_roots(&db, &[sub, a]).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -551,7 +586,7 @@ impl FastFind {
         let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
             directories: true,
-            multiple: false,
+            multiple: !exclude,
             prompt: Some(
                 if exclude {
                     t(Key::PickExcludeFolder)
@@ -565,9 +600,10 @@ impl FastFind {
             let Ok(Ok(Some(paths))) = picker.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
+            if paths.is_empty() {
                 return;
-            };
+            }
+            let path = paths[0].canonicalize().unwrap_or_else(|_| paths[0].clone());
             let _ = this.update(cx, |this, cx| {
                 if this.settings.as_ref().is_none_or(|s| s.busy) {
                     return;
@@ -600,10 +636,10 @@ impl FastFind {
                         cx,
                     );
                 } else {
-                    match settings::check_root(&this.db, &path) {
-                        Ok(root) => this.start_settings_job(
+                    match settings::check_roots(&this.db, &paths) {
+                        Ok(roots) => this.start_settings_job(
                             settings::Job {
-                                roots: vec![root],
+                                roots,
                                 rebuild: true,
                                 content: false,
                             },

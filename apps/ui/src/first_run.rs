@@ -600,7 +600,7 @@ pub fn render(
     // matters: on the home folder a missing Full Disk Access costs a few
     // protected subfolders, and a button that opens System Settings for that is
     // noise on the screen where the user is trying to get started.
-    if panel.scope == Scope::WholeDisk {
+    if cfg!(target_os = "macos") && panel.scope == Scope::WholeDisk {
         body = body.child(
             div()
                 .flex()

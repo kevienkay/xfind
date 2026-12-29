@@ -89,6 +89,63 @@ fn meta_or_dump(scan: &MftRecords, frn: u64) -> FileMeta {
     mft_record::parse(&mut rec).unwrap_or_else(|| panic!("record {frn} did not parse: {dump}"))
 }
 
+#[test]
+fn canonical_subdirectory_stays_scoped_and_preserves_hidden_attributes() {
+    use fastfind_platform::{scan, Excludes};
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    let dir = std::env::temp_dir().join(format!("ff-scope-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    assert!(fastfind_platform::ntfs::drive_root(&root).is_none());
+    let hidden = root.join("hidden.txt");
+    std::fs::write(&hidden, b"data").unwrap();
+    unsafe { SetFileAttributesW(&HSTRING::from(hidden.as_os_str()), FILE_ATTRIBUTE_HIDDEN) }
+        .unwrap();
+    std::fs::create_dir(root.join("Private")).unwrap();
+    std::fs::write(root.join(r"Private\secret.txt"), b"secret").unwrap();
+    let excludes = Excludes::new(vec![dir.join("private")]);
+    assert!(excludes.matches(&root.join(r"PRIVATE\secret.txt")));
+    assert!(!excludes.matches(&root.join(r"Private2\visible.txt")));
+    let mut names = Vec::new();
+    let report = scan(&root, &excludes, &mut |entry| {
+        if entry.frn != entry.parent_frn {
+            names.push((entry.name.to_owned(), entry.attrs));
+        }
+    })
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(report.journal.is_none());
+    assert_eq!(report.excluded, 1);
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].0, "hidden.txt");
+    assert_ne!(names[0].1 & fastfind_core::ATTR_HIDDEN, 0);
+}
+
+#[test]
+fn two_real_directory_entries_share_one_record_and_have_distinct_index_keys() {
+    let f = fixture("base-links");
+    let other = f.dir.join(format!("ff-other-{}.bin", std::process::id()));
+    std::fs::hard_link(&f.path, &other).unwrap();
+    let (frn, count) = fastfind_platform::windows::file_identity(&other).unwrap();
+    let scan = table_for(&other);
+    let mut record = scan.record_at(frn).unwrap().unwrap();
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(frn, file_reference_number(&f.path).unwrap());
+    let mut primary = String::new();
+    let info = mft_record::parse_full(&mut record, &mut primary).unwrap();
+    let aliases = mft_record::additional_links(&record, &info, &primary);
+    let names = std::iter::once(primary.as_str())
+        .chain(aliases.iter().map(|(_, name)| name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 2);
+    for path in [&f.path, &other] {
+        assert!(names.contains(&path.file_name().unwrap().to_str().unwrap()));
+    }
+    assert_ne!(mft_record::link_key(frn, 0).unwrap(), frn);
+}
+
 /// The headline claim of the whole change: a real file's size and modification
 /// time come out of its MFT record, matching what the filesystem says.
 #[test]

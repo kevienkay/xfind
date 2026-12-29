@@ -128,10 +128,8 @@ def verify(cli, root, quality=False):
         raise AssertionError("different files must not compare equal")
     assert result["preview"]["position"] == 2 and "& income" in result["preview"]["excerpt"], result
     result = run("search", "settlement invoice", "--format", "pdf", "--preview")
-    if sys.platform == "darwin":
-        assert len(result["page"]["hits"]) == 1 and result["preview"]["position"] == 2, result
-    else:
-        assert not result["page"]["hits"] and summary["Unsupported on this platform"] == 2, summary
+    assert len(result["page"]["hits"]) == 1 and result["preview"]["position"] == 2, result
+    assert summary["No text layer"] >= 2, summary
     # The production search API must return both indexes in the same page.
     for i in range(35):
         (docs / f"note-{i}.txt").write_text("ordinary income report", encoding="utf-8")
@@ -148,8 +146,7 @@ def verify(cli, root, quality=False):
         )
 
     expected = {f"note-{i}.txt" for i in range(35)} | {contract.name}
-    if sys.platform == "darwin":
-        expected.add("agreement.pdf")
+    expected.add("agreement.pdf")
 
     def check_unified(cold):
         all_rows = query(cold=cold)["results"]
@@ -167,6 +164,8 @@ def verify(cli, root, quality=False):
         assert {row["name"] for row in query("type:document", cold=cold)["results"]} == expected
         row = query("ext:docx", cold=cold, snippets=True)["results"][0]
         assert "Paragraph 2" in row["snippet"], row
+        pdf_rows = query("ext:pdf", cold=cold, snippets=True)["results"]
+        assert len(pdf_rows) == 1 and "Page 2" in pdf_rows[0]["snippet"], pdf_rows
         if not cold:
             assert query()["load_us"] is None
 
@@ -281,7 +280,7 @@ def verify(cli, root, quality=False):
         expected = {}
         for i in range(120):
             group, within_group = divmod(i, 10)
-            pdf = sys.platform == "darwin" and group % 2 == 0
+            pdf = group % 2 == 0
             path = fixtures / f"document-{i:03}.{'pdf' if pdf else 'docx'}"
             query = f"review marker{group}" if pdf else f"竣工验收 条款{group}"
             description = f"review dossier{group}" if pdf else f"竣工验收 档案{group}"

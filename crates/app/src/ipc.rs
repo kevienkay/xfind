@@ -71,6 +71,8 @@ pub struct Request {
     /// Filters in CLI form: `ext:md`, `size:>1mb`, `path:src`, `modified:<7d`.
     #[serde(default)]
     pub filters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<crate::Sort>,
     #[serde(default)]
     pub snippets: bool,
 }
@@ -90,6 +92,7 @@ impl Default for Request {
             limit: default_limit(),
             offset: 0,
             filters: Vec::new(),
+            sort: None,
             snippets: false,
         }
     }
@@ -358,6 +361,7 @@ impl Ctx {
             query: req.query.clone(),
             mode: req.mode,
             filters,
+            sort: req.sort,
             limit: req.limit.max(1),
             offset: req.offset,
             snippets: req.snippets,
@@ -420,6 +424,12 @@ impl Ctx {
         // match — a deliberate degradation, and the reason a content hit does
         // not appear above a name match just because it came from volume zero.
         merged.sort_by(|a, b| {
+            if let Some(sort) = sreq.sort.filter(|_| sreq.mode == SearchMode::Filename) {
+                return sort
+                    .row_key(a)
+                    .cmp(&sort.row_key(b))
+                    .then_with(|| a.path.cmp(&b.path));
+            }
             b.native_score
                 .cmp(&a.native_score)
                 .then_with(|| {
@@ -1255,6 +1265,52 @@ use transport::{accept, bind, connect, unlink};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_pages_merge_every_volume_before_truncation() {
+        let volumes = [("a", [1, 9, 4]), ("b", [2, 8, 6])]
+            .into_iter()
+            .map(|(root, sizes)| {
+                let mut b = fastfind_core::IndexBuilder::new(4, 1, b'/');
+                b.upsert(
+                    1,
+                    1,
+                    root,
+                    fastfind_core::SIZE_UNKNOWN,
+                    0,
+                    0,
+                    fastfind_core::ATTR_DIRECTORY,
+                );
+                for (i, size) in sizes.into_iter().enumerate() {
+                    b.upsert(i as u64 + 2, 1, &format!("item{i}"), size, 0, 0, 0);
+                }
+                Mutex::new(Volume {
+                    live: Arc::new(LiveIndex::new(b.finish())),
+                    root: PathBuf::new(),
+                    content: None,
+                })
+            })
+            .collect();
+        let ctx = Ctx {
+            db: PathBuf::new(),
+            volumes,
+            engine: Engine::detached(),
+            started: Instant::now(),
+            last_request: AtomicU64::new(0),
+            shutdown: false.into(),
+        };
+        let mut req: Request = serde_json::from_str(r#"{"query":"i","limit":2}"#).unwrap();
+        assert!(req.sort.is_none());
+        req.sort = crate::Sort::parse("size:desc");
+        for (offset, want) in [(0, vec![9, 8]), (2, vec![6, 4]), (4, vec![2, 1])] {
+            req.offset = offset;
+            let rows = ctx.answer(&req).response.unwrap().results;
+            assert_eq!(
+                rows.iter().map(|r| r.size.unwrap()).collect::<Vec<_>>(),
+                want
+            );
+        }
+    }
 
     /// Three answers, and the third is the one that has to be distinguishable:
     /// "no root recorded" is not "the disk is gone". A daemon that conflates

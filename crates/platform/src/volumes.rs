@@ -301,7 +301,7 @@ mod imp {
             let root = PathBuf::from(format!("{letter}:\\"));
             // A drive that cannot be queried is a card reader with no card in
             // it: mounted as a letter, with no filesystem behind it.
-            let Some((fs, total, free)) = super::windows_info(&root) else {
+            let Some((fs, total, free, external, read_only)) = super::windows_info(&root) else {
                 continue;
             };
             out.push(Volume {
@@ -309,8 +309,8 @@ mod imp {
                 fs,
                 total_bytes: total,
                 free_bytes: free,
-                read_only: false,
-                external: false,
+                read_only,
+                external,
             });
         }
         out
@@ -319,14 +319,24 @@ mod imp {
 
 #[cfg(windows)]
 #[allow(non_snake_case)]
-fn windows_info(root: &std::path::Path) -> Option<(String, Option<u64>, Option<u64>)> {
+fn windows_info(root: &std::path::Path) -> Option<(String, Option<u64>, Option<u64>, bool, bool)> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
     };
     let wide = HSTRING::from(root.as_os_str());
     let mut fs_name = [0u16; 32];
-    let ok = unsafe { GetVolumeInformationW(&wide, None, None, None, None, Some(&mut fs_name)) };
+    let mut flags = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            &wide,
+            None,
+            None,
+            None,
+            Some(&mut flags),
+            Some(&mut fs_name),
+        )
+    };
     if ok.is_err() {
         return None;
     }
@@ -339,8 +349,13 @@ fn windows_info(root: &std::path::Path) -> Option<(String, Option<u64>, Option<u
     let sizes = sizes.is_ok().then_some((total, free));
     let kind = unsafe { GetDriveTypeW(&wide) };
     // DRIVE_REMOTE = 4, DRIVE_REMOVABLE = 2
-    let _ = kind;
-    Some((fs, sizes.map(|s| s.0), sizes.map(|s| s.1)))
+    Some((
+        fs,
+        sizes.map(|s| s.0),
+        sizes.map(|s| s.1),
+        matches!(kind, 2 | 4 | 5),
+        flags & 0x0008_0000 != 0,
+    ))
 }
 
 #[cfg(test)]

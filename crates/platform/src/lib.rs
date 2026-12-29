@@ -160,6 +160,10 @@ pub fn indexer() -> NativeIndexer {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanReport {
+    /// Captured before enumerating the MFT. Walk-based scans never use a
+    /// journal because their path-derived IDs are not NTFS references.
+    #[cfg(windows)]
+    pub journal: Option<windows::volume::UsnJournalInfo>,
     pub files: u64,
     pub dirs: u64,
     pub errors: u64,
@@ -187,12 +191,8 @@ pub struct ScanReport {
     pub with_meta: u64,
     /// Files the walk saw with more than one name — hard links.
     ///
-    /// On POSIX every entry is indexed, so this is a count of what was
-    /// *included*. On Windows it is a count of what was **not**: a base record
-    /// yields one entry, so a file with three links contributes one row and this
-    /// number says how many rows are missing. Same field, two meanings, because
-    /// the useful question on both is "how many of these are there" — see
-    /// `docs/HARDLINKS.md`.
+    /// Windows counts base records with additional non-DOS names.
+    /// See `docs/HARDLINKS.md` for limits on extension records.
     pub hardlinks: u64,
     /// Records carrying an `$ATTRIBUTE_LIST`: some attributes, possibly
     /// including names, live in extension records the parser does not follow.
@@ -229,6 +229,20 @@ impl ScanReport {
 #[derive(Debug, Clone, Default)]
 pub struct Excludes {
     prefixes: Vec<std::path::PathBuf>,
+    #[cfg(windows)]
+    normalized: Vec<std::path::PathBuf>,
+}
+
+#[cfg(windows)]
+fn normalized_path(p: &Path) -> std::path::PathBuf {
+    let raw = p.to_string_lossy();
+    let s = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let s = if let Some(unc) = s.strip_prefix(r"UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        s.to_owned()
+    };
+    std::path::PathBuf::from(s.replace('/', "\\").to_lowercase())
 }
 
 impl Excludes {
@@ -248,7 +262,11 @@ impl Excludes {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .collect();
-        Self { prefixes }
+        Self {
+            #[cfg(windows)]
+            normalized: prefixes.iter().map(|p| normalized_path(p)).collect(),
+            prefixes,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -261,6 +279,17 @@ impl Excludes {
 
     /// Is this path, or anything above it, excluded?
     pub fn matches(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            // A native picker, canonicalize() and notifications can use
+            // different spellings of the same local drive path.
+            if self.prefixes.is_empty() {
+                return false;
+            }
+            let target = normalized_path(path);
+            self.normalized.iter().any(|p| target.starts_with(p))
+        }
+        #[cfg(not(windows))]
         self.prefixes.iter().any(|p| path.starts_with(p))
     }
 }

@@ -365,15 +365,34 @@ pub fn scan_volume_chunked(
     chunk: usize,
     cb: &mut dyn FnMut(&Entry<'_>),
 ) -> io::Result<ScanReport> {
+    scan_entries(letter, chunk, false, cb)
+}
+
+/// The raw benchmark compares a single primary name against USN per FRN.
+/// The file index also needs the additional names stored in the base record.
+pub(super) fn scan_index(letter: char, cb: &mut dyn FnMut(&Entry<'_>)) -> io::Result<ScanReport> {
+    scan_entries(letter, CHUNK, true, cb)
+}
+
+fn scan_entries(
+    letter: char,
+    chunk: usize,
+    include_links: bool,
+    cb: &mut dyn FnMut(&Entry<'_>),
+) -> io::Result<ScanReport> {
     let started = Instant::now();
     let vol = Volume::open(letter)?;
     // The live path needs a journal to follow; creating it here means the first
     // `serve` after an index build finds one.
     vol.ensure_journal()?;
+    let journal = vol.query_journal()?;
     let mut mft = MftRecords::open_volume(vol)?;
     mft.set_read_chunk(chunk);
 
-    let mut report = ScanReport::default();
+    let mut report = ScanReport {
+        journal: Some(journal),
+        ..Default::default()
+    };
     let root_label = format!("{letter}:");
     let cb_ref = &mut *cb;
 
@@ -414,15 +433,39 @@ pub fn scan_volume_chunked(
             report.files += 1;
         }
         report.with_meta += 1;
-        // What this pass does *not* index. A record names one file in every
-        // directory it is hard-linked into, and `parse_full` returns one of
-        // those names — so a file with three links contributes one row here and
-        // three on POSIX. Counted rather than fixed: emitting an entry per name
-        // needs a path-derived identity (the record number is shared), and
-        // `docs/HARDLINKS.md` records why that is a separate change rather than
-        // a line in this loop.
+        if include_links && recno > u32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NTFS record number exceeds link key capacity",
+            ));
+        }
         if info.names > 1 && !dir {
-            report.hardlinks += 1;
+            let links = mft_record::additional_links(
+                &mft.buf[mft.pos - mft.rec_size..mft.pos],
+                &info,
+                name,
+            );
+            if !links.is_empty() {
+                report.hardlinks += 1;
+            }
+            if include_links {
+                for (idx, (parent_frn, alias)) in links.iter().enumerate() {
+                    let key = mft_record::link_key(frn, idx).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "NTFS link key overflow")
+                    })?;
+                    cb_ref(&Entry {
+                        frn: key,
+                        parent_frn: *parent_frn,
+                        name: alias,
+                        size: info.meta.size,
+                        mtime: info.meta.mtime,
+                        ctime: info.meta.ctime,
+                        attrs: info.meta.attrs,
+                    });
+                    report.files += 1;
+                    report.with_meta += 1;
+                }
+            }
         }
         if info.attr_list {
             report.attr_list += 1;

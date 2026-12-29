@@ -15,6 +15,8 @@ mod i18n;
 mod job_process;
 mod metrics;
 mod probe;
+mod results;
+mod searches;
 mod settings;
 mod summon;
 mod tray;
@@ -83,7 +85,9 @@ gpui_kit::actions!(
         FocusSearch,
         ShowSettings,
         RevealSelected,
-        CopySelectedPath
+        CopySelectedPath,
+        RenameSelected,
+        ToggleFilePreview
     ]
 );
 
@@ -98,6 +102,12 @@ gpui_kit::actions!(
 // They are dispatched from the row's own dispatch node (`ContextMenuExt` sets
 // the menu's action context to the trigger), so the root element's `on_action`
 // sees them exactly as it sees the keyboard actions.
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
+#[action(namespace = fastfind)]
+struct RenameFile {
+    path: SharedString,
+}
+
 #[derive(Clone, PartialEq, Debug, serde::Deserialize, schemars::JsonSchema, gpui_kit::Action)]
 #[action(namespace = fastfind)]
 struct OpenFile {
@@ -134,10 +144,14 @@ struct SelectResult {
     index: usize,
     revision: u64,
     open: bool,
+    toggle: bool,
+    extend: bool,
 }
 
 fn bind_search_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("alt-p", ToggleFilePreview, Some("Input")),
+        KeyBinding::new("f2", RenameSelected, Some("Input")),
         KeyBinding::new("enter", OpenSelected, Some("Input")),
         KeyBinding::new("up", MoveUp, Some("Input")),
         KeyBinding::new("down", MoveDown, Some("Input")),
@@ -506,6 +520,9 @@ struct FastFind {
     results: Rc<Vec<SearchResult>>,
     list: UniformListScrollHandle,
     selected: usize,
+    selection: results::Selection,
+    searches: searches::Searches,
+    sort: Option<fastfind_app::Sort>,
     /// Set when the selection moves; the list scrolls on the next frame and
     /// then clears it, so user scrolling is not fought every frame.
     scroll_to: Option<usize>,
@@ -524,6 +541,7 @@ struct FastFind {
     excerpt: Option<String>,
     excerpt_target: Option<(u64, usize)>,
     excerpt_busy: bool,
+    file_preview: bool,
     filters: filters::Filters,
     metrics: metrics::Metrics,
     #[cfg(test)]
@@ -540,6 +558,7 @@ struct FastFind {
     /// engine, a filter it could not parse, a daemon that went away. Replaced
     /// on every search, because the next search answers this one.
     query_notice: Option<String>,
+    file_notice: Option<(String, bool)>,
     /// The summoning key as the user reads it, when it registered.
     hotkey: Option<String>,
     hotkey_handle: Option<Hotkey>,
@@ -640,6 +659,9 @@ impl FastFind {
             results: Rc::new(Vec::new()),
             list: UniformListScrollHandle::new(),
             selected: 0,
+            selection: Default::default(),
+            sort: None,
+            searches: Default::default(),
             scroll_to: None,
             nodes: 0,
             matches: 0,
@@ -650,12 +672,14 @@ impl FastFind {
             excerpt: None,
             excerpt_target: None,
             excerpt_busy: false,
+            file_preview: false,
             filters: filters::Filters::default(),
             metrics: metrics::Metrics::default(),
             #[cfg(test)]
             opened: Vec::new(),
             startup: startup_notice.or(notice),
             query_notice: None,
+            file_notice: None,
             hotkey,
             hotkey_handle: None,
             settings: None,
@@ -670,6 +694,7 @@ impl FastFind {
             visible_end: Rc::new(Cell::new(0)),
         };
 
+        this.searches = searches::Searches::load(&this.db);
         if documents::Documents::configured(&this.db) {
             this.ensure_documents(window, cx);
         }
@@ -879,6 +904,7 @@ impl FastFind {
         self.results_revision = None;
         self.excerpt = None;
         self.excerpt_target = None;
+        self.selection = Default::default();
         self.selected = 0;
         self.scroll_to = None;
         self.matches = 0;
@@ -936,6 +962,7 @@ impl FastFind {
 
     fn search(&mut self, cx: &mut Context<Self>) {
         self.query_revision += 1;
+        self.file_notice = None;
         self.metrics.begin(self.query_revision);
         if self.input.read(cx).value().trim().is_empty() && !self.filters.active() {
             self.clear_results();
@@ -969,6 +996,7 @@ impl FastFind {
             limit: PAGE,
             offset,
             filters: self.filters.wire(),
+            sort: self.sort.filter(|_| self.mode == SearchMode::Filename),
             snippets: false,
         };
         let empty_query = req.query.trim().is_empty() && req.filters.is_empty();
@@ -1023,6 +1051,7 @@ impl FastFind {
                                 } else {
                                     resp.results
                                 });
+                                this.selection = Default::default();
                                 this.selected = 0;
                                 this.scroll_to = Some(0);
                                 this.visible_end.set(0);
@@ -1055,7 +1084,22 @@ impl FastFind {
         cx.notify();
     }
 
+    fn toggle_file_preview(&mut self, cx: &mut Context<Self>) {
+        if self.mode != SearchMode::Filename
+            || self.settings.is_some()
+            || self.preserve_composition(cx)
+        {
+            return;
+        }
+        self.file_preview = !self.file_preview;
+        self.excerpt = None;
+        self.excerpt_target = None;
+        self.request_excerpt(cx);
+        cx.notify();
+    }
+
     fn request_excerpt(&mut self, cx: &mut Context<Self>) {
+        let filename = self.mode == SearchMode::Filename;
         let target = (self.query_revision, self.selected);
         if self.excerpt_target != Some(target) {
             self.excerpt_target = None;
@@ -1063,7 +1107,7 @@ impl FastFind {
         }
         if self.excerpt_busy
             || self.excerpt_target == Some(target)
-            || self.mode != SearchMode::FullText
+            || (self.mode != SearchMode::FullText && !(filename && self.file_preview))
             || !self.results_current()
         {
             return;
@@ -1071,13 +1115,17 @@ impl FastFind {
         let Some(result) = self
             .results
             .get(self.selected)
-            .filter(|row| !row.volume_missing)
+            .filter(|row| !row.volume_missing && !row.is_dir)
         else {
             return;
         };
         let db = self.db.clone();
         let path = PathBuf::from(&result.path);
-        let query = self.input.read(cx).value().to_string();
+        let query = if filename {
+            String::new()
+        } else {
+            self.input.read(cx).value().to_string()
+        };
         self.excerpt_target = Some(target);
         self.excerpt_busy = true;
         let job = cx.background_executor().spawn(async move {
@@ -1103,6 +1151,8 @@ impl FastFind {
                         };
                         format!("{unit} {} · {}", preview.position, preview.excerpt)
                     })
+            } else if filename {
+                results::text_preview(&path)
             } else {
                 fastfind_app::content_excerpt(&path, &query)
             }
@@ -1111,7 +1161,10 @@ impl FastFind {
             let excerpt = job.await;
             let _ = this.update(cx, |view, cx| {
                 view.excerpt_busy = false;
-                if view.results_current() && target == (view.query_revision, view.selected) {
+                if (!filename || view.file_preview)
+                    && view.results_current()
+                    && target == (view.query_revision, view.selected)
+                {
                     view.excerpt_target = Some(target);
                     if excerpt.is_some() {
                         view.metrics.preview_ready(target.0);
@@ -1168,6 +1221,7 @@ impl FastFind {
         if next == self.selected {
             return;
         }
+        self.selection = Default::default();
         self.selected = next;
         self.scroll_to = Some(next);
         self.request_excerpt(cx);
@@ -1206,7 +1260,9 @@ impl FastFind {
         {
             return;
         }
-        self.selected = action.index;
+        self.selected =
+            self.selection
+                .select(self.selected, action.index, action.toggle, action.extend);
         self.request_excerpt(cx);
         self.focus_input(window, cx);
         if action.open {
@@ -1233,6 +1289,7 @@ impl FastFind {
         {
             return;
         }
+        self.remember_search(cx);
         #[cfg(test)]
         {
             self.opened.push(path);
@@ -1405,10 +1462,21 @@ impl Render for FastFind {
                     reveal_path(&result.path);
                 }
             }))
-            .on_action(cx.listener(|this, _: &CopySelectedPath, _, cx| {
-                if let Some(result) = this.actionable_result(cx) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(result.path.clone()));
+            .on_action(
+                cx.listener(|this, _: &ToggleFilePreview, _, cx| this.toggle_file_preview(cx)),
+            )
+            .on_action(cx.listener(|this, _: &RenameSelected, _, cx| {
+                if this.selection.extra.is_empty() {
+                    if let Some(path) = this.actionable_result(cx).map(|r| r.path.clone()) {
+                        this.rename_file(&path, cx);
+                    }
                 }
+            }))
+            .on_action(cx.listener(|this, _: &CopySelectedPath, _, cx| {
+                this.copy_paths(cx);
+            }))
+            .on_action(cx.listener(|this, a: &searches::SearchAction, window, cx| {
+                this.search_action(a, window, cx)
             }))
             .on_action(cx.listener(|this, a: &filters::SetFilter, _, cx| this.set_filter(a, cx)))
             .on_action(cx.listener(|this, a: &settings::SetLanguage, window, cx| {
@@ -1482,6 +1550,8 @@ impl FastFind {
         // wrapper's `flex-basis: 0` is what the inner layout is measured
         // against.
         let visible_end = Rc::clone(&self.visible_end);
+        let selection = self.selection.clone();
+        let wide = mode == SearchMode::Filename && _window.viewport_size().width >= px(680.);
         let list = uniform_list("results", count, move |range, _window, _cx| {
             // The element knows which rows it is about to paint; the view does
             // not. Recording it here is cheaper than re-deriving it from the
@@ -1492,11 +1562,12 @@ impl FastFind {
                     row(
                         i,
                         &results[i],
-                        i == selected && current,
+                        (i == selected || selection.extra.contains(&i)) && current,
                         current,
                         revision,
                         palette,
                         &query,
+                        wide,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1762,6 +1833,19 @@ impl FastFind {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(self.render_filters(cx)))
+                    .when(mode == SearchMode::Filename, |bar| {
+                        bar.child(
+                            control("file-preview", t(Key::PreviewFile), false, palette)
+                                .when(self.file_preview, |d| {
+                                    d.bg(palette.selected).text_color(palette.accent)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_file_preview(cx);
+                                    this.focus_input(window, cx);
+                                })),
+                        )
+                        .child(self.search_menu(palette, cx))
+                    })
                     .when(self.mode == SearchMode::FullText, |row| {
                         row.child(
                             control(
@@ -1788,6 +1872,9 @@ impl FastFind {
                         )
                     }),
             )
+            .when(mode == SearchMode::Filename && count > 0, |d| {
+                d.child(self.column_headers(wide, palette, cx))
+            })
             .child(body);
 
         if let Some(result) = self.results.get(self.selected).filter(|_| current) {
@@ -1817,6 +1904,32 @@ impl FastFind {
                                     .text_ellipsis()
                                     .child(result.path.clone()),
                             )
+                            .when(!self.selection.extra.is_empty(), |bar| {
+                                bar.child(format!("× {}", self.selection.extra.len() + 1))
+                            })
+                            .when(
+                                !result.is_dir
+                                    && !result.volume_missing
+                                    && self.selection.extra.iter().all(|i| {
+                                        self.results
+                                            .get(*i)
+                                            .is_some_and(|r| !r.is_dir && !r.volume_missing)
+                                    }),
+                                |bar| {
+                                    bar.child(
+                                        control("copy-to", t(Key::CopyFilesTo), false, palette)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.transfer_selected(false, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        control("move-to", t(Key::MoveFilesTo), false, palette)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.transfer_selected(true, cx)
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 control("reveal-selected", t(Key::ShowInFolder), false, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1828,13 +1941,30 @@ impl FastFind {
                             .child(
                                 control("copy-selected", t(Key::CopyPath), false, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(result) = this.actionable_result(cx) {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                result.path.clone(),
-                                            ));
-                                        }
+                                        this.copy_paths(cx);
                                     })),
                             ),
+                    )
+                    .when(
+                        mode == SearchMode::Filename && self.file_preview && !result.is_dir,
+                        |detail| {
+                            let text = self.excerpt.clone().unwrap_or_else(|| {
+                                t(if self.excerpt_busy {
+                                    Key::PreviewLoading
+                                } else {
+                                    Key::NoFilePreview
+                                })
+                                .to_owned()
+                            });
+                            detail.child(
+                                div()
+                                    .id(("file-preview-body", self.selected))
+                                    .max_h(px(108.))
+                                    .overflow_y_scroll()
+                                    .text_color(palette.snippet)
+                                    .child(text),
+                            )
+                        },
                     )
                     .when(mode == SearchMode::FullText, |detail| {
                         detail.child(
@@ -1858,6 +1988,20 @@ impl FastFind {
                                 ),
                         )
                     }),
+            );
+        }
+        if let Some((message, failed)) = &self.file_notice {
+            root = root.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_sm()
+                    .text_color(if *failed {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    })
+                    .child(message.clone()),
             );
         }
         if let Some(message) = notice.clone().filter(|_| count > 0 || self.conn.is_none()) {
@@ -2016,6 +2160,7 @@ impl FastFind {
         .on_action(
             cx.listener(|this, a: &OpenFile, _window, cx| this.open_file(a.path.to_string(), cx)),
         )
+        .on_action(cx.listener(|this, a: &RenameFile, _, cx| this.rename_file(&a.path, cx)))
         .on_action(cx.listener(|_this, a: &RevealInFinder, _window, _cx| reveal_path(&a.path)))
         .on_action(cx.listener(|_this, a: &OpenInTerminal, _window, _cx| open_in_terminal(&a.path)))
         .on_action(cx.listener(|_this, a: &CopyPath, _window, cx| {
@@ -2037,10 +2182,12 @@ fn row(
     revision: u64,
     palette: Palette,
     query: &str,
+    wide: bool,
 ) -> impl IntoElement {
     let path = SharedString::from(r.path.clone());
     let menu_path = path.clone();
     let menu_name = SharedString::from(r.name.clone());
+    let movable = !r.is_dir && !r.volume_missing;
     div()
         .id(("row", index))
         .role(gpui_kit::Role::ListItem)
@@ -2073,6 +2220,8 @@ fn row(
                         index,
                         revision,
                         open: event.click_count() == 2,
+                        toggle: event.modifiers().control || event.modifiers().platform,
+                        extend: event.modifiers().shift,
                     }),
                     cx,
                 );
@@ -2080,7 +2229,17 @@ fn row(
         })
         .context_menu(move |menu, _, _| {
             if current {
-                row_menu(menu, menu_path.clone(), menu_name.clone())
+                let menu = row_menu(menu, menu_path.clone(), menu_name.clone());
+                if movable {
+                    menu.separator().menu(
+                        t(Key::RenameFile),
+                        Box::new(RenameFile {
+                            path: menu_path.clone(),
+                        }),
+                    )
+                } else {
+                    menu
+                }
             } else {
                 menu
             }
@@ -2144,6 +2303,22 @@ fn row(
                         .child(parent_location(&r.path)),
                 ),
         )
+        .when(wide, |d| {
+            d.child(
+                div()
+                    .w(px(62.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(if r.is_dir {
+                        String::new()
+                    } else {
+                        fastfind_core::split_ext(&r.name).1.to_string()
+                    }),
+            )
+        })
         .child(
             div()
                 .flex_shrink_0()
@@ -2167,6 +2342,26 @@ fn row(
                     d.child(div().text_color(palette.warning).child(t(Key::Offline)))
                 }),
         )
+        .when(wide, |d| {
+            d.child(
+                div()
+                    .w(px(124.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .text_right()
+                    .child(
+                        r.modified_at
+                            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                            .map(|dt| {
+                                dt.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_default(),
+                    ),
+            )
+        })
 }
 
 fn literal_name_ranges(name: &str, query: &str) -> Vec<std::ops::Range<usize>> {
@@ -2589,6 +2784,7 @@ mod menu {
                     0,
                     appearance::palette(cx),
                     "",
+                    false,
                 ))
                 .on_action(cx.listener(|this, a: &SelectResult, _w, _cx| {
                     this.seen
@@ -2709,6 +2905,7 @@ mod menu {
             "Open in Terminal",
             "Copy Path",
             "Copy Name",
+            "Rename or move…",
         ] {
             assert!(
                 vx.update(|window, _| window.try_find_by_label(label).is_some()),
@@ -2836,6 +3033,9 @@ mod scroll_pages {
             results: Rc::new((0..PAGE).map(result).collect()),
             list: UniformListScrollHandle::new(),
             selected: 0,
+            selection: Default::default(),
+            sort: None,
+            searches: Default::default(),
             scroll_to: None,
             nodes: 0,
             matches: 0,
@@ -2846,12 +3046,14 @@ mod scroll_pages {
             excerpt: None,
             excerpt_target: None,
             excerpt_busy: false,
+            file_preview: false,
             filters: filters::Filters::default(),
             metrics: metrics::Metrics::default(),
             #[cfg(test)]
             opened: Vec::new(),
             startup: None,
             query_notice: None,
+            file_notice: None,
             hotkey: None,
             hotkey_handle: None,
             settings: None,
@@ -2892,8 +3094,11 @@ mod scroll_pages {
         // `simulate_scroll` lives on `TestApp`, which this context does not
         // reach, so the event is dispatched through the same public door
         // `simulate_mouse_move` uses.
+        // Target the list, independent of header and filter heights.
+        let position =
+            vx.update(|_, cx| view.read(cx).list.0.borrow().base_handle.bounds().center());
         vx.simulate_event(ScrollEvent {
-            position: point(px(120.), px(120.)),
+            position,
             delta: ScrollDelta::Pixels(point(px(0.), px(-40_000.))),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
@@ -2958,6 +3163,9 @@ mod first_run_flow {
             results: Rc::new(Vec::new()),
             list: UniformListScrollHandle::new(),
             selected: 0,
+            selection: Default::default(),
+            sort: None,
+            searches: Default::default(),
             scroll_to: None,
             nodes: 0,
             matches: 0,
@@ -2968,12 +3176,14 @@ mod first_run_flow {
             excerpt: None,
             excerpt_target: None,
             excerpt_busy: false,
+            file_preview: false,
             filters: filters::Filters::default(),
             metrics: metrics::Metrics::default(),
             #[cfg(test)]
             opened: Vec::new(),
             startup: None,
             query_notice: None,
+            file_notice: None,
             hotkey: None,
             hotkey_handle: None,
             settings: None,
@@ -3448,6 +3658,8 @@ mod experience {
                         index: 8,
                         revision: 0,
                         open: true,
+                        toggle: false,
+                        extend: false,
                     },
                     window,
                     cx,
@@ -3461,6 +3673,8 @@ mod experience {
                         index: 8,
                         revision: 0,
                         open: true,
+                        toggle: false,
+                        extend: false,
                     },
                     window,
                     cx,
@@ -3474,6 +3688,8 @@ mod experience {
                         index: 8,
                         revision: 1,
                         open: false,
+                        toggle: false,
+                        extend: false,
                     },
                     window,
                     cx,
@@ -3843,6 +4059,46 @@ mod keyboard_panels {
         });
         vx.simulate_event(gpui_kit::KeyUpEvent { keystroke: key });
     }
+    #[gpui_kit::test]
+    fn filename_preview_is_opt_in_and_can_be_closed_with_the_button(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        std::fs::write(&path, "preview data").unwrap();
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                Rc::make_mut(&mut view.results)[0].path = path.to_string_lossy().into_owned();
+                assert!(view.excerpt.is_none());
+                view.focus_input(window, cx);
+            })
+        });
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.simulate_keystrokes("alt-p");
+        vx.run_until_parked();
+        vx.update(|window, cx| {
+            assert_eq!(view.read(cx).excerpt.as_deref(), Some("preview data"));
+            window.render_frame(cx);
+            let item = window
+                .find_by_label("Preview")
+                .path()
+                .last()
+                .cloned()
+                .unwrap();
+            window.click(item, cx);
+        });
+        vx.run_until_parked();
+        vx.update(|_, cx| {
+            assert!(!view.read(cx).file_preview);
+            assert!(view.read(cx).excerpt.is_none());
+        });
+    }
+
     #[gpui_kit::test]
     fn keyboard_opens_type_menu_and_applies_document_filter(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {

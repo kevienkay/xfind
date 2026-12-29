@@ -163,6 +163,12 @@ impl DeltaLog {
         Ok(written)
     }
 
+    /// A recovery cursor persisted separately must never outrun its changes.
+    pub fn sync(&self) -> Result<(), Error> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
     /// Bytes of record data currently in the log.
     pub fn bytes(&self) -> u64 {
         self.bytes

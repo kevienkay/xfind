@@ -175,7 +175,10 @@ pub fn matches_filters(path: &Path, filters: &[SearchFilter]) -> bool {
         SearchFilter::Ext(extensions) => extensions
             .iter()
             .any(|ext_filter| Pattern::for_ext(ext_filter).matches(ext.as_bytes())),
-        SearchFilter::Path(pattern) => Pattern::parse(pattern).matches(full_path.as_bytes()),
+        SearchFilter::Path(pattern) => {
+            Pattern::for_path(pattern).matches_path(full_path.as_bytes())
+        }
+        SearchFilter::SizeRange(lo, hi) => (*lo..=*hi).contains(&metadata.len()),
         SearchFilter::Size(op, size) => op.test_u64(metadata.len(), *size),
         SearchFilter::Modified(spec) => metadata
             .modified()

@@ -211,7 +211,8 @@ impl<'a> Iterator for RecordIter<'a> {
 /// getting it wrong on `C:` (no slash) silently sends a whole NTFS volume down
 /// the slow path.
 pub fn drive_letter(path: &std::path::Path) -> Option<char> {
-    let s = path.as_os_str().to_string_lossy();
+    let raw = path.as_os_str().to_string_lossy();
+    let s = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/') {
         let c = b[0];
@@ -222,8 +223,37 @@ pub fn drive_letter(path: &std::path::Path) -> Option<char> {
     None
 }
 
+/// Only a rooted local drive may authorize a whole-volume scan. A bare
+/// drive is relative to its per-drive current directory on Windows.
+pub fn drive_root(path: &std::path::Path) -> Option<char> {
+    let letter = drive_letter(path)?;
+    let raw = path.as_os_str().to_string_lossy();
+    let s = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    (s.len() == 3 && matches!(s.as_bytes()[2], b'\\' | b'/')).then_some(letter)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_explicit_drive_roots_select_whole_volume() {
+        use super::{drive_letter, drive_root};
+        use std::path::Path;
+        for s in [r"C:\", "c:/", r"\\?\C:\"] {
+            assert_eq!(drive_root(Path::new(s)), Some('C'));
+        }
+        for s in [
+            r"C:",
+            r"C:\Users",
+            r"\\?\C:\Users",
+            r"\\host\share",
+            r"\\?\UNC\host\share",
+            r"\\.\C:\",
+        ] {
+            assert_eq!(drive_root(Path::new(s)), None, "{s}");
+        }
+        assert_eq!(drive_letter(Path::new(r"\\?\C:\Users")), Some('C'));
+    }
+
     use super::*;
     use fastfind_core::model::is_dir;
 

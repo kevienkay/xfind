@@ -31,7 +31,7 @@ FastFind 提供 CLI 和 GPUI 桌面窗口，支持文件名搜索、实时索引
 - [`docs/PHASE10.md`](docs/PHASE10.md) — 单实例：`flock` 为什么比「socket 文件在不在」可靠、交接协议、错误被成功路径擦掉
 
 ```
-Windows  → NTFS MFT + USN Journal（Everything 级）
+Windows  → NTFS 整卷 MFT + USN Journal，普通权限或指定子目录时使用目录遍历
 macOS    → inode 遍历（原生级快搜）
 Linux    → inode 遍历（原生级快搜）
 ```
@@ -175,7 +175,7 @@ Windows（管理员 PowerShell）：
 
 「搜索内容」会同时检索普通文本、代码及已索引的 PDF、Word 正文，使用同一套目录、类型、大小和时间筛选。选中结果后，底部显示内容片段与 PDF 页码或 Word 段落。结果保持单行，双击打开原件。
 
-在 Settings 的「PDF 和 Word 正文」中选择文档目录。macOS 支持带文本层的 PDF 和 DOCX，Windows/Linux 提供 DOCX 搜索。应用运行时每 30 秒检查所选目录，仅重新提取有变化的文件，也可手动刷新。文档正文仍存储在独立的本地索引中。「清除索引并暂停」会移除正文缓存，保留所选目录和已保存查询。「刷新」重新启用。
+在 Settings 的「PDF 和 Word 正文」中选择文档目录。三平台均支持带文本层的 PDF 和 DOCX。macOS 默认使用 PDFKit，Windows 和 Linux 使用 Rust PDF 解析器。升级后首次刷新会重试曾因平台不支持而跳过的 PDF。应用运行时每 30 秒检查所选目录，仅重新提取有变化的文件，也可手动刷新。文档正文仍存储在独立的本地索引中。「清除索引并暂停」会移除正文缓存，保留所选目录和已保存查询。「刷新」重新启用。
 
 在「搜索内容」中点「保存搜索」可保留关键词与筛选。在设置中点查询名可以重新搜索。点旁边的「查看变化」，可查看保存后新增或更新的匹配文档。变化跟踪仅覆盖已选目录中的 PDF 和 DOCX，格式支持范围同上。
 
@@ -204,6 +204,17 @@ cargo build --locked --release -p fastfind
 python3 scripts/verify-documents.py --quality
 ```
 
+## 文件名搜索与文件操作
+
+- 「常用搜索」可浏览文件、收藏或恢复查询。收藏会在本地保存关键词、筛选、目录和排序。打开结果后，最近使用的 12 个文件名查询留在本次会话，可随时清空。
+- 点击表头按名称、路径、扩展名、大小或修改时间排序。第二次点击反向，第三次恢复相关性。较窄窗口会隐藏扩展名和时间列。常驻服务合并各卷的匹配结果后再分页。
+- 按住 Ctrl（macOS 使用 ⌘）点击可多选，按住 Shift 点击可连续选择。表头复选框只选中已加载的行。Ctrl+Shift+C（macOS 使用 ⌘⇧C）复制选中路径，每行一条。
+- 选择普通文件后用「复制到…」或「移动到…」。按 F2 或右键选择「重命名或移动…」可为单个文件指定新路径。移动仅限同一文件系统。遇到同名目标或操作失败时停止并报告已完成数量，已完成的操作保留。复制只复制文件内容。
+- 点击「预览」或按 Alt+P 可查看 UTF-8 文本开头、已索引 PDF 的首个文本页或 DOCX 的首个文本段落。默认关闭。文本预览最多读取 8 KiB，显示前 1,200 个字符。
+- 在设置中可一次选择多个不重叠的索引目录。第一次使用新版 Windows 整卷索引时，建议重建一次索引以补入已有硬链接。
+
+常驻服务启动时，如果已索引目录暂时不可用，仍可从缓存按文件名搜索，结果标记为离线。服务检测到目录在原路径恢复后会重新扫描并恢复监听。此功能按路径识别目录，盘符被其他设备复用、挂载点在卸载后仍然存在时，无法可靠识别介质变化。
+
 ## 查询语法
 
 ```
@@ -211,7 +222,15 @@ chrome                  文件名子串
 name:=chrome.exe        精确名字
 chrome*  *.png  rep?rt  通配符
 ext:png,mp4             扩展名集合（精确；ext:p* 可用通配符）
+ext:pdf;docx            多扩展名，也支持分号分隔
+file:  folder:报告      文件，或名称含「报告」的目录
+case:Plan  ww:plan      区分大小写的子串、完整单词
+regex:^plan-\d{4}\.pdf$ 文件名正则，默认忽略大小写
 path:project            路径子串
+C:\work  C:/work  /src  直接输入路径，含空格时加双引号
+size:1kb..2mb           大小范围，包含两端
+dm:today  dc:yesterday  本地日期，分别按修改和创建时间
+dm:2026-01-01..2026-01-31   整月的修改记录
 size:>1GB  size:<10mb   大小
 modified:<7d  created:>2024-01-01
 type:image  is:dir  is:hidden
@@ -224,6 +243,7 @@ a b   a | b   !a   (a|b) c
 --mode filename|fulltext|combined    默认 filename
 --filter ext:rs,py  --filter size:>1mb  --filter type:image
 --filter path:src   --filter modified:<7d  --filter is:dir
+--sort size:desc                    文件名模式可用 name、path、ext、size、modified，默认升序
 --offset 20 --limit 20
 --json                               给 UI 用的稳定契约
 ```
@@ -255,12 +275,13 @@ macOS 构建 UI 需要 Metal 工具链和仓库指定的 nightly，Windows 目�
 - Windows 的 `size:` / `modified:` 现在是可用的：`USN_RECORD` 确实不含这两样，但索引是从 `$MFT` 的 FILE 记录里读的，不是从 USN 读的。见 `docs/CROSS-PLATFORM.md` §4.1。
 - **单字符查询仍是最坏情况**：`a` 3.8 ms @51.9 万节点（35.4 万候选，74% 的名字都命中）。时间一半在种子（扫 13.3 万个名字、物化 35.4 万个 id），一半在打分。见 `docs/PHASE4.md` §8。
 - 排序用到的深度是**存下来的**（1 字节/节点，519 KB @51.9 万），不是走父链算的 —— 因为 `--limit` 必须不影响答案，而父链行走是每候选约 10 次依赖加载。
-- 停机追赶只保证**名字**准确：探测命中的目录里，文件的 `size`/`mtime` 可能是旧值（改内容不动父目录 mtime）。`fastfind index` 刷新全部元数据。
-- macOS/Linux 的追赶是 O(目录数)（60k 次 `lstat`，77 ms 探测 / 129 ms 端到端 @51.9 万节点），不是 O(变更数)。真正的 O(变更数) 需要 FSEvents 的持久化事件 id。
+- 使用目录时间戳剪枝追赶时只保证**名字**准确，探测命中的目录里，文件的 `size`/`mtime` 可能是旧值（改内容不动父目录 mtime）。`fastfind index` 刷新全部元数据。
+- macOS 优先使用 FSEvents 日志，日志不可用时回退到目录遍历。Linux 在重启时探测目录。
 - 目录移动会触发一次全量重建（**2.09 s @3.07M 节点**）。这一次是语义上必须付的：一个目录换了父节点，它下面所有子树的连续区间都失效，没法局部修。变的是**谁来付** —— 写者付一次，然后立刻把基线发布出去并清空日志，所以不再每个启动的进程各付一遍。
 - 落盘不是「每 10 秒写全量」：普通变更加进 `delta.bin`（一条几百字节），只有攒到 **60,000 条或 4 MB**、或者发生了一次重建，才写一次 `snapshot.bin`。所以 1,000 个新文件只写 64 KB，快照的 mtime 一动没动。撞上上限的那一次不等 `--save-interval`：上限之后最多一分钟就写（`CAP_SAVE_GAP`），否则一次 `cargo build` 就能把 6 万条的上限顶到 8 万条。
-- PDF 和 DOCX 需要单独选择文档目录。macOS 可提取 PDF 文本层，三平台均支持 DOCX。暂不支持扫描件 OCR、旧版 DOC、XLSX 和 PPTX 正文检索。
-- **硬链接**：macOS/Linux 上每个名字都是一条独立记录，三个名字三个结果（`docs/HARDLINKS.md`）。Windows 上仍然是每个文件记录一条 —— `$MFT` 记录可以带多个 `$FILE_NAME`，但 `parse_full` 只返回一个；`index`/`doctor` 会报 `N file(s) with more than one name`，把这个缺口变成数字而不是沉默。带 `$ATTRIBUTE_LIST` 的记录同理（`N record(s) carry an $ATTRIBUTE_LIST`）。
-- **Windows 的 `exclude` 只对目录遍历那条路生效**：`$MFT` 是直接读整张表的，记录里只有名字和父 FRN、没有路径，要认前缀就得把路径重建出来——那正是读表想省掉的事。所以 Windows 上排除靠的是遍历回退路径（`scan_path` 的非 MFT 分支），这一点写在 `crates/platform/src/windows/mod.rs` 里而不是藏着。
+- PDF 和 DOCX 需要单独选择文档目录。三平台均可提取 PDF 文本层和 DOCX 正文。暂不支持扫描件 OCR、旧版 DOC、XLSX 和 PPTX 正文检索。
+- **硬链接**。macOS 和 Linux 按目录条目索引。Windows 的整卷索引保留 NTFS 基础记录中的多个非 DOS 文件名，尚未追踪 `$ATTRIBUTE_LIST` 指向的扩展记录。见 [硬链接设计](docs/HARDLINKS.md)。
+- **Windows 索引范围**。只有明确选中的 NTFS 盘根且能打开原始卷和 USN 日志时才使用 MFT。选择子目录、设置同盘排除项或权限不足时改为遍历，速度受目录数量和访问权限影响。日志发生断档时重新建库。当前没有代普通用户读取原始卷的提权服务。
+- **分页**。单个卷的搜索窗口仍限制在前 10,000 项，命中较多时建议缩小查询范围。
 - 原生删除不会立刻删内容文档：查询时被身份解析挡掉（不显示），磁盘上的文档要等下一次重建。
 - 内容检索是**先过滤再截断**：早先「先取页再复核」在删掉一半文件后，默认查询只能看到应得的 45%。

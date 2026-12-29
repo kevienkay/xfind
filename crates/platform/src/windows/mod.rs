@@ -29,26 +29,40 @@ pub use volume::{list_volumes, Volume};
 
 use crate::{Entry, ScanReport};
 
-/// Enumerate `path`, preferring the MFT path when it is a drive root.
-///
-/// `excludes` reaches the walk but **not** the `$MFT` pass: the records in the
-/// raw table carry a name and a parent reference, never a path, so comparing
-/// them against a path prefix would mean rebuilding every path first — the one
-/// thing reading the table directly exists to avoid. The consequence is
-/// documented rather than hidden: on Windows an excluded subtree is honoured by
-/// the live watcher and by the fallback walk, and a whole-volume index has to
-/// be restricted with `fastfind index <subdir>` instead.
+/// Check volume eligibility before invoking the callback. A readable drive
+/// alone does not imply NTFS (e.g. removable FAT volumes).
+pub fn mft_drive(path: &Path, excludes: &crate::Excludes) -> Option<char> {
+    let letter = record::drive_root(path)?;
+    if excludes
+        .paths()
+        .iter()
+        .any(|p| drive_letter(p) == Some(letter))
+    {
+        return None;
+    }
+    let vol = Volume::open(letter).ok()?;
+    vol.geometry().ok()?;
+    vol.ensure_journal().ok()?;
+    Some(letter)
+}
+
+/// A scoped walk preserves directory boundaries, including exclusions.
 pub fn scan_path(
     path: &Path,
     excludes: &crate::Excludes,
     cb: &mut dyn FnMut(&Entry<'_>),
 ) -> io::Result<ScanReport> {
-    if let Some(letter) = drive_letter(path) {
-        // Probe only. `Volume::open` needs administrator; on failure we fall
-        // back to a walk rather than failing the whole index run.
-        if Volume::open(letter).is_ok() {
-            return scan_volume(letter, cb);
-        }
+    if let Some(letter) = mft_drive(path, excludes) {
+        return mft::scan_index(letter, &mut |e| {
+            if e.frn == e.parent_frn {
+                cb(&Entry {
+                    name: &path.to_string_lossy(),
+                    ..*e
+                });
+            } else {
+                cb(e);
+            }
+        });
     }
     crate::walk::scan(path, excludes, cb)
 }
@@ -63,13 +77,19 @@ pub fn scan_path(
 /// the handle to exist, so this works on files the caller could not open.
 /// `FILE_FLAG_BACKUP_SEMANTICS` is what lets it work on directories too.
 pub fn file_reference_number(path: &Path) -> io::Result<u64> {
+    file_identity(path).map(|(id, _)| id)
+}
+
+/// The link count tells the watcher when one path event needs a whole
+/// MFT record refresh. Fetch both values from the same open handle.
+pub fn file_identity(path: &Path) -> io::Result<(u64, u32)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::HSTRING;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -84,7 +104,7 @@ pub fn file_reference_number(path: &Path) -> io::Result<u64> {
             // Required to open a *directory* at all; harmless for a file. The
             // flag is about backup software walking a tree, which is exactly
             // what this is for.
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
     }
@@ -96,5 +116,8 @@ pub fn file_reference_number(path: &Path) -> io::Result<u64> {
         let _ = CloseHandle(handle);
     }
     r.map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
-    Ok(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
+    Ok((
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        info.nNumberOfLinks,
+    ))
 }

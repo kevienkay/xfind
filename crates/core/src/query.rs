@@ -102,7 +102,28 @@ impl Pattern {
         Pattern::Glob(b.to_vec())
     }
 
-    /// Parse an `ext:` value.
+    /// Do not feed the Win32 extended-length prefix's question mark to
+    /// the glob matcher. UNC shares retain their leading double slash.
+    pub fn for_path(value: &str) -> Pattern {
+        if let Some(share) = value.strip_prefix(r"\\?\UNC\") {
+            return Pattern::parse(&format!(r"\\{share}"));
+        }
+        let path = value.strip_prefix(r"\\?\").unwrap_or(value);
+        if path.as_bytes().get(1) == Some(&b':') {
+            return Pattern::parse(&path.replace('/', "\\"));
+        }
+        Pattern::parse(path)
+    }
+
+    /// Match either spelling of an extended drive or UNC path.
+    pub fn matches_path(&self, raw: &[u8]) -> bool {
+        if let Some(share) = raw.strip_prefix(br"\\?\UNC\") {
+            return self.matches(&[br"\\", share].concat());
+        }
+        self.matches(raw.strip_prefix(br"\\?\").unwrap_or(raw))
+    }
+
+    /// Parse an \x60ext:\x60 value.
     ///
     /// A bare word is an *exact* extension, not a substring of one. `ext:rs`
     /// used to go through the generic parser and match `lib.rsx` as well, which
@@ -386,6 +407,8 @@ pub enum TimeSpec {
     Age(CmpOp, i64),
     /// Absolute unix timestamp.
     At(CmpOp, i64),
+    /// Half-open local calendar interval.
+    Between(i64, i64),
 }
 
 impl TimeSpec {
@@ -399,12 +422,24 @@ impl TimeSpec {
         match *self {
             TimeSpec::Age(op, secs) => op.test_i64(now - ts, secs),
             TimeSpec::At(op, abs) => op.test_i64(ts, abs),
+            TimeSpec::Between(start, end) => (start..end).contains(&ts),
         }
     }
 }
 
+/// Compile once per query, never once per candidate.
+#[derive(Debug, Clone)]
+pub struct NameRegex(pub regex::Regex);
+impl PartialEq for NameRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+impl Eq for NameRegex {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matcher {
+    Regex(NameRegex),
     Name(Pattern),
     Path(Pattern),
     Ext(Pattern),
@@ -475,6 +510,14 @@ fn lex(input: &str) -> Vec<Tok> {
                 in_quote = !in_quote;
             }
             _ if in_quote => buf.push(c),
+            // Keep regex groups and alternatives together until whitespace.
+            '(' | ')' | '|' | '!'
+                if buf
+                    .get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("regex:")) =>
+            {
+                buf.push(c)
+            }
             '(' => {
                 flush(&mut buf, &mut out);
                 out.push(Tok::LParen);
@@ -581,14 +624,52 @@ impl Parser {
     /// Returns an `Expr` rather than a single `Matcher` because some fields
     /// expand: `ext:png,mp4` becomes an OR of two exact extension tests.
     fn parse_matcher_expr(&self, word: &str) -> Expr {
+        // Check drive paths before aliases such as c: (created) or e: (extension).
+        let bytes = word.as_bytes();
+        let drive = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'));
+        if drive
+            || word.starts_with(['/', '\\'])
+            || (!word.contains(':') && word.contains(['/', '\\']))
+        {
+            return Expr::Term(Matcher::Path(Pattern::for_path(word)));
+        }
         let (field, value) = match word.find(':') {
             Some(i) if i > 0 && !word[..i].contains(['*', '?']) => (&word[..i], &word[i + 1..]),
             _ => ("", word),
         };
         let lfield = field.to_ascii_lowercase();
-        if matches!(lfield.as_str(), "ext" | "e") && value.contains(',') {
+        if matches!(lfield.as_str(), "file" | "folder" | "dir") {
+            let kind = if lfield == "file" {
+                Kind::File
+            } else {
+                Kind::Dir
+            };
+            let term = Expr::Term(Matcher::Kind(kind));
+            return if value.is_empty() {
+                term
+            } else {
+                Expr::And(vec![term, Expr::Term(Matcher::Name(Pattern::parse(value)))])
+            };
+        }
+        if matches!(lfield.as_str(), "size" | "s") {
+            if let Some((a, b)) = value.split_once("..") {
+                if let (Some((CmpOp::Eq, lo)), Some((CmpOp::Eq, hi))) =
+                    (parse_size(a), parse_size(b))
+                {
+                    return Expr::And(vec![
+                        Expr::Term(Matcher::Size(CmpOp::Ge, lo)),
+                        Expr::Term(Matcher::Size(CmpOp::Le, hi)),
+                    ]);
+                }
+                return Expr::Term(Matcher::Unsupported(word.into()));
+            }
+        }
+        if matches!(lfield.as_str(), "ext" | "e") && value.contains([',', ';']) {
             let parts: Vec<Expr> = value
-                .split(',')
+                .split([',', ';'])
                 .filter(|s| !s.is_empty())
                 .map(|s| Expr::Term(Matcher::Ext(Pattern::for_ext(s))))
                 .collect();
@@ -603,8 +684,20 @@ impl Parser {
 
     fn matcher(&self, field: &str, value: &str, word: &str) -> Matcher {
         match field {
+            "regex" | "case" | "wholeword" | "ww" => {
+                let pattern = match field {
+                    "case" => regex::escape(value),
+                    "regex" => format!("(?i){value}"),
+                    _ => format!(r"(?i)\b{}\b", regex::escape(value)),
+                };
+                regex::RegexBuilder::new(&pattern)
+                    .size_limit(2 << 20)
+                    .build()
+                    .map(|r| Matcher::Regex(NameRegex(r)))
+                    .unwrap_or_else(|_| Matcher::Unsupported(word.into()))
+            }
             "" | "name" | "n" => Matcher::Name(Pattern::parse(value)),
-            "path" | "p" | "in" => Matcher::Path(Pattern::parse(value)),
+            "path" | "p" | "in" => Matcher::Path(Pattern::for_path(value)),
             "ext" | "e" => Matcher::Ext(Pattern::for_ext(value)),
             "size" | "s" => match parse_size(value) {
                 Some((op, v)) => Matcher::Size(op, v),
@@ -655,22 +748,45 @@ pub fn parse_size(v: &str) -> Option<(CmpOp, u64)> {
         "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
-    Some((op, (num * mult) as u64))
+    let bytes = num * mult;
+    (bytes.is_finite() && bytes < u64::MAX as f64).then_some((op, bytes as u64))
 }
 
 /// Parse a time expression (`<7d`, `>2024-01-01`), without the field prefix.
 pub fn parse_time(v: &str, now: i64) -> Option<TimeSpec> {
     let lower = v.trim().to_ascii_lowercase();
-    // Keywords.
+    use chrono::{Local, NaiveDate};
+    let date = |s: &str| match s {
+        "today" => Some(
+            chrono::DateTime::from_timestamp(now, 0)?
+                .with_timezone(&Local)
+                .date_naive(),
+        ),
+        "yesterday" => chrono::DateTime::from_timestamp(now, 0)?
+            .with_timezone(&Local)
+            .date_naive()
+            .pred_opt(),
+        _ if s.len() == 10 => NaiveDate::parse_from_str(s, "%Y-%m-%d").ok(),
+        _ => None,
+    };
+    let midnight = |d: NaiveDate| {
+        Some(
+            d.and_hms_opt(0, 0, 0)?
+                .and_local_timezone(Local)
+                .earliest()?
+                .timestamp(),
+        )
+    };
+    if let Some((a, b)) = lower.split_once("..") {
+        return Some(TimeSpec::Between(
+            midnight(date(a)?)?,
+            midnight(date(b)?.succ_opt()?)?,
+        ));
+    }
+    if let Some(d) = date(&lower) {
+        return Some(TimeSpec::Between(midnight(d)?, midnight(d.succ_opt()?)?));
+    }
     match lower.as_str() {
-        "today" => {
-            let midnight = now - (now.rem_euclid(86_400));
-            return Some(TimeSpec::At(CmpOp::Ge, midnight));
-        }
-        "yesterday" => {
-            let midnight = now - now.rem_euclid(86_400);
-            return Some(TimeSpec::At(CmpOp::Ge, midnight - 86_400));
-        }
         "thisweek" | "week" => return Some(TimeSpec::Age(CmpOp::Le, 7 * 86_400)),
         "thismonth" | "month" => return Some(TimeSpec::Age(CmpOp::Le, 30 * 86_400)),
         "thisyear" | "year" => return Some(TimeSpec::Age(CmpOp::Le, 365 * 86_400)),
@@ -680,12 +796,16 @@ pub fn parse_time(v: &str, now: i64) -> Option<TimeSpec> {
     let (op, rest) = split_op(&lower)?;
     let rest = rest.trim();
 
-    // Absolute date: YYYY-MM-DD.
-    if rest.len() == 10 && rest.as_bytes()[4] == b'-' {
-        let y: i64 = rest[0..4].parse().ok()?;
-        let m: i64 = rest[5..7].parse().ok()?;
-        let d: i64 = rest[8..10].parse().ok()?;
-        return Some(TimeSpec::At(op, days_from_civil(y, m, d) * 86_400));
+    // Explicit comparisons and ranges use the same local day boundary.
+    if let Some(day) = date(rest) {
+        let start = midnight(day)?;
+        let end = midnight(day.succ_opt()?)?;
+        return Some(match op {
+            CmpOp::Eq => TimeSpec::Between(start, end),
+            CmpOp::Gt => TimeSpec::At(CmpOp::Ge, end),
+            CmpOp::Le => TimeSpec::At(CmpOp::Lt, end),
+            _ => TimeSpec::At(op, start),
+        });
     }
 
     // Relative age: 7d / 2h / 30m / 45s.
@@ -703,7 +823,7 @@ pub fn parse_time(v: &str, now: i64) -> Option<TimeSpec> {
         "y" | "year" => 365 * 86_400,
         _ => return None,
     };
-    Some(TimeSpec::Age(op, num * mult))
+    Some(TimeSpec::Age(op, num.checked_mul(mult)?))
 }
 
 fn split_op(v: &str) -> Option<(CmpOp, &str)> {
@@ -723,17 +843,6 @@ fn split_op(v: &str) -> Option<(CmpOp, &str)> {
     None
 }
 
-/// Howard Hinnant's `days_from_civil`.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +854,22 @@ mod tests {
             Expr::Term(m) => m,
             other => panic!("expected term, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn date_windows_end_at_next_local_midnight() {
+        let today = parse_time("today", NOW).unwrap();
+        let yesterday = parse_time("yesterday", NOW).unwrap();
+        assert!(today.test(NOW, NOW));
+        assert!(!yesterday.test(NOW, NOW));
+        let TimeSpec::Between(start, end) = yesterday else {
+            panic!()
+        };
+        assert!(yesterday.test(start, NOW));
+        assert!(!yesterday.test(end, NOW));
+        assert!(today.test(end, NOW));
+        assert!(parse_time("2024-02-30", NOW).is_none());
+        assert!(parse_time("999999999999999999d", NOW).is_none());
     }
 
     #[test]
@@ -802,13 +927,20 @@ mod tests {
             term("modified:<7d"),
             Matcher::Time(TimeField::Modified, TimeSpec::Age(CmpOp::Lt, 7 * 86_400))
         );
+        let TimeSpec::Between(start, end) = parse_time("2024-01-01", NOW).unwrap() else {
+            panic!()
+        };
         assert_eq!(
             term("created:>2024-01-01"),
-            Matcher::Time(
-                TimeField::Created,
-                TimeSpec::At(CmpOp::Gt, days_from_civil(2024, 1, 1) * 86_400)
-            )
+            Matcher::Time(TimeField::Created, TimeSpec::At(CmpOp::Ge, end))
         );
+        assert_eq!(
+            parse_time("=2024-01-01", NOW),
+            Some(TimeSpec::Between(start, end))
+        );
+        let inclusive = parse_time("<=2024-01-01", NOW).unwrap();
+        assert!(inclusive.test(end - 1, NOW));
+        assert!(!inclusive.test(end, NOW));
     }
 
     #[test]

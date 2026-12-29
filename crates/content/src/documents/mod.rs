@@ -53,10 +53,6 @@ impl Format {
         }
     }
 
-    fn supported(self) -> bool {
-        self == Self::Docx || cfg!(target_os = "macos")
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Pdf => "PDF",
@@ -572,13 +568,19 @@ impl Library {
         };
         let blocks: Vec<Block> = serde_json::from_slice(bytes)?;
         let terms = query_tokens(query)?;
-        let best = blocks.iter().max_by_key(|block| {
-            let lower = block.text.to_lowercase();
-            terms
-                .iter()
-                .filter(|&term| lower.contains(term.as_str()))
-                .count()
-        });
+        // Filename search asks for the beginning of a document. An empty
+        // max_by_key tie would otherwise return its last page.
+        let best = if terms.is_empty() {
+            blocks.first()
+        } else {
+            blocks.iter().max_by_key(|block| {
+                let lower = block.text.to_lowercase();
+                terms
+                    .iter()
+                    .filter(|&term| lower.contains(term.as_str()))
+                    .count()
+            })
+        };
         Ok(best.map(|block| {
             let needles: Vec<_> = terms.iter().map(String::as_str).collect();
             Preview {
@@ -726,7 +728,11 @@ impl Library {
                 let stamp = Stamp::new(&md);
                 let readable = File::open(&path).is_ok();
                 if previous.remove(&path).is_some_and(|old| {
+                    // Revisit PDFs skipped by the previous Windows/Linux reader.
+                    let newly_supported =
+                        format == Format::Pdf && old.outcome == Outcome::Unsupported;
                     old.stamp == stamp
+                        && !newly_supported
                         && (old.outcome != Outcome::Unreadable) == readable
                         && !(retry_failures
                             && matches!(old.outcome, Outcome::TimedOut | Outcome::Invalid))
@@ -735,8 +741,6 @@ impl Library {
                 }
                 let parsed = if !readable {
                     Parsed::skipped(Outcome::Unreadable)
-                } else if !format.supported() {
-                    Parsed::skipped(Outcome::Unsupported)
                 } else if stamp.size > MAX_INPUT {
                     Parsed::skipped(Outcome::TooLarge)
                 } else {

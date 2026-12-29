@@ -15,6 +15,7 @@ pub enum ChangeKind {
     Rename,
     /// Content or attributes changed; identity and name are unchanged.
     Metadata,
+    HardLink,
     Other,
 }
 
@@ -32,7 +33,9 @@ impl Change {
         // Order matters. A rename emits two records — OLD_NAME then NEW_NAME —
         // and only the NEW one carries the destination. A hard-link change also
         // reports a new parent, so it must be treated as a rename.
-        let kind = if rec.is_rename_new() || rec.is_hard_link() {
+        let kind = if rec.is_hard_link() {
+            ChangeKind::HardLink
+        } else if rec.is_rename_new() {
             ChangeKind::Rename
         } else if rec.is_delete() {
             ChangeKind::Delete

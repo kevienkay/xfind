@@ -297,6 +297,7 @@ impl Volume {
         if buf.len() < 1 << 20 {
             buf.resize(1 << 20, 0);
         }
+        let target = self.query_journal()?.next_usn;
         let mut cursor = from_usn;
         loop {
             let input = ReadUsnJournalDataV0 {
@@ -323,8 +324,8 @@ impl Volume {
                 break; // no progress: avoid a spin
             }
             cursor = next;
-            if n < buf.len() {
-                break; // drained
+            if cursor >= target {
+                break;
             }
         }
         Ok(cursor)

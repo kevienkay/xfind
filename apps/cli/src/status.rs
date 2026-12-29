@@ -136,7 +136,7 @@ pub struct Scan {
     pub denied: u64,
     pub mounts: u64,
     /// Files with more than one name. See `ScanReport::hardlinks`: on POSIX
-    /// every name is indexed, on Windows one per record.
+    /// every name is indexed, on Windows base-record long names are included.
     pub hardlinks: u64,
     /// Records whose names may be split across extension records.
     pub attr_list: u64,

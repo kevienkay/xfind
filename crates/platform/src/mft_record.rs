@@ -187,6 +187,13 @@ pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> Option<usize> {
     if apply_fixups(record, usa_off, usa_count).is_none() {
         return None;
     }
+    let complete = visit_links(record, |_, name| out.push(name));
+    complete.then_some(out.len())
+}
+
+/// Read long-name directory entries from an already fixed-up FILE record.
+/// Returning false signals that additional names can live in other records.
+fn visit_links(record: &[u8], mut emit: impl FnMut(u64, String)) -> bool {
     let used = u32::from_le_bytes(record[0x18..0x1C].try_into().unwrap_or([0; 4])) as usize;
     let first = u16::from_le_bytes([record[0x14], record[0x15]]) as usize;
     let end = used.min(record.len());
@@ -216,17 +223,40 @@ pub fn all_names(record: &mut [u8], out: &mut Vec<String>) -> Option<usize> {
                     if v[0x41] != NS_DOS && 0x42 + bytes <= at_len {
                         let mut s = String::new();
                         crate::ntfs::decode_utf16(&v[0x42..0x42 + bytes], &mut s);
-                        out.push(s);
+                        emit(u64::from_le_bytes(v[..8].try_into().unwrap()), s);
                     }
                 }
             }
         }
         off += len;
     }
-    if has_list {
+    !has_list
+}
+
+/// Additional directory entries in a base record, after parse_full.
+/// Skip the primary entry, not all entries with its basename: hard links
+/// in different folders can have identical names.
+pub fn additional_links(record: &[u8], info: &RecordInfo, primary: &str) -> Vec<(u64, String)> {
+    let mut links = Vec::new();
+    if info.names > 1 && !info.meta.is_dir && record.len() >= 0x30 {
+        visit_links(record, |parent, name| {
+            if !name.is_empty() && (parent != info.parent_frn || name != primary) {
+                links.push((parent, name));
+            }
+        });
+    }
+    links
+}
+
+/// NTFS file record numbers are 32-bit on the supported volumes. Keep
+/// the sequence and record number intact, with the extra name's ordinal
+/// in bits 32..47. Refuse unsupported layouts rather than truncate IDs.
+pub fn link_key(frn: u64, index: usize) -> Option<u64> {
+    if frn & 0x0000_ffff_0000_0000 != 0 {
         return None;
     }
-    Some(out.len())
+    let ordinal = u16::try_from(index.checked_add(1)?).ok()?;
+    Some(frn | (u64::from(ordinal) << 32))
 }
 
 /// A base record's file, with the parent that places it in the tree.
@@ -931,6 +961,30 @@ mod tests {
 
     /// A hard link adds a second real name. The first one wins, which is what
     /// the USN stream did: one entry per record, not one per link.
+    #[test]
+    fn links_preserve_parents_and_skip_dos_aliases() {
+        let mut record = build(
+            FLAG_IN_USE,
+            0,
+            &[
+                file_name(42, "same.txt", 1, 0),
+                file_name(42, "SAME~1.TXT", 2, 0),
+                file_name(99, "same.txt", 1, 0),
+                file_name(42, "other.txt", 1, 0),
+            ],
+        );
+        let mut name = String::new();
+        let info = parse_full(&mut record, &mut name).unwrap();
+        assert_eq!(
+            additional_links(&record, &info, &name),
+            [(99, "same.txt".into()), (42, "other.txt".into())]
+        );
+        let frn = (7u64 << 48) | 55;
+        assert_ne!(link_key(frn, 0), link_key(frn, 1));
+        assert_ne!(link_key(frn, 0), Some(frn));
+        assert_eq!(link_key(1 << 32, 0), None);
+    }
+
     #[test]
     fn a_hard_link_does_not_replace_the_first_name() {
         let mut r = build(

@@ -10,6 +10,7 @@ use super::{Block, Format, Outcome, Parsed, MAX_INPUT, MAX_TEXT};
 
 const MAX_XML: usize = 8 << 20;
 const MAX_BLOCKS: usize = 10_000;
+const MAX_PAGES: usize = 1_000;
 const WORD_NS: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const STRICT_WORD_NS: &[u8] = b"http://purl.oclc.org/ooxml/wordprocessingml/main";
 
@@ -17,9 +18,6 @@ pub fn extract(path: &Path) -> Parsed {
     let Some(format) = Format::of(path) else {
         return Parsed::skipped(Outcome::Unsupported);
     };
-    if !format.supported() {
-        return Parsed::skipped(Outcome::Unsupported);
-    }
     let Ok(file) = File::open(path) else {
         return Parsed::skipped(Outcome::Unreadable);
     };
@@ -149,7 +147,7 @@ fn push_block(blocks: &mut Vec<Block>, bytes: &mut usize, position: u32, text: &
     end < text.len() || blocks.len() >= MAX_BLOCKS
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "portable-pdf")))]
 fn pdf(bytes: Vec<u8>) -> Result<Parsed, Outcome> {
     use objc2::msg_send;
     use objc2::rc::{autoreleasepool, Retained};
@@ -169,7 +167,6 @@ fn pdf(bytes: Vec<u8>) -> Result<Parsed, Outcome> {
     }
     let class = AnyClass::get(c"PDFDocument").ok_or(Outcome::Unsupported)?;
 
-    const MAX_PAGES: usize = 1_000;
     autoreleasepool(|_| {
         let data = NSData::with_bytes(&bytes);
         // These selectors use the same types as the
@@ -207,7 +204,27 @@ fn pdf(bytes: Vec<u8>) -> Result<Parsed, Outcome> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-fn pdf(_: Vec<u8>) -> Result<Parsed, Outcome> {
-    Err(Outcome::Unsupported)
+#[cfg(any(not(target_os = "macos"), feature = "portable-pdf"))]
+fn pdf(bytes: Vec<u8>) -> Result<Parsed, Outcome> {
+    use pdf_extract::{output_doc_page, Document, PlainTextOutput};
+    // The caller isolates this reader in the same time-limited child as DOCX.
+    let doc = Document::load_mem(&bytes).map_err(|_| Outcome::Invalid)?;
+    if doc.is_encrypted() {
+        return Err(Outcome::Protected);
+    }
+    let pages = doc.get_pages();
+    if pages.is_empty() {
+        return Err(Outcome::Invalid);
+    }
+    let mut blocks = Vec::new();
+    let mut used = 0;
+    for &page in pages.keys().take(MAX_PAGES) {
+        let mut text = String::new();
+        output_doc_page(&doc, &mut PlainTextOutput::new(&mut text), page)
+            .map_err(|_| Outcome::Invalid)?;
+        if push_block(&mut blocks, &mut used, page, &text) {
+            return Ok(Parsed::new(blocks, true));
+        }
+    }
+    Ok(Parsed::new(blocks, pages.len() > MAX_PAGES))
 }

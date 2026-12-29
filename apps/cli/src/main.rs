@@ -161,6 +161,7 @@ OPTIONS
   --progress        content: print `progress considered=N indexed=N total=N ms=N`
                     to stderr while reading (same cadence; `total` is exact)
   --limit <n>       max results (default {limit})
+  --sort <order>    name, path, size, modified, ext (append :desc for descending)
   --offset <n>      skip the first n results
   --mode <m>        filename (default) | fulltext | combined
   --filter <k:v>    structured filter, repeatable: ext:rs,py  size:>1mb
@@ -559,6 +560,10 @@ fn build_index(
             return None;
         }
     };
+    if !root.exists() {
+        eprintln!("root disappeared during scan: {}", root.display());
+        return None;
+    }
     let scan_ms = scan_started.elapsed();
 
     let build_started = Instant::now();
@@ -609,12 +614,17 @@ fn build_index(
     if let Some(id) = journal_marker {
         cp.last_usn = marker_to_i64(id);
     }
+    #[cfg(windows)]
+    if let Some(j) = report.journal {
+        cp.journal_id = j.journal_id;
+        cp.last_usn = j.next_usn;
+        cp.next_usn = j.next_usn;
+        cp.lowest_valid_usn = j.lowest_valid_usn;
+    }
     if let Err(e) = cp.save(&native_dir(&dir).join("checkpoint.bin")) {
         eprintln!("cannot write checkpoint: {e}");
         return None;
     }
-    #[cfg(windows)]
-    record_journal_checkpoint(root, &dir);
 
     if !quiet {
         println!(
@@ -635,24 +645,16 @@ fn build_index(
                 }
             );
         }
-        // Windows only: sizes and timestamps come from a second pass over the
-        // raw $MFT. Printing it is how a user (and CI) can tell whether that
-        // pass actually happened, instead of inferring it from an empty
-        // `size:` result.
+        // MFT records supply metadata during the enumeration pass.
         if report.with_meta > 0 {
             println!("  metadata   {:>12} (from $MFT)", num(report.with_meta));
         }
-        // Hard links, said out loud on both platforms because the two do
-        // different things: POSIX indexes every name (so this is "included"),
-        // Windows indexes one per record (so this is "how many are missing").
-        // A number that is silently zero on one platform and silently non-zero
-        // on the other is how the two backends drift apart.
         if report.hardlinks > 0 {
             println!(
                 "  hardlinks  {:>12} ({})",
                 num(report.hardlinks),
                 if cfg!(windows) {
-                    "one name per record indexed"
+                    "long names from base records indexed"
                 } else {
                     "every name indexed"
                 }
@@ -882,18 +884,21 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
         };
         (replayed, Some(r.marker))
     };
-    // Windows keeps its own marker inside `usn_catch_up`; the others have no
-    // journal at all, so there is nothing to record.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let marker: Option<u64> = None;
     #[cfg(windows)]
-    let replayed = match usn_catch_up(root, &dir, &snap) {
-        Some(c) => {
-            changes = c;
-            strategy = Strategy::Journal;
-            true
-        }
-        None => false,
+    let (replayed, marker) = if is_mft_snapshot(root, &snap) {
+        // A walk uses path IDs. Mixing it into an FRN snapshot would
+        // duplicate entries and orphan children, so rebuild on journal gaps.
+        let Some((updates, cursor)) = usn_catch_up(root, &dir, &snap, &configured_excludes(db))
+        else {
+            return fresh_build(true, Strategy::FullScan);
+        };
+        changes = updates;
+        strategy = Strategy::Journal;
+        (true, Some(cursor))
+    } else {
+        (false, None)
     };
     #[cfg(not(any(windows, target_os = "macos")))]
     let replayed = false;
@@ -985,7 +990,7 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
     };
     let t = Instant::now();
     if !changes.is_empty() {
-        match log.append(&changes) {
+        match log.append(&changes).and_then(|_| log.sync()) {
             // The checkpoint below is written only after this, so a crash
             // between the two replays the same changes — which is why records
             // are absolute rather than relative.
@@ -994,8 +999,12 @@ fn resume_index(root: &Path, db: &Path, deep: bool, lock: &VolumeLock) -> Option
                 eprintln!("cannot append to the change log ({e}); writing the snapshot");
                 if let Err(e) = live.save(&snap_path) {
                     eprintln!("cannot persist catch-up: {e}");
+                    return None;
                 }
-                let _ = log.clear();
+                if let Err(e) = log.clear() {
+                    eprintln!("cannot clear change log: {e}");
+                    return None;
+                }
             }
         }
     }
@@ -1037,80 +1046,133 @@ fn write_checkpoint(dir: &Path, live: &LiveIndex, journal_marker: Option<u64>) {
     // was when this index was last known good".
     if let Some(id) = journal_marker {
         cp.last_usn = marker_to_i64(id);
+        #[cfg(windows)]
+        {
+            cp.next_usn = cp.last_usn;
+        }
     }
     if let Err(e) = cp.save(&cp_path) {
         eprintln!("cannot write checkpoint: {e}");
     }
 }
 
-/// Replay the USN journal from the last checkpoint.
-///
-/// Returns `None` whenever the journal cannot be trusted (recreated, purged, or
-/// no volume handle), which is the caller's cue to fall back to a walk.
+/// NTFS reserves record 5 for the volume root. Only whole-volume MFT
+/// snapshots use these IDs. A normal walk hashes the root path instead.
 #[cfg(windows)]
-fn usn_catch_up(root: &Path, dir: &Path, snap: &Snapshot) -> Option<Vec<Change>> {
-    use fastfind_platform::windows::{drive_letter, usn, Volume};
+fn is_mft_snapshot(root: &Path, snap: &Snapshot) -> bool {
+    fastfind_platform::ntfs::drive_root(root).is_some()
+        && snap
+            .roots
+            .iter()
+            .any(|&r| snap.table.frn[r as usize] & 0xffff_ffff_ffff == 5)
+}
 
-    let letter = drive_letter(root)?;
-    let vol = Volume::open(letter).ok()?;
-    let cp = Checkpoint::load(&native_dir(&dir).join("checkpoint.bin")).ok()?;
+#[cfg(windows)]
+fn usn_catch_up(
+    root: &Path,
+    dir: &Path,
+    snap: &Snapshot,
+    excludes: &fastfind_platform::Excludes,
+) -> Option<(Vec<Change>, u64)> {
+    use fastfind_platform::windows::{mft_drive, usn, MftRecords, Volume};
+    let letter = mft_drive(root, excludes)?;
+    let cp = Checkpoint::load(&native_dir(dir).join("checkpoint.bin")).ok()?;
     let (plan, info) = usn::resume_plan(letter, Some(&cp)).ok()?;
-    let from_usn = match plan {
-        fastfind_core::checkpoint::Recovery::Incremental { from_usn } => from_usn,
-        fastfind_core::checkpoint::Recovery::Rebuild(reason) => {
-            if std::env::var_os("FF_DEBUG_RESUME").is_some() {
-                eprintln!("  journal unusable: {}", reason.explain());
-            }
-            return None;
-        }
+    let fastfind_core::checkpoint::Recovery::Incremental { from_usn } = plan else {
+        return None;
     };
-
-    // The journal covers the whole volume; the index covers `root`. A record is
-    // in scope when its parent is already in our tree, or was created by an
-    // earlier record in this same replay.
-    let root_frn = snap
-        .roots
-        .first()
-        .map(|&r| snap.table.frn[r as usize])
-        .unwrap_or(0);
-    let mut in_scope: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut out: Vec<Change> = Vec::new();
+    if from_usn < info.first_usn {
+        return None;
+    }
+    let vol = Volume::open(letter).ok()?;
+    let mut changed = std::collections::BTreeMap::new();
+    let budget = (snap.table.len() / 8).clamp(8192, 60000);
     let next = usn::read_changes(&vol, from_usn, info.journal_id, &mut |c| {
-        let known = c.parent_frn == root_frn
-            || snap.table.node_for_frn(c.parent_frn).is_some()
-            || in_scope.contains(&c.parent_frn)
-            || c.frn == root_frn;
-        if !known {
+        if c.frn & 0xffff_ffff_ffff == 5 {
             return;
         }
-        match c.kind {
-            usn::ChangeKind::Delete => out.push(Change::Remove { frn: c.frn }),
-            _ => {
-                in_scope.insert(c.frn);
-                out.push(Change::Upsert {
-                    frn: c.frn,
-                    parent_frn: c.parent_frn,
-                    name: c.name.clone(),
-                    // USN_RECORD carries no size or timestamps.
-                    size: SIZE_UNKNOWN,
-                    mtime: TIME_UNKNOWN,
-                    ctime: TIME_UNKNOWN,
-                    attrs: c.attrs,
-                });
-            }
+        if changed.len() <= budget {
+            // A final CLOSE must not mask a deletion. Reuse of the
+            // record slot gives the new file a different sequence/FRN.
+            let deleted = changed.entry(c.frn).or_insert(false);
+            *deleted |= c.kind == usn::ChangeKind::Delete;
         }
     })
     .ok()?;
+    if changed.len() > budget || next < info.next_usn {
+        return None;
+    }
+    let cursor = u64::try_from(next).ok()?;
+    if changed.is_empty() {
+        return Some((Vec::new(), cursor));
+    }
+    let reader = MftRecords::open_volume(vol).ok()?;
+    let mut updates = Vec::with_capacity(changed.len());
+    for (frn, deleted) in changed {
+        if deleted {
+            updates.push(Change::Remove { frn });
+            remove_old_aliases(snap, frn, 0, &mut updates);
+        } else {
+            refresh_mft_record(&reader, snap, frn, &mut updates)?;
+        }
+    }
+    Some((updates, cursor))
+}
 
-    let mut cp = cp;
-    cp.journal_id = info.journal_id;
-    cp.last_usn = next;
-    cp.lowest_valid_usn = info.lowest_valid_usn;
-    cp.next_usn = info.next_usn;
-    cp.node_count = snap.table.len() as u64;
-    cp.saved_at = now_unix();
-    let _ = cp.save(&native_dir(&dir).join("checkpoint.bin"));
-    Some(out)
+#[cfg(windows)]
+fn remove_old_aliases(snap: &Snapshot, frn: u64, mut count: usize, out: &mut Vec<Change>) {
+    while let Some(id) = fastfind_platform::mft_record::link_key(frn, count) {
+        if snap.table.node_for_frn(id).is_none() {
+            break;
+        }
+        out.push(Change::Remove { frn: id });
+        count += 1;
+    }
+}
+
+/// USN and path notifications both describe a single event. Reconcile
+/// all names against the same final record, including a promoted alias
+/// when the previous primary name has been removed.
+#[cfg(windows)]
+fn refresh_mft_record(
+    reader: &fastfind_platform::windows::MftRecords,
+    snap: &Snapshot,
+    frn: u64,
+    out: &mut Vec<Change>,
+) -> Option<()> {
+    use fastfind_platform::mft_record::{additional_links, link_key, parse_full};
+    let mut bytes = reader.record_at(frn).ok()??;
+    let mut name = String::new();
+    let record = parse_full(&mut bytes, &mut name)?;
+    if !record.meta.in_use || u64::from(record.sequence) != frn >> 48 {
+        out.push(Change::Remove { frn });
+        remove_old_aliases(snap, frn, 0, out);
+        return Some(());
+    }
+    let meta = record.meta;
+    let links = additional_links(&bytes, &record, &name);
+    remove_old_aliases(snap, frn, links.len(), out);
+    for (idx, (parent_frn, alias)) in links.into_iter().enumerate() {
+        out.push(Change::Upsert {
+            frn: link_key(frn, idx)?,
+            parent_frn,
+            name: alias,
+            size: meta.size,
+            mtime: meta.mtime,
+            ctime: meta.ctime,
+            attrs: meta.attrs,
+        });
+    }
+    out.push(Change::Upsert {
+        frn,
+        parent_frn: record.parent_frn,
+        name,
+        size: if meta.is_dir { SIZE_UNKNOWN } else { meta.size },
+        mtime: meta.mtime,
+        ctime: meta.ctime,
+        attrs: meta.attrs,
+    });
+    Some(())
 }
 
 /// How long a replay may take before we give up and walk.
@@ -1219,33 +1281,6 @@ fn fsevents_catch_up(
     }
 }
 
-/// Record where the journal was when a full scan finished, so the next start can
-/// replay from there instead of scanning again.
-#[cfg(windows)]
-fn record_journal_checkpoint(root: &Path, dir: &Path) {
-    use fastfind_platform::windows::{drive_letter, Volume};
-
-    let Some(letter) = drive_letter(root) else {
-        return;
-    };
-    let Ok(vol) = Volume::open(letter) else {
-        return;
-    };
-    let Ok(info) = vol.query_journal() else {
-        return;
-    };
-    let cp_path = native_dir(&dir).join("checkpoint.bin");
-    let mut cp = Checkpoint::load(&cp_path).unwrap_or_else(|_| Checkpoint::new(0));
-    cp.journal_id = info.journal_id;
-    // The scan may have raced a few journal records; replaying them is
-    // idempotent, so being slightly behind is safe and being ahead is not.
-    cp.last_usn = info.next_usn;
-    cp.lowest_valid_usn = info.lowest_valid_usn;
-    cp.next_usn = info.next_usn;
-    cp.saved_at = now_unix();
-    let _ = cp.save(&cp_path);
-}
-
 fn cmd_catchup(argv: &[String]) -> i32 {
     let args = Args::parse(argv);
     let target = args.pos.first().cloned().unwrap_or_else(|| ".".to_string());
@@ -1299,6 +1334,18 @@ fn cmd_search(argv: &[String]) -> i32 {
         },
         None => SearchMode::Filename,
     };
+    let sort = match args.flag("sort") {
+        Some(s) => {
+            match fastfind_app::Sort::parse(s) {
+                Some(sort) if mode == SearchMode::Filename => Some(sort),
+                _ => {
+                    eprintln!("search: --sort requires filename mode and name|path|ext|size|modified[:desc]");
+                    return 2;
+                }
+            }
+        }
+        None => None,
+    };
     let db = args.db_dir();
     let dir = find_index_dir(&db, args.flag("volume"));
 
@@ -1325,6 +1372,7 @@ fn cmd_search(argv: &[String]) -> i32 {
             limit,
             offset,
             filters: raw_filters.clone(),
+            sort,
             snippets: args.has("snippets"),
         };
         match ipc::query(&db, &ireq) {
@@ -1379,6 +1427,7 @@ fn cmd_search(argv: &[String]) -> i32 {
         .mode(mode)
         .limit(limit)
         .offset(offset);
+    req.sort = sort;
     for v in &raw_filters {
         match SearchFilter::parse(v, now) {
             Some(f) => req.filters.push(f),
@@ -1610,36 +1659,43 @@ fn cmd_serve(argv: &[String]) -> i32 {
             }
         };
 
-        // Before the resume scan, not after: `serve` is reachable the moment
-        // its socket is bound, and a client that creates a file while the
-        // scan is running would otherwise be indexed by neither — the scan
-        // has already looked, and the stream had not started. Both halves
-        // report success, which is what makes the hole invisible.
-        let watcher = match fastfind_platform::watch::watch(root) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                eprintln!(
-                    "note: cannot watch {} ({e}); the index will not follow changes",
-                    root.display()
-                );
-                None
+        let lock = Arc::new(lock);
+        locks.push(Arc::clone(&lock));
+        // A disconnected root must not prevent the other volumes from
+        // starting. Replay the local log without touching the missing tree
+        // or advancing its journal checkpoint.
+        let (live, connected, publish_first, touched) = if !root.exists() && snap_path.is_file() {
+            match load_snapshot(&dir) {
+                Ok((s, _)) if s.describes(root.to_string_lossy().as_bytes()) => {
+                    eprintln!("offline: {} — serving cached names", root.display());
+                    (Arc::new(LiveIndex::new(s)), None, false, Vec::new())
+                }
+                _ => {
+                    eprintln!("cannot load offline index for {}", root.display());
+                    return 1;
+                }
             }
+        } else {
+            // Queue events before starting the scan, including events that
+            // arrive after a directory was scanned but before IPC is ready.
+            let watcher = fastfind_platform::watch::watch(root)
+                .map_err(|e| {
+                    eprintln!("note: cannot watch {} ({e}); will retry", root.display());
+                })
+                .ok();
+            let Some(resumed) = resume_index(root, &db, deep, &lock) else {
+                return 1;
+            };
+            if args.has("timings") {
+                println!("{}", resumed.timings());
+            }
+            (
+                resumed.live,
+                watcher.map(|w| (w, resumed.delta)),
+                resumed.replay_rebuilt,
+                resumed.touched,
+            )
         };
-
-        let resumed = match resume_index(root, &db, deep, &lock) {
-            Some(r) => r,
-            None => return 1,
-        };
-        // Held until this function returns. Dropping it here would unlock an
-        // index the writer threads below are still saving to.
-        locks.push(lock);
-
-        // The window's startup cost is this number, so it is worth being able
-        // to see it without a profiler.
-        if args.has("timings") {
-            println!("{}", resumed.timings());
-        }
-        let live = resumed.live;
         if use_mmap {
             map_serving_postings(&live, &native_dir(&dir));
         }
@@ -1675,12 +1731,12 @@ fn cmd_serve(argv: &[String]) -> i32 {
             human_bytes(live.read(|s| s.index.mapped_postings_bytes()) as u64)
         );
 
-        if let Some(w) = spawn_writer(
+        writers.push(spawn_writer(
             root,
             &live,
             snap_path,
-            resumed.delta,
-            watcher,
+            connected,
+            lock,
             shutdown.clone(),
             save_every,
             save_min_changes,
@@ -1689,14 +1745,12 @@ fn cmd_serve(argv: &[String]) -> i32 {
             // A replay that rebuilt the layout has already paid the 2.09 s; the
             // record that caused it is still in the log, so publish the result
             // before the next reader pays it again.
-            resumed.replay_rebuilt,
+            publish_first,
             // What the catch-up found: the content index has no journal, so
             // this list is the only way it learns about the downtime.
-            resumed.touched,
+            touched,
             use_mmap,
-        ) {
-            writers.push(w);
-        }
+        ));
         volumes.push(ipc::Volume {
             live,
             content,
@@ -1819,8 +1873,8 @@ fn spawn_writer(
     root: &Path,
     live: &Arc<fastfind_core::LiveIndex>,
     snap_path: PathBuf,
-    mut log: DeltaLog,
-    watcher: Option<fastfind_platform::watch::Watch>,
+    mut connected: Option<(fastfind_platform::watch::Watch, DeltaLog)>,
+    lock: Arc<VolumeLock>,
     shutdown: Arc<AtomicBool>,
     save_every: u64,
     min_changes: usize,
@@ -1829,7 +1883,7 @@ fn spawn_writer(
     publish_first: bool,
     touched: Vec<PathBuf>,
     use_mmap: bool,
-) -> Option<std::thread::JoinHandle<()>> {
+) -> std::thread::JoinHandle<()> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
     let db = db.to_path_buf();
@@ -1837,117 +1891,172 @@ fn spawn_writer(
     // made during startup are queued instead of falling into the gap between
     // "the scan looked" and "the stream started". Replaying them here is
     // idempotent: each one is resolved against the index the scan produced.
-    watcher.map(|watcher| {
-        std::thread::spawn(move || {
-            let mut last_save = Instant::now();
-            let mut log_broken = false;
-            // Set by a batch that rebuilt the layout, or by a replay that did:
-            // cleared by the save that publishes it. See the comment where the
-            // batch case is set.
-            let mut publish_now = publish_first;
-            // The content index is kept current by handing the changed text
-            // files to a `content` child, not by indexing them here: the daemon
-            // holds the content index read-only on purpose (that is what lets
-            // `fastfind content` run at all while the app is up), so writing to
-            // it from this thread would undo E2.
-            let mut content = ContentFollower::new(&db, &root, content_interval, &touched);
-            // Read once, outside the loop. Re-reading per batch would print the
-            // exclusion list on every write in the tree, and the file cannot
-            // change without a restart anyway — `config` is not on the hot path.
-            let excludes = configured_excludes(&db);
-            // The write here is two very different things, and the gate is
-            // about the second one. Appending a batch to the change log costs
-            // bytes proportional to the batch — that happens every time. The
-            // 296 MB rewrite of `snapshot.bin` is what the budget below rations:
-            // it buys nothing until the log is long enough that replaying it at
-            // startup would be slower than rewriting it now.
-            loop {
-                let batch = watcher.recv_batch(
-                    Some(Duration::from_millis(200)),
-                    Duration::from_millis(120),
-                    Duration::from_millis(400),
-                );
-                if let Some(paths) = batch {
-                    // Before `reconcile_batch`, which borrows them: the follower
-                    // only wants the names, and a path that has already been
-                    // deleted by the time the child reads it is skipped there.
-                    content.note(&paths);
-                    let changes = reconcile_batch(&live, &root, &paths, &excludes);
-                    if !changes.is_empty() {
-                        let stats = live.apply(&changes);
-                        // A batch that forced a rebuild is the one case where
-                        // the log is worse than useless. The layout changed (a
-                        // directory moved, or the delta outgrew the table), so
-                        // every reader that replays this record pays the same
-                        // rebuild again — 2.09 s at 3.07M nodes, measured, for
-                        // each start. The writer has already paid it. Publishing
-                        // the baseline here is what makes it a one-time cost.
-                        //
-                        // The gate below is about *ordinary* changes, which the
-                        // log carries at a few hundred bytes each; it is not the
-                        // right question for a batch that already rewrote the
-                        // layout in memory. Without this, the baseline on disk
-                        // stays stale until 60,000 changes accumulate, and every
-                        // cold start in between re-pays a rebuild nobody needed
-                        // it to.
-                        if stats.rebuilt {
-                            publish_now = true;
-                            if use_mmap {
-                                map_serving_postings(&live, snap_path.parent().expect("snapshot directory"));
-                            }
-                        }
-                        // After `apply`, not before: a record that reached the
-                        // log but not the table would be replayed by the next
-                        // start, so the order only decides whether a crash
-                        // loses the record or merely repeats it.
-                        if let Err(e) = log.append(&changes) {
-                            if !log_broken {
-                                eprintln!(
-                                    "cannot append to the change log ({e}); changes are in memory and in the journal only"
-                                );
-                                log_broken = true;
-                            }
-                        }
-                    }
+    std::thread::spawn(move || {
+        let mut last_save = Instant::now();
+        let mut log_broken = false;
+        // Set by a batch that rebuilt the layout, or by a replay that did:
+        // cleared by the save that publishes it. See the comment where the
+        // batch case is set.
+        let mut publish_now = publish_first;
+        // The content index is kept current by handing the changed text
+        // files to a `content` child, not by indexing them here: the daemon
+        // holds the content index read-only on purpose (that is what lets
+        // `fastfind content` run at all while the app is up), so writing to
+        // it from this thread would undo E2.
+        let mut content = ContentFollower::new(&db, &root, content_interval, &touched);
+        // Read once, outside the loop. Re-reading per batch would print the
+        // exclusion list on every write in the tree, and the file cannot
+        // change without a restart anyway — `config` is not on the hot path.
+        let excludes = configured_excludes(&db);
+        // The write here is two very different things, and the gate is
+        // about the second one. Appending a batch to the change log costs
+        // bytes proportional to the batch — that happens every time. The
+        // 296 MB rewrite of `snapshot.bin` is what the budget below rations:
+        // it buys nothing until the log is long enough that replaying it at
+        // startup would be slower than rewriting it now.
+        let mut next_probe = Instant::now();
+        let mut next_retry = Instant::now();
+        while !shutdown.load(Ordering::Relaxed) {
+            let Some((watcher, log)) = connected.as_mut() else {
+                // No open append handle during a rescan: the new
+                // baseline will replace the previous log.
+                std::thread::sleep(Duration::from_millis(200));
+                if Instant::now() < next_retry {
+                    continue;
                 }
-                // Runs on every turn of the loop, not only after a batch: the
-                // point of the interval is that a single file saved now becomes
-                // searchable shortly after, and the loop is already awake every
-                // 200 ms waiting for the next one.
-                content.tick();
-                if shutdown.load(Ordering::Relaxed) {
-                    break;
+                next_retry = Instant::now() + Duration::from_secs(1);
+                if !root
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+                    || std::fs::read_dir(&root).is_err()
+                {
+                    continue;
                 }
-                // `publish_now` ignores the interval on purpose: it is not about
-                // volume, it is about a layout the log cannot represent.
-                let due = save_due(
-                    log.changes(),
-                    log.bytes(),
-                    min_changes,
-                    last_save.elapsed(),
-                    save_every,
-                );
-                if publish_now || due {
-                    match live.save(&snap_path) {
-                        // Only after the baseline is renamed into place: the
-                        // log is what covers the window between the two, and
-                        // clearing it first would leave neither.
-                        Ok(()) => {
-                            if let Err(e) = log.clear() {
-                                eprintln!("cannot truncate the change log: {e}");
-                            }
-                            publish_now = false;
-                        }
-                        Err(e) => eprintln!("save failed: {e}"),
-                    }
-                    last_save = Instant::now();
+                let Ok(w) = fastfind_platform::watch::watch(&root) else {
+                    next_retry = Instant::now() + Duration::from_secs(10);
+                    continue;
+                };
+                // A disk may have been changed by a different OS.
+                // Rebuild off the query lock, then swap complete trees.
+                let Some(snapshot) = build_index(&root, &db, true, false, &lock) else {
+                    next_retry = Instant::now() + Duration::from_secs(10);
+                    continue;
+                };
+                let directory = snap_path.parent().expect("snapshot directory");
+                let Ok(delta) = DeltaLog::open(&directory.join("delta.bin")) else {
+                    eprintln!("cannot reopen log for {}", root.display());
+                    next_retry = Instant::now() + Duration::from_secs(10);
+                    continue;
+                };
+                let old = live.write(|s| std::mem::replace(s, snapshot));
+                drop(old);
+                if use_mmap {
+                    map_serving_postings(&live, directory);
+                }
+                connected = Some((w, delta));
+                publish_now = false;
+                log_broken = false;
+                last_save = Instant::now();
+                eprintln!("watching {} again", root.display());
+                continue;
+            };
+            let batch = watcher.recv_batch(
+                Some(Duration::from_millis(200)),
+                Duration::from_millis(120),
+                Duration::from_millis(400),
+            );
+            if batch.is_some() || Instant::now() >= next_probe {
+                next_probe = Instant::now() + Duration::from_secs(1);
+                if !root.is_dir() {
+                    // Never interpret a whole volume disappearing as a
+                    // batch of user deletions. Keep the searchable snapshot.
+                    connected = None;
+                    continue;
                 }
             }
-            // No rewrite on shutdown. The log already holds every applied
-            // batch, so a clean exit costs nothing and an unclean one replays
-            // at most the budget. Writing 296 MB to say goodbye is the thing
-            // this file exists to stop doing.
-        })
+            if let Some(paths) = batch {
+                // Before `reconcile_batch`, which borrows them: the follower
+                // only wants the names, and a path that has already been
+                // deleted by the time the child reads it is skipped there.
+                content.note(&paths);
+                let changes = reconcile_batch(&live, &root, &paths, &excludes);
+                if !changes.is_empty() {
+                    let stats = live.apply(&changes);
+                    // A batch that forced a rebuild is the one case where
+                    // the log is worse than useless. The layout changed (a
+                    // directory moved, or the delta outgrew the table), so
+                    // every reader that replays this record pays the same
+                    // rebuild again — 2.09 s at 3.07M nodes, measured, for
+                    // each start. The writer has already paid it. Publishing
+                    // the baseline here is what makes it a one-time cost.
+                    //
+                    // The gate below is about *ordinary* changes, which the
+                    // log carries at a few hundred bytes each; it is not the
+                    // right question for a batch that already rewrote the
+                    // layout in memory. Without this, the baseline on disk
+                    // stays stale until 60,000 changes accumulate, and every
+                    // cold start in between re-pays a rebuild nobody needed
+                    // it to.
+                    if stats.rebuilt {
+                        publish_now = true;
+                        if use_mmap {
+                            map_serving_postings(
+                                &live,
+                                snap_path.parent().expect("snapshot directory"),
+                            );
+                        }
+                    }
+                    // After `apply`, not before: a record that reached the
+                    // log but not the table would be replayed by the next
+                    // start, so the order only decides whether a crash
+                    // loses the record or merely repeats it.
+                    if let Err(e) = log.append(&changes) {
+                        if !log_broken {
+                            eprintln!(
+                                    "cannot append to the change log ({e}); changes are in memory and in the journal only"
+                                );
+                            log_broken = true;
+                        }
+                    }
+                }
+            }
+            // Runs on every turn of the loop, not only after a batch: the
+            // point of the interval is that a single file saved now becomes
+            // searchable shortly after, and the loop is already awake every
+            // 200 ms waiting for the next one.
+            content.tick();
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            // `publish_now` ignores the interval on purpose: it is not about
+            // volume, it is about a layout the log cannot represent.
+            let due = save_due(
+                log.changes(),
+                log.bytes(),
+                min_changes,
+                last_save.elapsed(),
+                save_every,
+            );
+            if publish_now || due {
+                match live.save(&snap_path) {
+                    // Only after the baseline is renamed into place: the
+                    // log is what covers the window between the two, and
+                    // clearing it first would leave neither.
+                    Ok(()) => {
+                        if let Err(e) = log.clear() {
+                            eprintln!("cannot truncate the change log: {e}");
+                        }
+                        publish_now = false;
+                    }
+                    Err(e) => eprintln!("save failed: {e}"),
+                }
+                last_save = Instant::now();
+            }
+        }
+        // No rewrite on shutdown. The log already holds every applied
+        // batch, so a clean exit costs nothing and an unclean one replays
+        // at most the budget. Writing 296 MB to say goodbye is the thing
+        // this file exists to stop doing.
     })
 }
 
@@ -3103,18 +3212,12 @@ fn cmd_doctor(argv: &[String]) -> i32 {
                         problems += 1;
                     }
                 }
-                // Hard links: a number on both platforms, because the two answer
-                // differently and the difference is otherwise invisible. POSIX
-                // indexed every name; Windows indexed one per record, and this is
-                // how many records had more. Not a problem either way — a problem
-                // is something that can be fixed, and this one cannot without an
-                // index format change (`docs/HARDLINKS.md`).
                 if scan.hardlinks > 0 {
                     println!(
                         "         {} file(s) with more than one name ({})",
                         num(scan.hardlinks),
                         if cfg!(windows) {
-                            "one name per record indexed"
+                            "long names from base records indexed"
                         } else {
                             "every name indexed"
                         }
@@ -4374,6 +4477,10 @@ fn reconcile_against(
     // still real.
     let root_dev = fastfind_platform::stat_path(root).ok().map(|e| e.dev);
 
+    #[cfg(windows)]
+    let use_frn = is_mft_snapshot(root, snap);
+    #[cfg(windows)]
+    let mut linked = std::collections::BTreeSet::new();
     for path in paths {
         // The scan skipped this subtree, so the index has nothing for it — and
         // without this check the watcher would put it back on the next event,
@@ -4392,6 +4499,30 @@ fn reconcile_against(
         }
         match fastfind_platform::stat_path(path) {
             Ok(e) => {
+                #[cfg(windows)]
+                let e = if use_frn {
+                    use fastfind_platform::windows::file_reference_number;
+                    let mut entry = e;
+                    let Ok((frn, links)) = fastfind_platform::windows::file_identity(path) else {
+                        continue;
+                    };
+                    let parent = path.parent().unwrap_or(root);
+                    let Ok(parent_frn) = file_reference_number(parent) else {
+                        continue;
+                    };
+                    if links > 1
+                        || fastfind_platform::mft_record::link_key(frn, 0)
+                            .is_some_and(|key| snap.table.node_for_frn(key).is_some())
+                    {
+                        linked.insert(frn);
+                        continue;
+                    }
+                    entry.frn = frn;
+                    entry.parent_frn = parent_frn;
+                    entry
+                } else {
+                    e
+                };
                 if root_dev.is_some_and(|dev| {
                     fastfind_platform::walk::is_foreign(e.dev, path.as_path(), dev)
                 }) {
@@ -4440,9 +4571,38 @@ fn reconcile_against(
                 // identity through (parent, name) in the index.
                 let bytes = path.to_string_lossy();
                 if let Some(node) = snap.resolve_path(bytes.as_bytes()) {
+                    #[cfg(windows)]
+                    if use_frn {
+                        let base = snap.table.frn[node as usize] & !0x0000_ffff_0000_0000;
+                        if fastfind_platform::mft_record::link_key(base, 0)
+                            .is_some_and(|key| snap.table.node_for_frn(key).is_some())
+                        {
+                            linked.insert(base);
+                        }
+                    }
                     removes.push(Change::Remove {
                         frn: snap.table.frn[node as usize],
                     });
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if !linked.is_empty() {
+        if let Some(reader) = fastfind_platform::ntfs::drive_root(root)
+            .and_then(|letter| fastfind_platform::windows::MftRecords::open(letter).ok())
+        {
+            let mut batch = Vec::new();
+            for frn in linked {
+                batch.clear();
+                if refresh_mft_record(&reader, snap, frn, &mut batch).is_some() {
+                    for change in batch.drain(..) {
+                        match change {
+                            Change::Remove { .. } => removes.push(change),
+                            Change::Upsert { .. } => upserts.push((usize::MAX, change)),
+                        }
+                    }
                 }
             }
         }

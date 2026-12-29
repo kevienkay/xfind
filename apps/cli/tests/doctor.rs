@@ -72,8 +72,16 @@ impl Sandbox {
     }
 
     fn serve(&mut self) {
-        let child = Command::new(BIN)
-            .args(["serve", self.root().to_str().unwrap()])
+        self.serve_roots(false);
+    }
+
+    fn serve_roots(&mut self, all: bool) {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("serve");
+        if !all {
+            cmd.arg(self.root());
+        }
+        let child = cmd
             .arg("--db")
             .arg(self.db())
             .args(["--idle-exit", "60"])
@@ -276,4 +284,46 @@ fn a_directory_the_scan_could_not_read_is_still_visible_days_later() {
         "an index with a hole in it is one more problem than one without:\n{before}\n---\n{after}"
     );
     assert_eq!(code, 1, "{after}");
+}
+
+#[test]
+fn cached_volume_survives_startup_and_resumes_watching_on_return() {
+    use fastfind_app::ipc::{query, Request};
+    let mut s = Sandbox::new("reconnect");
+    s.index();
+    let other = s.base.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("online.txt"), b"here").unwrap();
+    assert!(s.run(&["index", other.to_str().unwrap()]).status.success());
+    let detached = s.base.join("detached");
+    fs::rename(s.root(), &detached).unwrap();
+    s.serve_roots(true);
+    // Query the daemon directly. Falling back to a CLI search on disk
+    // would hide both a failed startup and a lost watch registration.
+    let has = |name: &str, missing: bool| {
+        query(&s.db(), &Request::new(name))
+            .unwrap()
+            .response
+            .unwrap()
+            .results
+            .iter()
+            .any(|r| r.name == name && r.volume_missing == missing)
+    };
+    let wait_for = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !has(name, false) {
+            assert!(Instant::now() < deadline, "{name} never reached the daemon");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert!(has("seed.txt", true));
+    assert!(has("online.txt", false));
+    fs::remove_file(detached.join("docs/seed.txt")).unwrap();
+    fs::write(detached.join("offline-edit.txt"), b"one").unwrap();
+    fs::rename(&detached, s.root()).unwrap();
+    wait_for("offline-edit.txt");
+    assert!(!has("seed.txt", false));
+    fs::write(s.root().join("live-edit.txt"), b"two").unwrap();
+    wait_for("live-edit.txt");
+    assert!(has("online.txt", false));
 }

@@ -50,6 +50,61 @@ pub struct SearchStats {
     pub unranked: bool,
 }
 
+/// Keep the smallest keys from the complete match set. The caller supplies
+/// a stable tie-breaker shared with its cross-volume merge.
+pub fn ordered_hits<K: Ord>(
+    snap: &Snapshot,
+    q: &Query,
+    keep: usize,
+    mut key: impl FnMut(NodeId) -> K,
+) -> (Vec<Hit>, SearchStats) {
+    let mut heap = BinaryHeap::new();
+    let mut stats = SearchStats::default();
+    let mut ctx = Ctx {
+        snap,
+        now: q.now,
+        buf: Vec::new(),
+        spans: Vec::new(),
+    };
+    let mut visit = |node| {
+        if snap.table.is_deleted(node) || !ctx.eval(&q.expr, node) {
+            return;
+        }
+        stats.evaluated += 1;
+        let item = (key(node), node);
+        if heap.len() < keep {
+            heap.push(item)
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if item < *worst {
+                *worst = item;
+            }
+        }
+    };
+    if let Some(seed) = seed_candidates(snap, &q.expr) {
+        for &node in &seed.nodes {
+            visit(node);
+        }
+        for &node in &snap.delta {
+            if seed.nodes.binary_search(&node).is_err() {
+                visit(node);
+            }
+        }
+    } else {
+        stats.full_scan = true;
+        for node in 0..snap.table.len() as NodeId {
+            visit(node);
+        }
+    }
+    stats.candidates = stats.evaluated;
+    (
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|(_, node)| Hit { node, score: 0 })
+            .collect(),
+        stats,
+    )
+}
+
 /// Top `limit` hits.
 pub fn search(snap: &Snapshot, q: &Query, limit: usize) -> (Vec<Hit>, SearchStats) {
     search_page(snap, q, limit, 0)
@@ -342,11 +397,19 @@ impl ColPred {
                 TimeSpec::Age(op, secs) => {
                     time_mask::<FIRST>(acc, &t.mtime, op, secs, |ts| now - ts)
                 }
+                TimeSpec::Between(a, b) => {
+                    time_mask::<FIRST>(acc, &t.mtime, CmpOp::Ge, a, |ts| ts);
+                    time_mask::<false>(acc, &t.mtime, CmpOp::Lt, b, |ts| ts)
+                }
                 TimeSpec::At(op, abs) => time_mask::<FIRST>(acc, &t.mtime, op, abs, |ts| ts),
             },
             ColPred::Created(spec) => match spec {
                 TimeSpec::Age(op, secs) => {
                     time_mask::<FIRST>(acc, &t.ctime, op, secs, |ts| now - ts)
+                }
+                TimeSpec::Between(a, b) => {
+                    time_mask::<FIRST>(acc, &t.ctime, CmpOp::Ge, a, |ts| ts);
+                    time_mask::<false>(acc, &t.ctime, CmpOp::Lt, b, |ts| ts)
                 }
                 TimeSpec::At(op, abs) => time_mask::<FIRST>(acc, &t.ctime, op, abs, |ts| ts),
             },
@@ -671,10 +734,17 @@ impl Ctx<'_> {
         let t = &snap.table;
         let i = node as usize;
         match m {
+            Matcher::Regex(r) => {
+                std::str::from_utf8(snap.names.get(t.name[i])).is_ok_and(|s| r.0.is_match(s))
+            }
             Matcher::Name(p) => p.matches(snap.names.get(t.name[i])),
             Matcher::Path(p) => {
                 snap.path_into_scratch(node, &mut self.spans, &mut self.buf);
-                p.matches(&self.buf)
+                if snap.sep == b'\\' {
+                    p.matches_path(&self.buf)
+                } else {
+                    p.matches(&self.buf)
+                }
             }
             Matcher::Ext(p) => p.matches(snap.ext_of(node)),
             Matcher::Size(op, want) => {
