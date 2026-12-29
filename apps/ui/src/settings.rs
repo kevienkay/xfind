@@ -48,6 +48,7 @@ impl SetLanguage {
 
 pub struct Settings {
     pub roots: Vec<Root>,
+    indexed_folders_first: bool,
     pub back_focus: gpui_kit::FocusHandle,
     pub scroll: gpui_kit::ScrollHandle,
     pub excludes: Vec<String>,
@@ -74,6 +75,7 @@ impl Settings {
         hotkey.update(cx, |input, cx| input.set_value(shortcut, window, cx));
         Self {
             roots: Vec::new(),
+            indexed_folders_first: false,
             back_focus: cx.focus_handle(),
             scroll: gpui_kit::ScrollHandle::new(),
             excludes: cfg.exclude,
@@ -209,13 +211,14 @@ fn run(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mut cmd = Command::new(bin);
-    cmd.arg(command)
-        .arg(root)
-        .arg("--db")
-        .arg(db)
-        .arg("--progress");
     if command == "content" {
-        cmd.arg("--yes");
+        cmd.args(crate::first_run::argv_content(db, root));
+    } else {
+        cmd.arg(command)
+            .arg(root)
+            .arg("--db")
+            .arg(db)
+            .arg("--progress");
     }
     let mut reason = String::new();
     let status = crate::job_process::run(&mut cmd, cancel, |line| {
@@ -264,7 +267,7 @@ pub fn check_root(db: &Path, selected: &Path) -> Result<PathBuf, String> {
         if root.starts_with(&indexed) || indexed.starts_with(&root) {
             return Err(tf(
                 Key::FolderOverlapsIndex,
-                &[&indexed.display().to_string()],
+                &[&crate::display_path(&indexed)],
             ));
         }
         if dir == volume_dir(db, &root) {
@@ -282,10 +285,7 @@ fn check_roots(db: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         let root = check_root(db, path)?;
         for other in &roots {
             if root.starts_with(other) || other.starts_with(&root) {
-                return Err(tf(
-                    Key::FolderOverlapsIndex,
-                    &[&other.display().to_string()],
-                ));
+                return Err(tf(Key::FolderOverlapsIndex, &[&crate::display_path(other)]));
             }
             if volume_dir(db, &root) == volume_dir(db, other) {
                 return Err(t(Key::FolderNameConflict).into());
@@ -440,6 +440,13 @@ impl FastFind {
     ) {
         if let Some(value) = action.pick() {
             self.change_language(value, window, cx);
+        }
+    }
+
+    pub(super) fn open_content_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some(settings) = self.settings.as_mut() {
+            settings.indexed_folders_first = true;
         }
     }
 
@@ -758,7 +765,7 @@ impl FastFind {
                     .p_3()
                     .rounded_md()
                     .bg(palette.surface)
-                    .child(div().text_sm().child(root.path.display().to_string()))
+                    .child(div().text_sm().child(crate::display_path(&root.path)))
                     .child(
                         div()
                             .text_xs()
@@ -822,6 +829,27 @@ impl FastFind {
                     .child(t(Key::NoFoldersIndexed)),
             );
         }
+        let indexed_folders = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(t(Key::IndexedFolders)),
+            )
+            .child(roots)
+            .child(
+                control("add-root", t(Key::AddFolder), busy, palette)
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
+            )
+            .into_any_element();
+        let (indexed_folders_first, indexed_folders_last) = if settings.indexed_folders_first {
+            (Some(indexed_folders), None)
+        } else {
+            (None, Some(indexed_folders))
+        };
         let mut excludes = div().flex().flex_col().gap_2();
         for (index, path) in settings.excludes.iter().enumerate() {
             let path = path.clone();
@@ -830,7 +858,13 @@ impl FastFind {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().text_sm().child(path.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .child(crate::display_path(&path)),
+                    )
                     .child(
                         control(("remove-exclude", index), t(Key::Remove), busy, palette).on_click(
                             cx.listener(move |this, _, _, cx| this.remove_exclusion(&path, cx)),
@@ -919,6 +953,7 @@ impl FastFind {
                     })
                     .child(message)
             }))
+            .children(indexed_folders_first)
             .child(
                 div()
                     .flex()
@@ -1049,23 +1084,7 @@ impl FastFind {
                             ),
                     )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(t(Key::IndexedFolders)),
-                    )
-                    .child(roots)
-                    .child(
-                        control("add-root", t(Key::AddFolder), busy, palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
-                    ),
-            )
+            .children(indexed_folders_last)
             .child(
                 div()
                     .pt_4()

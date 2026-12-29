@@ -208,7 +208,7 @@ impl Documents {
             .gap_1();
         for (i, hit) in page.hits.iter().enumerate() {
             let name = hit.path.file_name().unwrap_or_default().to_string_lossy();
-            let folder = hit.path.parent().unwrap_or(&hit.path).display();
+            let folder = crate::display_path(hit.path.parent().unwrap_or(&hit.path));
             let label = format!("{}. {name} · {folder}", i + 1);
             rows = rows.child(
                 control(("change-hit", i), &label, false, palette)
@@ -237,7 +237,7 @@ impl Documents {
             .child(
                 div()
                     .text_color(palette.muted)
-                    .child(hit.path.to_string_lossy().into_owned()),
+                    .child(crate::display_path(&hit.path)),
             )
             .child(div().text_color(palette.snippet).child(preview));
         if let Some(error) = &changes.open_error {

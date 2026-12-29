@@ -535,7 +535,7 @@ pub fn render(
     on_privacy: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let root_line = match target {
-        Some(IndexTarget::Root(root)) => root.display().to_string(),
+        Some(IndexTarget::Root(root)) => crate::display_path(root),
         Some(IndexTarget::AllVolumes) => t(Key::ScopeVolumesLabel).to_string(),
         None => t(Key::NoHomeDirectory).to_string(),
     };

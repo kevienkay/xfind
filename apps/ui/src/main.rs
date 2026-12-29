@@ -1679,9 +1679,10 @@ impl FastFind {
                 )
                 .into_any_element();
         }
-        let needs_content = notice
-            .as_deref()
-            .is_some_and(|message| message == t(Key::ContentNotIndexed));
+        let needs_content = mode == SearchMode::FullText
+            && !starting
+            && !self.searching
+            && notice.as_deref() == Some(t(Key::ContentNotIndexed));
         let body = if count == 0 {
             let (title, detail) = if starting {
                 (
@@ -1734,9 +1735,10 @@ impl FastFind {
                             false,
                             palette,
                         )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                        ),
+                        .self_center()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_content_settings(window, cx);
+                        })),
                     )
                 })
                 .into_any_element()
@@ -1906,7 +1908,7 @@ impl FastFind {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(result.path.clone()),
+                                    .child(display_path(&result.path)),
                             )
                             .when(!self.selection.extra.is_empty(), |bar| {
                                 bar.child(format!("× {}", self.selection.extra.len() + 1))
@@ -2188,15 +2190,16 @@ fn row(
     query: &str,
     wide: bool,
 ) -> impl IntoElement {
-    let path = SharedString::from(r.path.clone());
-    let menu_path = path.clone();
+    let display = SharedString::from(display_path(&r.path));
+    let parent = parent_location(&display);
+    let menu_path = SharedString::from(r.path.clone());
     let menu_name = SharedString::from(r.name.clone());
     let movable = !r.is_dir && !r.volume_missing;
     div()
         .id(("row", index))
         .role(gpui_kit::Role::ListItem)
         .aria_label(r.name.clone())
-        .aria_description(r.path.clone())
+        .aria_description(display.clone())
         .aria_selected(selected)
         .flex()
         .items_center()
@@ -2216,7 +2219,7 @@ fn row(
             d.cursor_pointer().hover(|d| d.bg(palette.hover))
         })
         .when(!current, |d| d.opacity(0.55))
-        .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(display.clone()).build(window, cx))
         .on_click(move |event, window, cx| {
             if current {
                 window.dispatch_action(
@@ -2304,7 +2307,7 @@ fn row(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(parent_location(&r.path)),
+                        .child(parent),
                 ),
         )
         .when(wide, |d| {
@@ -2385,17 +2388,71 @@ fn literal_name_ranges(name: &str, query: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
+/// Format an index path for display. The stored path is used for I/O.
+fn display_path(path: impl AsRef<Path>) -> String {
+    let text = path.as_ref().to_string_lossy();
+    #[cfg(windows)]
+    return windows_display_path(&text).into_owned();
+    #[cfg(not(windows))]
+    return text.into_owned();
+}
+
+#[cfg(any(windows, test))]
+fn windows_display_path(path: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let Some(extended) = path.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if let [drive, b':', b'\\', ..] = extended.as_bytes() {
+        if drive.is_ascii_alphabetic() {
+            return Cow::Borrowed(extended);
+        }
+    }
+    if let Some(unc) = extended.strip_prefix(r"UNC\") {
+        return Cow::Owned(format!(r"\\{unc}"));
+    }
+    // Volume GUIDs and other device paths need their namespace prefix.
+    Cow::Borrowed(path)
+}
+
 fn parent_location(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let Some((parent, _)) = normalized.rsplit_once('/') else {
+    let Some(parent) = Path::new(path).parent() else {
         return String::new();
     };
-    let components: Vec<_> = parent.split('/').filter(|part| !part.is_empty()).collect();
+    let text = parent.to_string_lossy();
+    let separators = |c| c == '/' || (cfg!(windows) && c == '\\');
+    let components: Vec<_> = text
+        .split(separators)
+        .filter(|part| !part.is_empty())
+        .collect();
     if components.len() > 3 {
-        format!("…/{}", components[components.len() - 3..].join("/"))
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        format!("…{sep}{}", components[components.len() - 3..].join(sep))
     } else {
-        parent.to_string()
+        text.into_owned()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_path_labels_keep_drive_roots_and_network_shares_readable() {
+    for (path, expected) in [
+        (r"\\?\D:\", r"D:\"),
+        (r"\\?\D:\资料\合同.pdf", r"D:\资料\合同.pdf"),
+        (r"\\?\UNC\server\share\合同.pdf", r"\\server\share\合同.pdf"),
+        (r"\\?\Volume{example}\", r"\\?\Volume{example}\"),
+        (r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0"),
+        (r"D:\", r"D:\"),
+        ("/home/alice", "/home/alice"),
+    ] {
+        assert_eq!(windows_display_path(path), expected);
+        assert_eq!(
+            display_path(path),
+            if cfg!(windows) { expected } else { path }
+        );
+    }
+    #[cfg(windows)]
+    assert_eq!(parent_location(r"D:\test.txt"), r"D:\");
 }
 
 /// The left half of the status bar.
@@ -3810,6 +3867,46 @@ mod experience {
 mod product_compatibility {
     use super::*;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+    #[gpui_kit::test]
+    fn content_setup_is_centered_and_opens_the_folder_actions(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("db");
+        let root = temp.path().join("documents");
+        std::fs::create_dir(&root).unwrap();
+        let dir = fastfind_app::paths::volume_dir(&db, &root);
+        let native = fastfind_app::paths::native_dir(&dir);
+        fastfind_app::paths::write_root(&dir, &root);
+        std::fs::write(native.join("snapshot.bin"), []).unwrap();
+
+        let (view, vx) = cx.add_window_view(|window, cx| {
+            let mut view = scroll_pages::one_page(window, cx);
+            view.db = db.clone();
+            view.clear_results();
+            view.mode = SearchMode::FullText;
+            view.query_notice = Some(t(Key::ContentNotIndexed).into());
+            view
+        });
+        vx.simulate_resize(size(px(560.), px(320.)));
+        vx.update(|window, cx| window.render_frame(cx));
+        let button = vx.update(|window, _| {
+            let button = window.find_by_label(t(Key::SetupFileContents));
+            let bounds = button.bounds();
+            assert!(button.visible());
+            let center_x = bounds.origin.x + bounds.size.width / 2.;
+            assert!((center_x - px(280.)).abs() < px(3.));
+            button.path().last().cloned().unwrap()
+        });
+        vx.update(|window, cx| window.click(button, cx));
+        vx.update(|window, cx| window.render_frame(cx));
+        vx.update(|window, cx| {
+            assert!(view.read(cx).settings.is_some());
+            let index = window.find_by_label(t(Key::IndexFileContents));
+            assert!(index.visible());
+            assert!(index.bounds().origin.y + index.bounds().size.height <= px(320.));
+        });
+    }
 
     #[gpui_kit::test]
     fn tab_traverses_controls_enter_activates_and_escape_returns_from_settings(

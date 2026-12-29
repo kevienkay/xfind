@@ -443,10 +443,10 @@ define_strings! {
         "جرّب اسمًا أقصر أو وضع بحث آخر أو تحقق من المجلدات المفهرسة في الإعدادات.",
     ],
     SetupFileContents => [
-        "Set up file contents…", "设置文件内容…", "設定檔案內容…", "ファイル内容を設定…",
-        "파일 내용 설정…", "Dateiinhalte einrichten…", "Configurer le contenu des fichiers…",
-        "Configurar contenido de archivos…", "Configurar conteúdo dos arquivos…",
-        "إعداد محتوى الملفات…",
+        "Choose folders to index…", "选择要索引的目录…", "選擇要索引的資料夾…", "索引を作成するフォルダを選択…",
+        "인덱싱할 폴더 선택…", "Ordner zum Indizieren auswählen…", "Choisir les dossiers à indexer…",
+        "Elegir las carpetas que se indexarán…", "Escolher pastas para indexar…",
+        "اختر المجلدات المراد فهرستها…",
     ],
     EmptyStarting => [
         "Starting the index — this takes a few seconds on a full disk.",

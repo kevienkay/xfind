@@ -256,7 +256,7 @@ impl Documents {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(path.to_string_lossy().into_owned()),
+                            .child(crate::display_path(&path)),
                     )
                     .child(
                         control(("remove-doc-folder", i), t(Key::Remove), self.busy, palette)
