@@ -5,6 +5,8 @@
 //! reading content snippets never blocks text input. A revision prevents an
 //! older reply from replacing the current query.
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod appearance;
 mod controls;
 mod documents;
@@ -44,6 +46,7 @@ use gpui_kit::{
 use fastfind_app::ipc::{Conn, Request};
 use fastfind_app::lock::{LockError, VolumeLock};
 use fastfind_app::paths::{default_db, find_index_dir, has_native, indexed_volumes, native_dir};
+use fastfind_app::process::background_command;
 use fastfind_app::single;
 #[cfg(test)]
 use fastfind_app::MatchedField;
@@ -2781,7 +2784,7 @@ fn spawn_daemon(db: &Path) -> Result<Child, String> {
         .append(true)
         .open(db.join("service.log"))
         .map_err(|e| tf(Key::CannotWriteServiceLog, &[&e.to_string()]))?;
-    Command::new(&bin)
+    background_command(&bin)
         .arg("serve")
         .arg("--db")
         .arg(db)

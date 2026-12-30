@@ -42,7 +42,10 @@
 //! implementation of "how far along is the scan" to drift.
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
+
+use fastfind_app::process::background_command;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{div, App, Window};
@@ -333,7 +336,7 @@ pub fn run_cancellable(
 ) {
     let result = (|| {
         if !resume_content {
-            let mut cmd = Command::new(bin);
+            let mut cmd = background_command(bin);
             cmd.args(argv(db, target));
             let mut diagnostic = String::new();
             let status = crate::job_process::run(&mut cmd, cancel, |line| {
@@ -360,7 +363,7 @@ pub fn run_cancellable(
                 .map_err(|_| crate::job_process::cancelled().to_string())?;
             let mut completed = ContentProgress::default();
             for root in target.content_roots(db) {
-                let mut cmd = Command::new(bin);
+                let mut cmd = background_command(bin);
                 cmd.args(argv_content(db, &root));
                 let mut last = ContentProgress::default();
                 let result = crate::job_process::run(&mut cmd, cancel, |line| {

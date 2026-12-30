@@ -149,6 +149,21 @@ def verify_macos(dmg, version):
         print('Verified disk image, signature, private install, offline search and uninstall')
 
 
+def windows_subsystem(binary):
+    with binary.open('rb') as file:
+        if file.read(2) != b'MZ':
+            raise RuntimeError(f'missing DOS header: {binary}')
+        file.seek(0x3c)
+        pe_offset = int.from_bytes(file.read(4), 'little')
+        file.seek(pe_offset)
+        if file.read(4) != b'PE\0\0':
+            raise RuntimeError(f'missing PE header: {binary}')
+        # The subsystem field is 68 bytes into the optional header, after the
+        # four-byte signature and 20-byte COFF header.
+        file.seek(pe_offset + 4 + 20 + 68)
+        return int.from_bytes(file.read(2), 'little')
+
+
 def verify_install(package, version):
     """Exercise the actual installer on a disposable GitHub-hosted runner."""
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
@@ -180,6 +195,8 @@ def verify_install(package, version):
             for program in (cli, ui):
                 if digest(program) != digest(BIN / program.name):
                     raise RuntimeError(f'installed file differs from build: {program}')
+            if os.name == 'nt' and (windows_subsystem(cli), windows_subsystem(ui)) != (3, 2):
+                raise RuntimeError('expected a console CLI and a windowed desktop executable')
             if not shortcut.is_file():
                 raise RuntimeError(f'missing application launcher: {shortcut}')
             if os.name != 'nt' and digest(icon) != digest(BRANDING / icon.name):

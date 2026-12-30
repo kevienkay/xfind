@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -15,6 +14,7 @@ use crate::settings;
 use fastfind_app::config::{self, Config};
 use fastfind_app::lock::LockError;
 use fastfind_app::paths::{content_dir, indexed_volumes, volume_dir};
+use fastfind_app::process::background_command;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::div;
@@ -214,7 +214,7 @@ fn run(
     tx: &async_channel::Sender<Event>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = background_command(bin);
     if command == "content" {
         cmd.args(crate::first_run::argv_content(db, root));
     } else {

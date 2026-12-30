@@ -40,6 +40,7 @@ pub mod ipc;
 pub mod lock;
 pub mod login;
 pub mod paths;
+pub mod process;
 pub mod single;
 
 use std::collections::HashMap;

@@ -29,6 +29,7 @@ use fastfind_app::paths::{
     content_dir, default_db, find_index_dir, has_native, home, indexed_volumes, native_dir,
     read_root, volume_dir,
 };
+use fastfind_app::process::background_command;
 use fastfind_app::{Engine, MatchedField, SearchFilter, SearchMode, SearchRequest, SearchResponse};
 use fastfind_content::extract::ExtractConfig;
 use fastfind_content::ContentEngine;
@@ -2322,7 +2323,7 @@ fn spawn_content_pass(
     // goes to the null device. That is the kind of silence this project keeps
     // paying for.
     let also = log.try_clone()?;
-    std::process::Command::new(std::env::current_exe()?)
+    background_command(std::env::current_exe()?)
         .arg("content")
         .arg("--from")
         .arg(&st.list)
