@@ -78,12 +78,12 @@ mod imp {
 
     use objc2::rc::Retained;
     use objc2::runtime::NSObject;
-    use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-        NSStatusItem, NSVariableStatusItemLength,
+        NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem,
+        NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
     };
-    use objc2_foundation::{NSData, NSSize, NSString};
+    use objc2_foundation::{NSSize, NSString};
 
     use crate::i18n::{t, Key};
     use crate::summon;
@@ -158,17 +158,30 @@ mod imp {
             msg_send![super(this), init]
         };
 
-        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        if let Some(button) = item.button(mtm) {
-            let data = NSData::with_bytes(crate::APP_ICON);
-            if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
-                icon.setSize(NSSize::new(20.0, 20.0));
-                icon.setAccessibilityDescription(Some(&NSString::from_str(summon::TITLE)));
-                button.setImage(Some(&icon));
-            } else {
-                button.setTitle(&NSString::from_str("WF"));
-            }
+        let bar = NSStatusBar::systemStatusBar();
+        let item = bar.statusItemWithLength(NSSquareStatusItemLength);
+        let Some(button) = item.button(mtm) else {
+            bar.removeStatusItem(&item);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            return false;
+        };
+        let title = NSString::from_str(summon::TITLE);
+        // A compact template follows the menu bar's contrast in light/dark
+        // appearances and leaves more room alongside other status items.
+        if let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("paperplane.fill"),
+            Some(&title),
+        ) {
+            icon.setSize(NSSize::new(18.0, 18.0));
+            icon.setTemplate(true);
+            button.setImage(Some(&icon));
+        } else {
+            button.setTitle(&NSString::from_str("WF"));
         }
+        button.setToolTip(Some(&title));
+        let _: () = unsafe { msg_send![&*button, setAccessibilityLabel: &*title] };
+        item.setAutosaveName(Some(&NSString::from_str("dev.fastfind.menu-bar")));
+        item.setVisible(true);
 
         let menu = NSMenu::new(mtm);
         let show = unsafe {
