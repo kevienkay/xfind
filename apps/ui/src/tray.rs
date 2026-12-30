@@ -78,12 +78,12 @@ mod imp {
 
     use objc2::rc::Retained;
     use objc2::runtime::NSObject;
-    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem,
         NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
     };
-    use objc2_foundation::{NSSize, NSString};
+    use objc2_foundation::{NSData, NSSize, NSString};
 
     use crate::i18n::{t, Key};
     use crate::summon;
@@ -166,14 +166,13 @@ mod imp {
             return false;
         };
         let title = NSString::from_str(summon::TITLE);
-        // A compact template follows the menu bar's contrast in light/dark
-        // appearances and leaves more room alongside other status items.
-        if let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("paperplane.fill"),
-            Some(&title),
-        ) {
+        // Use the same artwork as the application and search window so the
+        // menu bar entry is recognizable at its smaller size.
+        let data = NSData::with_bytes(crate::APP_ICON);
+        if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
             icon.setSize(NSSize::new(18.0, 18.0));
-            icon.setTemplate(true);
+            icon.setTemplate(false);
+            icon.setAccessibilityDescription(Some(&title));
             button.setImage(Some(&icon));
         } else {
             button.setTitle(&NSString::from_str("WF"));
