@@ -1010,7 +1010,7 @@ mod transport {
 }
 
 #[cfg(windows)]
-mod transport {
+pub(crate) mod transport {
     //! Named pipes.
     //!
     //! Three things differ from a Unix socket, and each one had to be

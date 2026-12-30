@@ -21,7 +21,7 @@
 //!
 //! # Two mechanisms, because one is not enough
 //!
-//! The lock is an `flock`ed file. The handoff is a unix socket.
+//! The lock is a locked file. Handoff uses a Unix socket or a Windows named pipe.
 //!
 //! "Does the socket exist" would have been simpler and would have been wrong: a
 //! socket file outlives the process that made it, so every crash and every hard
@@ -73,6 +73,34 @@ pub enum Role {
 pub struct Primary {
     pub requests: Receiver<Handoff>,
     _lock: File,
+    #[cfg(windows)]
+    listener: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    endpoint: PathBuf,
+}
+
+#[cfg(windows)]
+impl Drop for Primary {
+    fn drop(&mut self) {
+        self.requests.close();
+        // Wake accept before joining, then release the instance lock only
+        // after the pipe listener has gone away.
+        if let Some(listener) = self.listener.take() {
+            // The listener can still be between bind and its first accept.
+            // Retry through that gap while keeping a successful wake open.
+            let wake = loop {
+                if listener.is_finished() {
+                    break None;
+                }
+                if let Ok(stream) = crate::ipc::transport::connect(&self.endpoint) {
+                    break Some(stream);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let _ = listener.join();
+            drop(wake);
+        }
+    }
 }
 
 /// The two endpoints for one database.
@@ -147,14 +175,23 @@ fn claim_at(lock_path: &Path, sock_path: &Path, query: &str) -> Role {
     }
 
     let (tx, requests) = async_channel::unbounded();
-    if let Err(e) = serve(sock_path, tx) {
-        // The lock is ours but nobody can reach us. Refusing is better than
-        // opening a window that the next launch cannot find either.
-        return Role::Refused(format!("cannot listen on {}: {e}", sock_path.display()));
-    }
+    let listener = match serve(sock_path, tx) {
+        Ok(listener) => listener,
+        Err(e) => {
+            // The lock is ours but nobody can reach us. Refusing is better than
+            // opening a window that the next launch cannot find either.
+            return Role::Refused(format!("cannot listen on {}: {e}", sock_path.display()));
+        }
+    };
+    #[cfg(not(windows))]
+    let _ = listener;
     Role::Primary(Primary {
         requests,
         _lock: lock,
+        #[cfg(windows)]
+        listener: Some(listener),
+        #[cfg(windows)]
+        endpoint: pipe_endpoint(sock_path),
     })
 }
 
@@ -179,7 +216,62 @@ fn handoff(sock_path: &Path, query: &str) -> Role {
             )),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Write};
+        let line = format!("show {}\n", query.replace(['\n', '\r'], " "));
+        let endpoint = pipe_endpoint(sock_path);
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = (|| {
+                use std::os::windows::io::AsRawHandle;
+                use windows::Win32::Foundation::HANDLE;
+                use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+                use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut stream = loop {
+                    match crate::ipc::transport::connect(&endpoint) {
+                        Ok(stream) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                // Pass the new launch's foreground permission to the owner
+                // before asking it to restore its hidden window.
+                let mut owner = 0;
+                unsafe {
+                    if GetNamedPipeServerProcessId(HANDLE(stream.as_raw_handle()), &mut owner)
+                        .is_ok()
+                    {
+                        let _ = AllowSetForegroundWindow(owner);
+                    }
+                }
+                stream.write_all(line.as_bytes())?;
+                let mut ack = [0; 3];
+                stream.read_exact(&mut ack)?;
+                if &ack != b"ok\n" {
+                    return Err(std::io::Error::other("invalid window acknowledgment"));
+                }
+                Ok(())
+            })();
+            let _ = sent.send(result);
+        });
+        match received
+            .recv_timeout(std::time::Duration::from_secs(6))
+            .map_err(std::io::Error::other)
+            .and_then(|result| result)
+        {
+            Ok(()) => Role::HandedOff,
+            Err(e) => Role::Refused(format!("the running window could not be reached: {e}")),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         // The lock is the part that matters — it is what stops the second
         // window. Raising the first one needs named pipes, which this build
@@ -234,7 +326,69 @@ fn serve(sock_path: &Path, tx: Sender<Handoff>) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pipe_endpoint(sock_path: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        r"\\.\pipe\fastfind-ui-{}",
+        crate::ipc::endpoint_tag(sock_path)
+    ))
+}
+
+#[cfg(windows)]
+fn serve(sock_path: &Path, tx: Sender<Handoff>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use crate::ipc::transport;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let endpoint = pipe_endpoint(sock_path);
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .name("ui-handoff".into())
+        .spawn(move || {
+            let listener = match transport::bind(&endpoint) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            while !tx.is_closed() {
+                let Ok(mut stream) = transport::accept(&listener) else {
+                    break;
+                };
+                if tx.is_closed() {
+                    break;
+                }
+                let tx = tx.clone();
+                // A client that never writes must not block later launches.
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    if BufReader::new(&mut stream)
+                        .take(64 * 1024)
+                        .read_line(&mut line)
+                        .is_ok()
+                    {
+                        if let Some(query) = line.trim().strip_prefix("show") {
+                            if tx
+                                .send_blocking(Handoff {
+                                    query: query.trim().to_string(),
+                                })
+                                .is_ok()
+                            {
+                                let _ = stream.write_all(b"ok\n").and_then(|_| stream.sync_all());
+                            }
+                        }
+                    }
+                });
+            }
+        })?;
+    started.recv().map_err(std::io::Error::other)??;
+    Ok(thread)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn serve(_sock_path: &Path, _tx: Sender<Handoff>) -> std::io::Result<()> {
     // No listener on this platform, so `Primary.requests` never yields and the
     // second launch takes the `Refused` path in `handoff`. The lock — the part
@@ -272,9 +426,8 @@ mod tests {
         };
         match claim_at(&lock, &sock, "") {
             Role::Primary(_) => panic!("a second process would have opened a second window"),
-            // On unix the second claim also reaches the first one; on Windows
-            // it can only report that it did not.
-            Role::HandedOff | Role::Refused(_) => {}
+            Role::HandedOff => {}
+            Role::Refused(error) => panic!("the existing window was unreachable: {error}"),
         }
     }
 
@@ -291,9 +444,8 @@ mod tests {
         };
         assert!(window_is_open_at(&lock), "a live owner holds the lock");
 
-        // The socket file outlives the process, which is exactly why the probe
-        // must not be asking about it. Windows has no socket file to outlive
-        // anything: `serve` there is a no-op and the lock is the whole story.
+        // Unix socket files can outlive the process. Windows pipe names are
+        // released by the listener; the file lock identifies the owner on both.
         drop(primary);
         assert!(!window_is_open_at(&lock), "the owner is gone");
         #[cfg(unix)]
@@ -319,9 +471,24 @@ mod tests {
         }
     }
 
-    // The rest exercise the unix socket transport, which only exists there.
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_owner_releases_the_pipe_before_the_next_launch() {
+        let (lock, sock) = scratch("restart");
+        for _ in 0..3 {
+            let primary = match claim_at(&lock, &sock, "") {
+                Role::Primary(primary) => primary,
+                _ => panic!("the previous instance did not release its endpoints"),
+            };
+            assert!(matches!(claim_at(&lock, &sock, "again"), Role::HandedOff));
+            assert_eq!(primary.requests.recv_blocking().unwrap().query, "again");
+            drop(primary);
+        }
+    }
 
-    #[cfg(unix)]
+    // Exercise both native transports through the same launch entry point.
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_second_launch_is_handed_off_with_no_query() {
         let (lock, sock) = scratch("handoff");
@@ -342,7 +509,7 @@ mod tests {
         assert_eq!(got.query, "");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_handoff_carries_the_query_it_was_launched_with() {
         let (lock, sock) = scratch("query");
@@ -363,7 +530,7 @@ mod tests {
         assert_eq!(got.query, "report 2024");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_newline_in_the_query_cannot_split_the_request() {
         let (lock, sock) = scratch("newline");
