@@ -102,8 +102,8 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null || fail "Info.plist does not 
     fail "bundle version does not match Cargo.toml ($VERSION)"
 [ "$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")" = "fastfind-ui" ] ||
     fail "CFBundleExecutable is not fastfind-ui"
-[ "$(plutil -extract LSUIElement raw "$APP/Contents/Info.plist")" = "true" ] ||
-    fail "LSUIElement is not true"
+[ "$(plutil -extract LSUIElement raw "$APP/Contents/Info.plist")" = "false" ] ||
+    fail "LSUIElement must be false to keep the Dock entry"
 codesign --verify --deep --strict "$APP" 2>/dev/null ||
     fail "signature does not verify after the zip round-trip"
 ok "zip extracts, plist matches $VERSION, ad-hoc signature verifies"

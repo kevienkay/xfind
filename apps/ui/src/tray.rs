@@ -1,15 +1,8 @@
 //! The menu bar item.
 //!
-//! A launcher that lives behind a hotkey has no window most of the time. Once
-//! the activation policy is `Accessory` — which is what removes the Dock icon,
-//! and what every launcher does — there is nothing on screen at all. Without an
-//! item in the menu bar that means: no way to tell whether the process is
-//! running, no way to quit it without `kill`, and no way in at all when the
-//! hotkey is taken by something else.
-//!
-//! So the item is not decoration. It is the only durable piece of UI this app
-//! has, and it has to exist before the Dock icon goes away. This module does
-//! both, in that order.
+//! The menu bar provides Show and Quit actions while the search window is
+//! hidden. macOS also keeps a regular Dock entry so the installed app can be
+//! pinned and reopened from the Dock.
 //!
 //! # Why the menu and not a left-click action
 //!
@@ -39,11 +32,11 @@ pub enum TrayEvent {
     Quit,
 }
 
-/// Put an item in the menu bar / notification area, and take the Dock icon away.
+/// Put an item in the menu bar / notification area.
 ///
 /// Returns whether there is now something to click. On platforms without a menu
-/// bar item this is `false`, and the caller keeps whatever activation policy it
-/// had — an app with neither a Dock icon nor a menu bar item cannot be quit.
+/// bar item this is `false`. macOS keeps its Dock entry as another way to
+/// reopen the window and quit the app.
 pub fn install() -> bool {
     imp::install()
 }
@@ -153,6 +146,7 @@ mod imp {
         };
 
         let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         let target: Retained<Target> = unsafe {
             let this = Target::alloc(mtm).set_ivars(Ivars);
             msg_send![super(this), init]
@@ -212,11 +206,6 @@ mod imp {
             let _: () = unsafe { msg_send![item, setTarget: &*target] };
         }
         item.setMenu(Some(&menu));
-
-        // Only now, with something to click: `Accessory` removes the Dock icon,
-        // and an app with no Dock icon and no menu bar item has no way out
-        // except `kill`.
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
         ALIVE.with(|slot| {
             *slot.borrow_mut() = Some(Alive {

@@ -19,7 +19,7 @@ Desktop UI 工作流构建并验收三平台预发布包，macOS 提供 DMG，Wi
 ./scripts/verify-macos-bundle.sh    # 在一次性 HOME/Applications 中验证 zip，不碰真实安装
 ```
 
-`WingFind.app/Contents/MacOS/` 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏，`LSUIElement` 使其不出现在 Dock）和 `fastfind`（CLI）。UI 通过“与自己同级的 `fastfind`”启动守护进程、运行首次索引和 `login`，所以两者必须待在同一个 bundle 里；`Info.plist` 的 `CFBundleIdentifier` 是 `dev.fastfind.app`，`CFBundleShortVersionString` 取自 `Cargo.toml`。
+`WingFind.app/Contents/MacOS/` 里有两个二进制：`fastfind-ui`（窗口、热键、菜单栏和程序坞入口）和 `fastfind`（CLI）。UI 通过“与自己同级的 `fastfind`”启动守护进程、运行首次索引和 `login`，所以两者必须待在同一个 bundle 里；`Info.plist` 的 `CFBundleIdentifier` 是 `dev.fastfind.app`，`CFBundleShortVersionString` 取自 `Cargo.toml`。`LSUIElement = false`，程序坞与菜单栏使用同一套 WingFind 图标。将应用安装到「应用程序」后，可右键程序坞图标，选择「选项 → 在程序坞中保留」。关闭窗口后点击程序坞图标可恢复窗口。
 
 用户数据都在 `~/.fastfind`（配置 `config`、各卷索引 `<slug>/native-index/`、`log/`、`service.log`），不在 app bundle 内。登录项是 `~/Library/LaunchAgents/dev.fastfind.agent.plist`，指向 bundle 内的 `fastfind-ui`。
 
@@ -27,7 +27,7 @@ Desktop UI 工作流构建并验收三平台预发布包，macOS 提供 DMG，Wi
 
 `scripts/verify-macos-bundle.sh [zip]` 用 `mktemp -d` 建一个临时 HOME 和临时 Applications 目录，**不写真实 HOME、`~/.fastfind`、`/Applications` 或 launchd**，退出时清理自己启动的 UI 和守护进程。四步：
 
-1. **package**：`ditto -x -k` 解压 zip，检查两个二进制、`plutil -lint`、`CFBundleShortVersionString` 等于 `Cargo.toml` 版本、`CFBundleExecutable = fastfind-ui`、`LSUIElement = true`、`codesign --verify --deep --strict` 通过。使用 Python 3 对解压后的 CLI 运行 `verify-documents.py --quality`，确保包里包含可用的文档解析与变化跟踪功能。
+1. **package**：`ditto -x -k` 解压 zip，检查两个二进制、`plutil -lint`、`CFBundleShortVersionString` 等于 `Cargo.toml` 版本、`CFBundleExecutable = fastfind-ui`、`LSUIElement = false`、`codesign --verify --deep --strict` 通过。使用 Python 3 对解压后的 CLI 运行 `verify-documents.py --quality`，确保包里包含可用的文档解析与变化跟踪功能。
 2. **fresh install / first index / UI launch**：把 app 复制到临时 Applications；用 bundle 内 CLI 对临时 HOME 里的三个夹具文件建索引并搜索到 `report-alpha.txt`；启动 bundle 内 UI（带 `--db` 和空闲的 `--hotkey ctrl+alt+shift+f12`，避免与已安装实例的 `cmd+shift+space` 冲突），等待 UI 从 `Contents/MacOS` 拉起守护进程并让 `fastfind search report --json` 经由守护进程返回结果，然后结束 UI 和守护进程。
 3. **upgrade**：通过 bundle 内 CLI 写入 `theme = dark`、`language = en`、`exclude …/Documents/ignored`；记录 `config` 与 `snapshot.bin` 的 SHA-256；删除已安装 app，重新从 zip 解压复制（模拟替换 app），再次比对两个哈希不变、配置仍在，重新启动 UI 后同一索引仍能搜索。
 4. **uninstall**：确认临时 HOME 没有登录项（`login status` 报告未安装、plist 不存在）；删除 app 与 `~/.fastfind` 后确认两者都不存在。

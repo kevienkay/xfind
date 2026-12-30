@@ -92,8 +92,7 @@ raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
-    # `NSApplicationActivationPolicy`, which is where `Accessory` lives — the
-    # policy that removes the Dock icon.
+    # `NSApplicationActivationPolicy::Regular` keeps the Dock entry available.
     "NSRunningApplication",
     # The menu bar item: the bar, the item, the button on it, and the menu.
     "NSStatusBar",

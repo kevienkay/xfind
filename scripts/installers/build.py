@@ -136,6 +136,8 @@ def verify_macos(dmg, version):
             plist = plistlib.load(file)
         if plist.get('CFBundleShortVersionString') != version or plist.get('CFBundleExecutable') != 'fastfind-ui':
             raise RuntimeError('installed app has the wrong version or entry point')
+        if plist.get('LSUIElement') is not False:
+            raise RuntimeError('installed app must display a Dock entry')
         if (plist.get('CFBundleDisplayName') != 'WingFind' or plist.get('CFBundleIconFile') != 'wingfind.icns'
                 or digest(contents / 'Resources/wingfind.icns') != digest(BRANDING / 'wingfind.icns')):
             raise RuntimeError('installed app has the wrong name or icon')

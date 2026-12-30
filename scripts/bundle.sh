@@ -83,11 +83,8 @@ cp target/release/fastfind "$APP/Contents/MacOS/fastfind"
 cp target/release/fastfind-ui "$APP/Contents/MacOS/fastfind-ui"
 cp "$ROOT/assets/branding/wingfind.icns" "$APP/Contents/Resources/wingfind.icns"
 
-# LSUIElement is what makes this a menu-bar app rather than a Dock app, and it
-# matches what the window already does at runtime (Accessory activation
-# policy). Saying it in the bundle as well matters at *launch*: without it the
-# Dock icon appears for a moment on every login before the runtime policy is
-# applied, which looks like a flicker bug and is one.
+# Keep a normal Dock entry alongside the menu bar icon so users can pin the
+# installed app and reopen a hidden window from the Dock.
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -103,7 +100,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key> <string>$VERSION</string>
     <key>CFBundleVersion</key>           <string>$VERSION</string>
     <key>LSMinimumSystemVersion</key>    <string>11.0</string>
-    <key>LSUIElement</key>               <true/>
+    <key>LSUIElement</key>               <false/>
     <key>NSHighResolutionCapable</key>   <true/>
 </dict>
 </plist>

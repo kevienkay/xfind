@@ -226,243 +226,245 @@ fn main() {
         }
     };
 
-    gpui_kit::platform::application()
-        .with_assets(Assets)
-        .run(move |cx: &mut App| {
-            cx.set_app_identity("dev.fastfind.app", summon::TITLE);
-            gpui_kit::init(cx);
-            appearance::apply(fastfind_app::config::Config::load(&db).theme, None, cx);
+    let application = gpui_kit::platform::application();
+    #[cfg(target_os = "macos")]
+    application.on_reopen(|cx| {
+        summon::show_front();
+        cx.activate(true);
+    });
+    application.with_assets(Assets).run(move |cx: &mut App| {
+        cx.set_app_identity("dev.fastfind.app", summon::TITLE);
+        gpui_kit::init(cx);
+        appearance::apply(fastfind_app::config::Config::load(&db).theme, None, cx);
 
-            // Before the window opens, so the Dock icon never flashes. This is
-            // also the only piece of UI that survives the window being hidden,
-            // which is why it comes before anything that can fail: an app with
-            // no Dock icon and no menu bar item cannot be quit.
-            let tray_available = tray::install();
-            if !tray_available {
-                eprintln!("fastfind-ui: system tray unavailable; closing the window quits the app");
-            }
+        // Install the menu bar / notification-area entry before opening
+        // the window. macOS also keeps its normal Dock entry.
+        let tray_available = tray::install();
+        if !tray_available {
+            eprintln!("fastfind-ui: system tray unavailable; closing the window quits the app");
+        }
 
-            // The input binds up/down/escape/tab in its own `Input` context,
-            // and GPUI resolves key bindings *before* dispatching the key to
-            // any listener — so a capture-phase handler on the root would
-            // never see them. At equal context depth the later registration
-            // wins, so binding after `init` takes these keys back. That
-            // ordering is load-bearing.
-            bind_search_keys(cx);
+        // The input binds up/down/escape/tab in its own `Input` context,
+        // and GPUI resolves key bindings *before* dispatching the key to
+        // any listener — so a capture-phase handler on the root would
+        // never see them. At equal context depth the later registration
+        // wins, so binding after `init` takes these keys back. That
+        // ordering is load-bearing.
+        bind_search_keys(cx);
 
-            // Registered before the window exists: if the key is taken
-            // (another launcher, another index) the window still opens, and
-            // the status bar carries the reason instead of the app failing to
-            // start.
-            let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
-                Ok(h) => (Some(h), None),
-                Err(e) => (None, Some(e)),
-            };
-            // A misspelled setting is a startup problem, not a query warning:
-            // it will still be true after the tenth search, and it explains
-            // why the key the user edited did nothing.
-            let hotkey_error = match (hotkey_error, unknown_settings.is_empty()) {
-                (Some(e), _) => Some(e),
-                (None, false) => Some(tf(
-                    Key::ConfigUnknownSetting,
-                    &[
-                        &unknown_settings
-                            .iter()
-                            .map(|k| format!("{k:?}"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        &fastfind_app::config::known().join(", "),
-                    ],
-                )),
-                (None, true) => None,
-            };
-            let hotkey_label = hotkey.as_ref().map(|h| h.label());
+        // Registered before the window exists: if the key is taken
+        // (another launcher, another index) the window still opens, and
+        // the status bar carries the reason instead of the app failing to
+        // start.
+        let (hotkey, hotkey_error) = match Hotkey::install(&hotkey_spec) {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(e)),
+        };
+        // A misspelled setting is a startup problem, not a query warning:
+        // it will still be true after the tenth search, and it explains
+        // why the key the user edited did nothing.
+        let hotkey_error = match (hotkey_error, unknown_settings.is_empty()) {
+            (Some(e), _) => Some(e),
+            (None, false) => Some(tf(
+                Key::ConfigUnknownSetting,
+                &[
+                    &unknown_settings
+                        .iter()
+                        .map(|k| format!("{k:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    &fastfind_app::config::known().join(", "),
+                ],
+            )),
+            (None, true) => None,
+        };
+        let hotkey_label = hotkey.as_ref().map(|h| h.label());
 
-            let bounds = Bounds::centered(None, size(px(760.), px(520.)), cx);
-            let (handle, view) = gpui_kit::open_window(
-                WindowOptions {
-                    // Match the installed fastfind.desktop launcher on Wayland and X11.
-                    #[cfg(target_os = "linux")]
-                    app_id: Some("fastfind".into()),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(560.), px(320.))),
-                    // `--hidden` is what the login item passes. Both halves
-                    // matter: `show: false` keeps the window off screen, and
-                    // `focus: false` keeps the app from stealing the keyboard
-                    // from whatever the user is doing at login — which, at
-                    // login, is often typing a password.
-                    show: !hidden || !tray_available,
-                    focus: !hidden,
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| {
-                    cx.new(|cx| {
-                        WingFind::new(window, db, query.clone(), hotkey_label, hotkey_error, cx)
-                    })
-                },
-            )
-            .expect("open window");
-
-            // The search field is the reason the window exists; typing must
-            // work before the first click. The title is not decoration:
-            // `summon.rs` uses it to find the window in AppKit.
-            handle
-                .update(cx, |_, window, cx| {
-                    window.set_window_title(summon::TITLE);
-                    appearance::follow_system(window, cx);
-                    window
-                        .observe_window_appearance(appearance::follow_system)
-                        .detach();
-                    // The close button dismisses, it does not end the app. A
-                    // launcher whose red button kills the process behind the
-                    // hotkey is a launcher you have to restart to use again.
-                    window.on_window_should_close(cx, move |window, cx| {
-                        if tray_available {
-                            summon::hide(window);
-                            false
-                        } else {
-                            cx.quit();
-                            true
-                        }
-                    });
-                    view.update(cx, |view, cx| view.focus_input(window, cx));
+        let bounds = Bounds::centered(None, size(px(760.), px(520.)), cx);
+        let (handle, view) = gpui_kit::open_window(
+            WindowOptions {
+                // Match the installed fastfind.desktop launcher on Wayland and X11.
+                #[cfg(target_os = "linux")]
+                app_id: Some("fastfind".into()),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(560.), px(320.))),
+                // `--hidden` is what the login item passes. Both halves
+                // matter: `show: false` keeps the window off screen, and
+                // `focus: false` keeps the app from stealing the keyboard
+                // from whatever the user is doing at login — which, at
+                // login, is often typing a password.
+                show: !hidden || !tray_available,
+                focus: !hidden,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    WingFind::new(window, db, query.clone(), hotkey_label, hotkey_error, cx)
                 })
-                .ok();
+            },
+        )
+        .expect("open window");
 
-            // The claim token lives here rather than in a local: `run` returns
-            // as soon as setup finishes, and a dropped token would release the
-            // lock while the window is still on screen — so the next launch
-            // would open a second one. This task never completes.
-            cx.spawn({
-                // `handle` is `Copy`; only the entity needs cloning.
-                let view = view.clone();
-                async move |cx: &mut gpui_kit::AsyncApp| {
-                    // `owner` is captured by the `move`, which is the point:
-                    // it is alive for as long as this task is, and this task
-                    // outlives the window.
-                    while let Ok(request) = owner.requests.recv().await {
-                        let reached = handle
-                            .update(cx, |_, window, cx| {
-                                view.update(cx, |view, cx| view.handoff(request.query, window, cx))
-                            })
-                            .is_ok();
-                        if !reached {
-                            break;
-                        }
+        // The search field is the reason the window exists; typing must
+        // work before the first click. The title is not decoration:
+        // `summon.rs` uses it to find the window in AppKit.
+        handle
+            .update(cx, |_, window, cx| {
+                window.set_window_title(summon::TITLE);
+                appearance::follow_system(window, cx);
+                window
+                    .observe_window_appearance(appearance::follow_system)
+                    .detach();
+                // The close button dismisses, it does not end the app. A
+                // launcher whose red button kills the process behind the
+                // hotkey is a launcher you have to restart to use again.
+                window.on_window_should_close(cx, move |window, cx| {
+                    if tray_available {
+                        summon::hide(window);
+                        false
+                    } else {
+                        cx.quit();
+                        true
+                    }
+                });
+                view.update(cx, |view, cx| view.focus_input(window, cx));
+            })
+            .ok();
+
+        // The claim token lives here rather than in a local: `run` returns
+        // as soon as setup finishes, and a dropped token would release the
+        // lock while the window is still on screen — so the next launch
+        // would open a second one. This task never completes.
+        cx.spawn({
+            // `handle` is `Copy`; only the entity needs cloning.
+            let view = view.clone();
+            async move |cx: &mut gpui_kit::AsyncApp| {
+                // `owner` is captured by the `move`, which is the point:
+                // it is alive for as long as this task is, and this task
+                // outlives the window.
+                while let Ok(request) = owner.requests.recv().await {
+                    let reached = handle
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |view, cx| view.handoff(request.query, window, cx))
+                        })
+                        .is_ok();
+                    if !reached {
+                        break;
                     }
                 }
-            })
-            .detach();
+            }
+        })
+        .detach();
 
-            // The first-run indexer's progress. One task for the life of the
-            // window, awaiting a channel the worker thread feeds — the same
-            // shape as the two loops above, and the reason a click only has to
-            // spawn the child.
-            cx.spawn({
-                let view = view.clone();
-                async move |cx: &mut gpui_kit::AsyncApp| {
-                    let rx = view.update(cx, |v, _| v.first_run_rx.clone());
-                    loop {
-                        let Ok(event) = rx.recv().await else { break };
-                        let reached = handle
-                            .update(cx, |_, _, cx| {
-                                view.update(cx, |view, cx| view.on_first_run(event, cx))
-                            })
-                            .is_ok();
-                        if !reached {
-                            break;
-                        }
+        // The first-run indexer's progress. One task for the life of the
+        // window, awaiting a channel the worker thread feeds — the same
+        // shape as the two loops above, and the reason a click only has to
+        // spawn the child.
+        cx.spawn({
+            let view = view.clone();
+            async move |cx: &mut gpui_kit::AsyncApp| {
+                let rx = view.update(cx, |v, _| v.first_run_rx.clone());
+                loop {
+                    let Ok(event) = rx.recv().await else { break };
+                    let reached = handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |view, cx| view.on_first_run(event, cx))
+                        })
+                        .is_ok();
+                    if !reached {
+                        break;
                     }
                 }
-            })
-            .detach();
+            }
+        })
+        .detach();
 
-            // One foreground task owns the hotkey for the life of the app. It
-            // awaits a channel the listener thread feeds, so it costs nothing
-            // while the window is hidden.
-            probe::start(&view, handle, cx);
+        // One foreground task owns the hotkey for the life of the app. It
+        // awaits a channel the listener thread feeds, so it costs nothing
+        // while the window is hidden.
+        probe::start(&view, handle, cx);
 
-            // Tray clicks on Windows arrive on the tray thread; this task is
-            // where they become window actions. macOS runs its menu items on
-            // the main thread and sends nothing here.
-            if let Some(tray_events) = tray::events() {
-                let view = view.clone();
-                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
-                    while let Ok(event) = tray_events.recv().await {
-                        match event {
-                            tray::TrayEvent::Show => {
-                                let reached = handle
-                                    .update(cx, |_, window, cx| {
-                                        view.update(cx, |view, cx| view.reveal(window, cx))
-                                    })
-                                    .is_ok();
-                                if !reached {
-                                    break;
-                                }
-                            }
-                            tray::TrayEvent::Quit => {
-                                tray::shutdown();
-                                let _ = handle.update(cx, |_, _, cx| cx.quit());
+        // Tray clicks on Windows arrive on the tray thread; this task is
+        // where they become window actions. macOS runs its menu items on
+        // the main thread and sends nothing here.
+        if let Some(tray_events) = tray::events() {
+            let view = view.clone();
+            cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+                while let Ok(event) = tray_events.recv().await {
+                    match event {
+                        tray::TrayEvent::Show => {
+                            let reached = handle
+                                .update(cx, |_, window, cx| {
+                                    view.update(cx, |view, cx| view.reveal(window, cx))
+                                })
+                                .is_ok();
+                            if !reached {
                                 break;
                             }
                         }
-                    }
-                })
-                .detach();
-            }
-
-            if let Some(hotkey) = hotkey {
-                let presses = hotkey.presses();
-                let problems = hotkey.problems();
-                view.update(cx, |view, _| view.hotkey_handle = Some(hotkey));
-                let late_view = view.clone();
-                // Failures that arrive after startup: on Wayland the portal
-                // asks the user to confirm the key in a dialog, and a refusal
-                // lands here. The key is dead from then on, so the status bar
-                // has to say why, exactly like a startup failure.
-                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
-                    while let Ok(message) = problems.recv().await {
-                        let reached = handle
-                            .update(cx, |_, _, cx| {
-                                late_view.update(cx, |view, cx| {
-                                    view.hotkey = None;
-                                    view.hotkey_handle = None;
-                                    view.startup = Some(message);
-                                    cx.notify();
-                                })
-                            })
-                            .is_ok();
-                        if !reached {
+                        tray::TrayEvent::Quit => {
+                            tray::shutdown();
+                            let _ = handle.update(cx, |_, _, cx| cx.quit());
                             break;
                         }
                     }
-                })
-                .detach();
-                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
-                    while presses.recv().await.is_ok() {
-                        // A closed window ends the loop; `Err` means the app is
-                        // going away, not that this press was lost.
-                        let toggled = handle
-                            .update(cx, |_, window, cx| {
-                                view.update(cx, |view, cx| view.toggle(window, cx))
-                            })
-                            .is_ok();
-                        if !toggled {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
+                }
+            })
+            .detach();
+        }
 
-            // The app does not raise itself when the login item started it.
-            // `activate` is what puts the window in front of the eyes that
-            // asked for it — and at login nobody asked.
-            if !hidden {
-                cx.activate(true);
-            }
-        });
+        if let Some(hotkey) = hotkey {
+            let presses = hotkey.presses();
+            let problems = hotkey.problems();
+            view.update(cx, |view, _| view.hotkey_handle = Some(hotkey));
+            let late_view = view.clone();
+            // Failures that arrive after startup: on Wayland the portal
+            // asks the user to confirm the key in a dialog, and a refusal
+            // lands here. The key is dead from then on, so the status bar
+            // has to say why, exactly like a startup failure.
+            cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+                while let Ok(message) = problems.recv().await {
+                    let reached = handle
+                        .update(cx, |_, _, cx| {
+                            late_view.update(cx, |view, cx| {
+                                view.hotkey = None;
+                                view.hotkey_handle = None;
+                                view.startup = Some(message);
+                                cx.notify();
+                            })
+                        })
+                        .is_ok();
+                    if !reached {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+                while presses.recv().await.is_ok() {
+                    // A closed window ends the loop; `Err` means the app is
+                    // going away, not that this press was lost.
+                    let toggled = handle
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |view, cx| view.toggle(window, cx))
+                        })
+                        .is_ok();
+                    if !toggled {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // The app does not raise itself when the login item started it.
+        // `activate` is what puts the window in front of the eyes that
+        // asked for it — and at login nobody asked.
+        if !hidden {
+            cx.activate(true);
+        }
+    });
 }
 
 /// What the command line and the settings file together asked for.
