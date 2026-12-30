@@ -1665,17 +1665,20 @@ fn cmd_serve(argv: &[String]) -> i32 {
         // A disconnected root must not prevent the other volumes from
         // starting. Replay the local log without touching the missing tree
         // or advancing its journal checkpoint.
-        let (live, connected, publish_first, touched) = if !root.exists() && snap_path.is_file() {
-            match load_snapshot(&dir) {
-                Ok((s, _)) if s.describes(root.to_string_lossy().as_bytes()) => {
-                    eprintln!("offline: {} — serving cached names", root.display());
-                    (Arc::new(LiveIndex::new(s)), None, false, Vec::new())
-                }
-                _ => {
-                    eprintln!("cannot load offline index for {}", root.display());
-                    return 1;
-                }
-            }
+        let cached = load_snapshot_stats(&dir)
+            .ok()
+            .filter(|(snapshot, _, _)| snapshot.describes(root.to_string_lossy().as_bytes()));
+        let mut resume_in_background = false;
+        let (live, connected, publish_first, touched) = if let Some((snapshot, _, _)) = cached {
+            resume_in_background = root.exists();
+            eprintln!(
+                "cached index loaded for {} — checking changes in background",
+                root.display()
+            );
+            (Arc::new(LiveIndex::new(snapshot)), None, false, Vec::new())
+        } else if !root.exists() {
+            eprintln!("cannot load offline index for {}", root.display());
+            return 1;
         } else {
             // Queue events before starting the scan, including events that
             // arrive after a directory was scanned but before IPC is ready.
@@ -1751,6 +1754,7 @@ fn cmd_serve(argv: &[String]) -> i32 {
             // this list is the only way it learns about the downtime.
             touched,
             use_mmap,
+            resume_in_background.then_some((deep, args.has("timings"))),
         ));
         volumes.push(ipc::Volume {
             live,
@@ -1884,15 +1888,48 @@ fn spawn_writer(
     publish_first: bool,
     touched: Vec<PathBuf>,
     use_mmap: bool,
+    startup_resume: Option<(bool, bool)>,
 ) -> std::thread::JoinHandle<()> {
     let live = Arc::clone(live);
     let root = root.to_path_buf();
     let db = db.to_path_buf();
-    // The watcher is opened by the caller *before* the resume scan, so changes
-    // made during startup are queued instead of falling into the gap between
-    // "the scan looked" and "the stream started". Replaying them here is
-    // idempotent: each one is resolved against the index the scan produced.
+    // Watchers are opened before reconciliation, either by the caller for a
+    // fresh index or by this worker when starting from a cached snapshot.
     std::thread::spawn(move || {
+        let mut publish_first = publish_first;
+        let mut touched = touched;
+        if let Some((deep, timings)) = startup_resume {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            // Capture events before reconciliation so changes made during
+            // catch-up remain queued when the live writer takes over.
+            let watcher = fastfind_platform::watch::watch(&root)
+                .map_err(|e| eprintln!("note: cannot watch {} ({e}); will retry", root.display()))
+                .ok();
+            if let Some(resumed) = resume_index(&root, &db, deep, &lock) {
+                if timings {
+                    println!("{}", resumed.timings());
+                }
+                publish_first = resumed.replay_rebuilt;
+                touched = resumed.touched;
+                // Build and reconcile off the query lock. Only the complete
+                // snapshot swap holds it, so cached searches stay responsive.
+                live.write(|snapshot| {
+                    resumed.live.write(|fresh| std::mem::swap(snapshot, fresh));
+                });
+                if use_mmap {
+                    map_serving_postings(&live, snap_path.parent().expect("snapshot directory"));
+                }
+                connected = watcher.map(|watcher| (watcher, resumed.delta));
+                eprintln!("startup changes applied for {}", root.display());
+            } else {
+                eprintln!(
+                    "startup catch-up failed for {}; keeping cached search and retrying",
+                    root.display()
+                );
+            }
+        }
         let mut last_save = Instant::now();
         let mut log_broken = false;
         // Set by a batch that rebuilt the layout, or by a replay that did:
