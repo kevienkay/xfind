@@ -6,13 +6,15 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::{cli_binary, control, hotkey, Hotkey, WingFind};
+use super::{
+    check_index_writers, cli_binary, control, hotkey, Hotkey, WingFind, SERVICE_START_TIMEOUT,
+};
 use crate::appearance;
 use crate::i18n::{self, t, tf, Key};
 use crate::settings;
 use fastfind_app::config::{self, Config};
-use fastfind_app::lock::VolumeLock;
-use fastfind_app::paths::{content_dir, indexed_volumes, native_dir, volume_dir};
+use fastfind_app::lock::LockError;
+use fastfind_app::paths::{content_dir, indexed_volumes, volume_dir};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::div;
@@ -48,6 +50,7 @@ impl SetLanguage {
 
 pub struct Settings {
     pub roots: Vec<Root>,
+    pub visible: bool,
     indexed_folders_first: bool,
     pub back_focus: gpui_kit::FocusHandle,
     pub scroll: gpui_kit::ScrollHandle,
@@ -75,6 +78,7 @@ impl Settings {
         hotkey.update(cx, |input, cx| input.set_value(shortcut, window, cx));
         Self {
             roots: Vec::new(),
+            visible: true,
             indexed_folders_first: false,
             back_focus: cx.focus_handle(),
             scroll: gpui_kit::ScrollHandle::new(),
@@ -147,33 +151,7 @@ impl Job {
         cancel: &AtomicBool,
     ) -> Result<Vec<Root>, String> {
         let _ = tx.send_blocking(Event::Progress(t(Key::PreparingIndex).into()));
-        if cancel.load(Ordering::Relaxed) {
-            return Err(crate::job_process::cancelled().into());
-        }
-        fastfind_app::ipc::shutdown(db).map_err(|e| e.to_string())?;
-        // Shutdown acknowledges the request before writer threads finish. The
-        // locks, rather than the socket disappearing, prove the writers stopped.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let existing = indexed_volumes(db);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(crate::job_process::cancelled().into());
-            }
-            let mut claims = Vec::new();
-            for (dir, _) in &existing {
-                match VolumeLock::acquire(&native_dir(dir)) {
-                    Ok(lock) => claims.push(lock),
-                    Err(_) => break,
-                }
-            }
-            if claims.len() == existing.len() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(t(Key::IndexBusy).into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        stop_index_service(db, cancel)?;
         for root in self.roots {
             if !root.is_dir() {
                 return Err(tf(Key::RootUnavailable, &[&root.display().to_string()]));
@@ -199,6 +177,32 @@ impl Job {
             }
         }
         Ok(roots(db))
+    }
+}
+
+fn stop_index_service(db: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let mut deadline = Instant::now() + SERVICE_START_TIMEOUT;
+    let mut stopping = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::job_process::cancelled().into());
+        }
+        // A daemon resuming a large index has a writer lock before its socket
+        // exists. Request shutdown once it listens, then wait for lock release.
+        if !stopping {
+            stopping = fastfind_app::ipc::request_shutdown(db).map_err(|e| e.to_string())?;
+            if stopping {
+                deadline = Instant::now() + Duration::from_secs(30);
+            }
+        }
+        match check_index_writers(db) {
+            Ok(()) => return Ok(()),
+            Err(LockError::Busy { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(LockError::Busy { .. }) => return Err(t(Key::IndexBusy).into()),
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -311,6 +315,52 @@ pub fn remove_exclude(db: &Path, value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maintenance_requests_shutdown_when_a_resuming_service_becomes_ready() {
+        use fastfind_app::ipc::{self, ServeOptions};
+        use fastfind_app::lock::VolumeLock;
+        use fastfind_app::paths::{native_dir, write_root};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path();
+        let volume = db.join("volume");
+        let native = native_dir(&volume);
+        write_root(&volume, db);
+        std::fs::write(native.join("snapshot.bin"), []).unwrap();
+        let lock = VolumeLock::acquire(&native).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let maintenance = scope.spawn(|| stop_index_service(db, &cancel));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!maintenance.is_finished());
+            let server = scope.spawn(move || {
+                let _lock = lock;
+                ipc::serve_volumes(
+                    Vec::new(),
+                    db,
+                    ServeOptions {
+                        idle_exit: Some(Duration::from_secs(4)),
+                        on_exit: None,
+                    },
+                )
+                .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !maintenance.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped = maintenance.is_finished();
+            cancel.store(true, Ordering::Relaxed);
+            assert!(
+                stopped,
+                "maintenance waited for idle exit instead of shutting down the service"
+            );
+            maintenance.join().unwrap().unwrap();
+            server.join().unwrap();
+        });
+    }
+
     #[test]
     fn selected_roots_are_validated_as_a_batch() {
         let dir = tempfile::tempdir().unwrap();
@@ -444,24 +494,54 @@ impl WingFind {
     }
 
     pub(super) fn open_content_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(window, cx);
+        if !self.settings_open() {
+            self.open_settings(window, cx);
+        }
         if let Some(settings) = self.settings.as_mut() {
             settings.indexed_folders_first = true;
         }
     }
 
-    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            if !self.settings.as_ref().is_some_and(|s| s.busy) {
+    pub(super) fn settings_open(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| settings.visible)
+    }
+
+    pub(super) fn settings_job_running(&self) -> bool {
+        self.settings.as_ref().is_some_and(|settings| settings.busy)
+    }
+
+    pub(super) fn hide_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings.as_mut() {
+            if settings.busy {
+                settings.visible = false;
+            } else if settings.visible {
                 self.settings = None;
-                if let Some(panel) = &self.documents {
-                    panel.update(cx, |panel, cx| panel.close_changes(cx));
-                }
-                self.focus_input(window, cx);
-                if self.mode == fastfind_app::SearchMode::FullText {
-                    self.search(cx);
-                }
             }
+        }
+        if let Some(panel) = &self.documents {
+            panel.update(cx, |panel, cx| panel.close_changes(cx));
+        }
+    }
+
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_settings(cx);
+        self.focus_input(window, cx);
+        if self.mode == fastfind_app::SearchMode::FullText {
+            self.search(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open() {
+            self.close_settings(window, cx);
+            return;
+        }
+        if let Some(settings) = self.settings.as_mut() {
+            settings.visible = true;
+            window.focus(&settings.back_focus, cx);
             cx.notify();
             return;
         }
@@ -517,6 +597,9 @@ impl WingFind {
     }
 
     fn start_settings_job(&mut self, job: settings::Job, cx: &mut Context<Self>) {
+        if self.first_run.as_ref().is_some_and(|panel| panel.running) {
+            return;
+        }
         let Some(settings) = self.settings.as_mut().filter(|s| !s.busy) else {
             return;
         };
@@ -536,7 +619,10 @@ impl WingFind {
         self.connection_revision += 1;
         self.query_revision += 1;
         self.conn = None;
-        self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            pending.close();
+        }
+        self.query_notice = None;
         self.searching = false;
         self.clear_results();
         let db = self.db.clone();
@@ -548,41 +634,48 @@ impl WingFind {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 let finished = matches!(event, settings::Event::Finished(_));
-                let _ = this.update(cx, |this, cx| {
-                    let Some(settings) = this.settings.as_mut() else {
-                        return;
-                    };
-                    match event {
-                        settings::Event::Progress(message) => settings.message = Some(message),
-                        settings::Event::Finished(result) => {
-                            this.restore_focus = true;
-                            settings.busy = false;
-                            settings.cancel = None;
-                            settings.excludes =
-                                fastfind_app::config::Config::load(&this.db).exclude;
-                            match result {
-                                Ok(roots) => {
-                                    settings.roots = roots;
-                                    settings.retry_job = None;
-                                    settings.message = Some(t(Key::ChangesApplied).into());
-                                    settings.failed = false;
-                                }
-                                Err(error) => {
-                                    settings.failed = error != crate::job_process::cancelled();
-                                    settings.message = Some(error);
-                                }
-                            }
-                            this.reconnect(cx);
-                        }
-                    }
-                    cx.notify();
-                });
+                let _ = this.update(cx, |this, cx| this.on_settings_job(event, cx));
                 if finished {
                     break;
                 }
             }
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(super) fn on_settings_job(&mut self, event: Event, cx: &mut Context<Self>) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        match event {
+            Event::Progress(message) => settings.message = Some(message),
+            Event::Finished(result) => {
+                self.restore_focus = settings.visible;
+                settings.busy = false;
+                settings.cancel = None;
+                settings.excludes = Config::load(&self.db).exclude;
+                match result {
+                    Ok(roots) => {
+                        if !roots.is_empty() {
+                            self.first_run = None;
+                        }
+                        settings.roots = roots;
+                        settings.retry_job = None;
+                        settings.message = Some(t(Key::ChangesApplied).into());
+                        settings.failed = false;
+                    }
+                    Err(error) => {
+                        settings.failed = error != crate::job_process::cancelled();
+                        settings.message = Some(error);
+                    }
+                }
+                if !settings.visible && !settings.failed {
+                    self.settings = None;
+                }
+                self.reconnect(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -894,10 +987,10 @@ impl WingFind {
                     .justify_between()
                     .child(div().text_lg().child(t(Key::SettingsButton)))
                     .child(
-                        control("settings-back", t(Key::BackToSearch), busy, palette)
+                        control("settings-back", t(Key::BackToSearch), false, palette)
                             .track_focus(&settings.back_focus)
                             .on_click(
-                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                                cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
                             ),
                     ),
             )

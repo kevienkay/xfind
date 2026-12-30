@@ -163,7 +163,7 @@ impl WingFind {
     ) {
         use SearchAction::*;
         if self.mode != SearchMode::Filename
-            || self.settings.is_some()
+            || self.settings_open()
             || self.preserve_composition(cx)
         {
             return;

@@ -757,9 +757,14 @@ enum Control {
 /// Old daemons answer without `stopping`, and are refused rather than killed.
 /// The caller must also wait for the volume locks to be released.
 pub fn shutdown(db: &Path) -> Result<(), ClientError> {
+    request_shutdown(db).map(|_| ())
+}
+
+/// Return whether a running daemon accepted the shutdown request.
+pub fn request_shutdown(db: &Path) -> Result<bool, ClientError> {
     let mut conn = match Conn::open(db) {
         Ok(conn) => conn,
-        Err(ClientError::NotRunning) => return Ok(()),
+        Err(ClientError::NotRunning) => return Ok(false),
         Err(e) => return Err(e),
     };
     #[cfg(unix)]
@@ -776,15 +781,20 @@ pub fn shutdown(db: &Path) -> Result<(), ClientError> {
         .map_err(ClientError::Io)?;
     conn.stream.flush().map_err(ClientError::Io)?;
     let mut response = String::new();
-    conn.reader
+    if conn
+        .reader
         .read_line(&mut response)
-        .map_err(ClientError::Io)?;
+        .map_err(ClientError::Io)?
+        == 0
+    {
+        return Ok(false);
+    }
     #[derive(serde::Deserialize)]
     struct Stopping {
         stopping: bool,
     }
     match serde_json::from_str::<Stopping>(&response) {
-        Ok(reply) if reply.stopping => Ok(()),
+        Ok(reply) if reply.stopping => Ok(true),
         _ => Err(ClientError::Protocol(
             "The running index service needs an update. Quit it before rebuilding.".into(),
         )),

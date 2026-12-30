@@ -114,16 +114,7 @@ impl VolumeLock {
             .open(&path)
             .map_err(LockError::Io)?;
 
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                // Read the pid *after* failing, so it belongs to the process
-                // that is actually holding it rather than to the last one.
-                let holder = read_holder(&native_dir.join(HOLDER_FILE));
-                return Err(LockError::Busy { path, holder });
-            }
-            Err(TryLockError::Error(e)) => return Err(LockError::Io(e)),
-        }
+        try_lock(&file, &path, native_dir)?;
 
         // Say who we are, for the message the next process will print. Failure
         // here is not worth failing the command over: the lock is already held,
@@ -136,9 +127,30 @@ impl VolumeLock {
         Ok(Self { _file: file, path })
     }
 
+    /// Check for a writer without creating a lock file or changing its owner.
+    pub fn check_available(native_dir: &Path) -> Result<(), LockError> {
+        let path = native_dir.join(LOCK_FILE);
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => try_lock(&file, &path, native_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(LockError::Io(e)),
+        }
+    }
+
     /// Where the lock lives. For tests and for messages that want the path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+fn try_lock(file: &File, path: &Path, native_dir: &Path) -> Result<(), LockError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(LockError::Busy {
+            path: path.to_path_buf(),
+            holder: read_holder(&native_dir.join(HOLDER_FILE)),
+        }),
+        Err(TryLockError::Error(e)) => Err(LockError::Io(e)),
     }
 }
 

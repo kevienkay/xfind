@@ -23,9 +23,10 @@ mod tray;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use appearance::Palette;
 use gpui_kit::assets::Assets;
@@ -41,7 +42,8 @@ use gpui_kit::{
 };
 
 use fastfind_app::ipc::{Conn, Request};
-use fastfind_app::paths::{default_db, find_index_dir, has_native};
+use fastfind_app::lock::{LockError, VolumeLock};
+use fastfind_app::paths::{default_db, find_index_dir, has_native, indexed_volumes, native_dir};
 use fastfind_app::single;
 #[cfg(test)]
 use fastfind_app::MatchedField;
@@ -51,6 +53,7 @@ use hotkey::Hotkey;
 use i18n::{t, tf, Key};
 
 const ROW: f32 = 32.0;
+const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(600);
 
 const APP_ICON: &[u8] = include_bytes!("../../../assets/branding/wingfind.png");
 
@@ -777,6 +780,9 @@ impl WingFind {
     /// window would be a second thing to get wrong. It is also what makes the
     /// progress number on screen the same number a terminal would print.
     fn start_first_run(&mut self, cx: &mut Context<Self>) {
+        if self.settings_job_running() {
+            return;
+        }
         let Some(panel) = self.first_run.as_mut() else {
             return;
         };
@@ -913,6 +919,7 @@ impl WingFind {
         if let Some(focus) = self
             .first_run
             .as_ref()
+            .filter(|_| !self.settings_job_running())
             .and_then(|panel| panel.entry_focus.as_ref())
         {
             window.focus(focus, cx);
@@ -963,7 +970,7 @@ impl WingFind {
     }
 
     fn reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.settings_job_running() {
             return;
         }
         self.conn = None;
@@ -993,7 +1000,7 @@ impl WingFind {
         if self.first_run.is_some()
             || self.pending.is_some()
             || self.searching
-            || self.settings.as_ref().is_some_and(|s| s.busy)
+            || self.settings_job_running()
         {
             cx.notify();
             return;
@@ -1108,7 +1115,7 @@ impl WingFind {
 
     fn toggle_file_preview(&mut self, cx: &mut Context<Self>) {
         if self.mode != SearchMode::Filename
-            || self.settings.is_some()
+            || self.settings_open()
             || self.preserve_composition(cx)
         {
             return;
@@ -1207,7 +1214,7 @@ impl WingFind {
             let db = self.db.clone();
             let panel = cx.new(|cx| documents::Documents::new(db, window, cx));
             cx.subscribe(&panel, |view, _, _: &documents::Changed, cx| {
-                if view.mode == SearchMode::FullText && view.settings.is_none() {
+                if view.mode == SearchMode::FullText && !view.settings_open() {
                     view.search(cx);
                 }
                 cx.notify();
@@ -1363,6 +1370,9 @@ fn next_mode(mode: SearchMode) -> SearchMode {
 
 impl Drop for WingFind {
     fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.close();
+        }
         if let Some(cancel) = &self.first_run_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1375,7 +1385,7 @@ impl Drop for WingFind {
 impl Render for WingFind {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.restore_focus) {
-            if let Some(settings) = self.settings.as_ref() {
+            if let Some(settings) = self.settings.as_ref().filter(|s| s.visible) {
                 window.focus(&settings.back_focus, cx);
             } else {
                 self.focus_input(window, cx);
@@ -1421,10 +1431,7 @@ impl Render for WingFind {
             .children(paint_marker)
             .on_action(
                 cx.listener(|this, action: &documents::ApplySavedSearch, window, cx| {
-                    this.settings = None;
-                    if let Some(panel) = &this.documents {
-                        panel.update(cx, |panel, cx| panel.close_changes(cx));
-                    }
+                    this.hide_settings(cx);
                     this.mode = SearchMode::FullText;
                     let mut wire = action.filters.clone();
                     if let Some(format) = &action.format {
@@ -1445,10 +1452,8 @@ impl Render for WingFind {
                 if this.preserve_composition(cx) {
                     return;
                 }
-                if this.settings.is_some() {
-                    if !this.settings.as_ref().is_some_and(|s| s.busy) {
-                        this.open_settings(window, cx);
-                    }
+                if this.settings_open() {
+                    this.close_settings(window, cx);
                 } else {
                     summon::hide(window);
                 }
@@ -1467,12 +1472,12 @@ impl Render for WingFind {
                 if this.preserve_composition(cx) {
                     return;
                 }
-                if this.settings.as_ref().is_some_and(|s| s.busy) {
-                    return;
+                if this.settings_open() {
+                    this.close_settings(window, cx);
+                } else {
+                    this.focus_input(window, cx);
+                    cx.notify();
                 }
-                this.settings = None;
-                this.focus_input(window, cx);
-                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 if !this.preserve_composition(cx) {
@@ -1531,11 +1536,11 @@ impl WingFind {
             || self
                 .settings
                 .as_ref()
-                .is_some_and(|s| s.hotkey.read(cx).is_composing())
+                .is_some_and(|s| s.visible && s.hotkey.read(cx).is_composing())
     }
     fn actionable_result(&self, cx: &App) -> Option<&SearchResult> {
         if !self.results_current()
-            || self.settings.is_some()
+            || self.settings_open()
             || self.composing(cx)
             || self.ime_shortcut_blocked
         {
@@ -1615,6 +1620,7 @@ impl WingFind {
         // nothing to have matched *yet*, and "No matches" would be a lie about
         // a query that has not run.
         let starting = self.pending.is_some();
+        let indexing = self.settings_job_running();
         // The first run takes the whole body. Not a modal over the search box:
         // there is nothing to search, so a search box above a panel that says
         // so is a field that swallows keystrokes and answers nothing.
@@ -1638,7 +1644,7 @@ impl WingFind {
             )
             .into_any_element()
         });
-        if self.settings.is_some() {
+        if self.settings_open() {
             return div()
                 .flex()
                 .flex_col()
@@ -1648,7 +1654,7 @@ impl WingFind {
                 .child(self.render_settings(cx))
                 .into_any_element();
         }
-        if let Some(panel) = first_run_panel {
+        if let Some(panel) = first_run_panel.filter(|_| !indexing) {
             return div()
                 .flex()
                 .flex_col()
@@ -1702,7 +1708,10 @@ impl WingFind {
             && !self.searching
             && notice.as_deref() == Some(t(Key::ContentNotIndexed));
         let body = if count == 0 {
-            let (title, detail) = if starting {
+            let (title, detail) = if indexing {
+                let message = self.settings.as_ref().and_then(|s| s.message.clone());
+                (t(Key::EmptyPreparingTitle), message.unwrap_or_default())
+            } else if starting {
                 (
                     t(Key::EmptyPreparingTitle),
                     t(Key::EmptyPreparingDetail).to_string(),
@@ -2010,13 +2019,23 @@ impl WingFind {
                     }),
             );
         }
-        if let Some((message, failed)) = &self.file_notice {
+        let maintenance_error = self
+            .settings
+            .as_ref()
+            .filter(|s| s.failed)
+            .and_then(|s| s.message.as_ref());
+        if let Some((message, failed)) = self
+            .file_notice
+            .as_ref()
+            .map(|(message, failed)| (message, *failed))
+            .or(maintenance_error.map(|message| (message, true)))
+        {
             root = root.child(
                 div()
                     .px_4()
                     .py_2()
                     .text_sm()
-                    .text_color(if *failed {
+                    .text_color(if failed {
                         palette.danger
                     } else {
                         palette.accent
@@ -2727,7 +2746,8 @@ fn connect_or_start(db: &Path) -> Connect {
     let (tx, rx) = async_channel::bounded(1);
     let db = db.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send_blocking(start_daemon(&db));
+        let result = wait_for_daemon(&db, || !tx.is_closed(), || spawn_daemon(&db));
+        let _ = tx.send_blocking(result);
     });
     Connect::Starting(rx)
 }
@@ -2745,13 +2765,15 @@ enum Connect {
     NoIndex,
 }
 
-/// Start a daemon for a database and wait until it answers.
-///
-/// Runs on its own thread, so the timeout below is a bound on how long the
-/// *thread* waits, not how long the window takes to appear. It is generous
-/// because the work is: 3.1M nodes resume in ~20 s, and a cold page cache on a
-/// spinning disk would be slower than that.
-fn start_daemon(db: &Path) -> Result<Conn, String> {
+/// A writer can hold its lock long before the daemon can accept connections.
+fn check_index_writers(db: &Path) -> Result<(), LockError> {
+    for (dir, _) in indexed_volumes(db) {
+        VolumeLock::check_available(&native_dir(&dir))?;
+    }
+    Ok(())
+}
+
+fn spawn_daemon(db: &Path) -> Result<Child, String> {
     let bin = cli_binary()?;
     std::fs::create_dir_all(db).map_err(|e| tf(Key::CannotOpenIndexFolder, &[&e.to_string()]))?;
     let log = std::fs::OpenOptions::new()
@@ -2759,7 +2781,7 @@ fn start_daemon(db: &Path) -> Result<Conn, String> {
         .append(true)
         .open(db.join("service.log"))
         .map_err(|e| tf(Key::CannotWriteServiceLog, &[&e.to_string()]))?;
-    let mut child = Command::new(&bin)
+    Command::new(&bin)
         .arg("serve")
         .arg("--db")
         .arg(db)
@@ -2767,28 +2789,52 @@ fn start_daemon(db: &Path) -> Result<Conn, String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(log))
         .spawn()
-        .map_err(|e| tf(Key::CannotStartService, &[&e.to_string()]))?;
+        .map_err(|e| tf(Key::CannotStartService, &[&e.to_string()]))
+}
 
-    // 90 s. The daemon's own first act is to reconcile the disk, and the index
-    // it is reconciling is now every disk rather than one folder.
-    for _ in 0..900 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if let Ok(c) = Conn::open(db) {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Ok(c);
+fn wait_for_daemon(
+    db: &Path,
+    waiting: impl Fn() -> bool,
+    mut spawn: impl FnMut() -> Result<Child, String>,
+) -> Result<Conn, String> {
+    let deadline = Instant::now() + SERVICE_START_TIMEOUT;
+    let mut child: Option<Child> = None;
+    let mut attempted = false;
+    let result = loop {
+        if let Ok(conn) = Conn::open(db) {
+            break Ok(conn);
         }
-        if child
-            .try_wait()
-            .ok()
-            .flatten()
-            .is_some_and(|status| !status.success())
-        {
-            return Err(t(Key::ServiceCouldNotStart).into());
+        if !waiting() || Instant::now() >= deadline {
+            break Err(t(Key::IndexCouldNotOpen).into());
         }
+        if let Some(process) = &mut child {
+            match process.try_wait() {
+                Ok(Some(_)) => child = None,
+                Ok(None) => {}
+                Err(e) => break Err(tf(Key::CannotStartService, &[&e.to_string()])),
+            }
+        }
+        if child.is_none() {
+            match check_index_writers(db) {
+                // Another writer may have won the lock between checking and
+                // spawning. Wait for its socket or for the lock to clear.
+                Err(LockError::Busy { .. }) => attempted = false,
+                Err(e) => break Err(e.to_string()),
+                Ok(()) if attempted => break Err(t(Key::ServiceCouldNotStart).into()),
+                Ok(()) => {
+                    child = Some(spawn()?);
+                    attempted = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if let Some(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
-    Err(t(Key::IndexCouldNotOpen).to_string())
+    result
 }
 
 fn cli_binary() -> Result<PathBuf, String> {
@@ -3292,6 +3338,43 @@ mod first_run_flow {
             Connect::Starting(_) => panic!("it tried to start a daemon over no index"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waits_for_a_resuming_daemon_without_starting_a_second_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path();
+        let volume = db.join("volume");
+        let native = native_dir(&volume);
+        fastfind_app::paths::write_root(&volume, db);
+        std::fs::write(native.join("snapshot.bin"), []).unwrap();
+        let _writer = VolumeLock::acquire(&native).unwrap();
+        let (polled, saw_writer) = std::sync::mpsc::sync_channel(1);
+
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                let polls = Cell::new(0);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                wait_for_daemon(
+                    db,
+                    || {
+                        if polls.replace(polls.get() + 1) == 1 {
+                            polled.send(()).unwrap();
+                        }
+                        Instant::now() < deadline
+                    },
+                    || panic!("the existing writer still owns the index"),
+                )
+                .is_ok()
+            });
+            saw_writer.recv_timeout(Duration::from_secs(3)).unwrap();
+            let endpoint = fastfind_app::ipc::endpoint(db);
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint).unwrap();
+            assert!(pending.join().unwrap());
+            drop(listener);
+            std::fs::remove_file(endpoint).unwrap();
+        });
     }
 
     #[cfg(unix)]
@@ -3972,6 +4055,60 @@ mod product_compatibility {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)));
+    }
+
+    #[gpui_kit::test]
+    fn an_index_job_survives_back_and_escape(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_search_keys(cx);
+        });
+        let (view, vx) = cx.add_window_view(scroll_pages::one_page);
+        let cancel = Arc::new(AtomicBool::new(false));
+        vx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.open_settings(window, cx);
+                view.clear_results();
+                let settings = view.settings.as_mut().unwrap();
+                settings.busy = true;
+                settings.cancel = Some(cancel.clone());
+            });
+            window.render_frame(cx);
+            let back = window.find_by_label(t(Key::BackToSearch));
+            window.click(back.path().last().cloned().unwrap(), cx);
+        });
+        vx.update(|window, cx| {
+            assert!(!view.read(cx).settings_open());
+            assert!(view.read(cx).settings_job_running());
+            assert!(view
+                .read(cx)
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window));
+            view.update(cx, |view, cx| {
+                view.on_settings_job(settings::Event::Progress("100 files".into()), cx);
+                view.open_settings(window, cx);
+                assert_eq!(
+                    view.settings.as_ref().unwrap().message.as_deref(),
+                    Some("100 files")
+                );
+            });
+            window.render_frame(cx);
+        });
+        vx.simulate_keystrokes("escape");
+        vx.update(|_, cx| {
+            assert!(!view.read(cx).settings_open());
+            assert!(view.read(cx).settings_job_running());
+            assert!(!cancel.load(Ordering::Relaxed));
+            view.update(cx, |view, cx| {
+                view.on_settings_job(settings::Event::Finished(Ok(Vec::new())), cx);
+                assert!(!view.settings_job_running());
+                assert!(!view.restore_focus);
+            });
+        });
     }
 
     /// A focused control asks to be scrolled into view once per focus change,
