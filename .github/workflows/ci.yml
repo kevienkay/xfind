@@ -189,6 +189,10 @@ jobs:
 
       - name: Preserve test log
         if: always()
+        # Diagnostic artifacts must not suppress the remaining engine checks
+        # when the hosted artifact service is unreachable.
+        continue-on-error: true
+        timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
           name: test-log-${{ runner.os }}
@@ -535,7 +539,9 @@ jobs:
   macos:
     # Keep the existing check name when changing the runner pool.
     name: ci / macos-latest
-    runs-on: macos-26-intel
+    # Avoid the macOS 26 Intel pool's intermittent registry/artifact failures.
+    # https://github.com/actions/runner-images/issues/15615
+    runs-on: macos-15-intel
     timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.macos == 'true'

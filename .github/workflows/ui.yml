@@ -35,8 +35,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            # Use the Xcode image to keep native ARM64 installer validation.
-            runner: xcode-27
+            # Keep native ARM64 validation on a supported macOS image while
+            # xcode-27 cannot acquire hosts (runner-images#15616).
+            runner: macos-15
             artifact: installer-macos-arm64
             package: '*.dmg'
             signing: 'Ad-hoc signed test build. No notarization.'
@@ -70,6 +71,7 @@ jobs:
       - name: Select Xcode
         if: runner.os == 'macOS'
         run: |
+          test "$(uname -m)" = arm64
           sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
           if ! xcrun --sdk macosx metal -v; then
             xcodebuild -downloadComponent MetalToolchain
