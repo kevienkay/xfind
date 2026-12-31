@@ -181,7 +181,19 @@ jobs:
       # sorts first, failed, and the run ended there. One failing binary should
       # not hide the four that would have passed or the one that explains it.
       - name: Test
-        run: cargo test --workspace --exclude fastfind-ui --all-targets --no-fail-fast
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --exclude fastfind-ui --all-targets --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+
+      - name: Preserve test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ runner.os }}
+          path: ${{ runner.temp }}/cargo-test.log
+          if-no-files-found: ignore
 
       # The watcher tests are the only ones whose verdict depends on the OS
       # delivering an event inside a deadline, and they fail about one run in

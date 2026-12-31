@@ -1,0 +1,65 @@
+name: Retry macOS runner allocation
+
+on:
+  workflow_run:
+    workflows: [CI, Desktop UI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      # This job runs trusted inline code and never checks out the triggering
+      # revision. Only a confirmed failure to allocate a host is retried.
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const repo = context.repo;
+            const {data: branch} = await github.rest.repos.getBranch({
+              ...repo, branch: context.payload.repository.default_branch,
+            });
+            if (run.head_sha !== branch.commit.sha || run.run_attempt >= 3) {
+              core.info('Run was superseded or reached the allocation retry limit.');
+              return;
+            }
+            const {data: latest} = await github.rest.actions.getWorkflowRun({
+              ...repo, run_id: run.id,
+            });
+            if (latest.status !== 'completed' || latest.run_attempt !== run.run_attempt) {
+              core.info('Another attempt has already started.');
+              return;
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...repo, run_id: run.id, filter: 'latest', per_page: 100,
+            });
+            for (const job of jobs) {
+              const macos = job.labels.some(label => /^(macos-|xcode-)/.test(label));
+              if (!macos || job.conclusion !== 'cancelled' || job.runner_name || job.steps.length) {
+                continue;
+              }
+              const annotations = await github.paginate(github.rest.checks.listAnnotations, {
+                ...repo, check_run_id: Number(job.check_run_url.split('/').pop()), per_page: 100,
+              });
+              if (!annotations.some(annotation => annotation.message.includes(
+                'The job was not acquired by Runner of type hosted even after multiple attempts'
+              ))) {
+                continue;
+              }
+              await github.request('POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun', {
+                ...repo, job_id: job.id,
+              });
+              core.info(`Retried runner allocation for ${job.name}, attempt ${run.run_attempt + 1}.`);
+            }
